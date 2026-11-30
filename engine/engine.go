@@ -272,9 +272,12 @@ type Review struct {
 }
 
 var (
-	ErrUnknownPlan       = errors.New("engine: unknown plan")
-	ErrUnknownRun        = errors.New("engine: unknown run")
-	ErrTier              = errors.New("engine: durability tier not available")
+	ErrUnknownPlan = errors.New("engine: unknown plan")
+	ErrUnknownRun  = errors.New("engine: unknown run")
+	ErrTier        = errors.New("engine: durability tier not available")
+	// ErrClosed: the engine was closed. A request it had taken may or may
+	// not have been recorded (Submit then also says ErrUnconfirmed): ask
+	// again after the next Start.
 	ErrClosed            = errors.New("engine: closed")
 	ErrParentUnavailable = errors.New("engine: parent unavailable")
 	ErrChildrenUnsettled = errors.New("engine: children unsettled")
@@ -810,6 +813,8 @@ func (e *Engine) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, e
 		return SubmitResult{}, ErrFenced
 	case <-e.stopped:
 		return SubmitResult{}, e.closedErr()
+	case <-e.stopped:
+		return SubmitResult{}, e.closedErr()
 	default:
 	}
 	p, err := e.planForSubmit(req.Plan)
@@ -948,6 +953,9 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		// Not handed to a shard, but the engine is gone: the new owner
 		// decides. Not ErrNotAccepted, which invites a retry here.
 		return SubmitResult{}, ErrFenced
+	case <-e.stopped:
+		// Not handed to a shard: it did not start (issue 146).
+		return SubmitResult{}, e.closedErr()
 	}
 	var startTicket *sched.StartTicket
 	if tier == TierNone {
@@ -999,6 +1007,10 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		// Handed to its shard, but whether its start is durable is
 		// unknown: the new owner knows.
 		return SubmitResult{RunID: id}, fmt.Errorf("%w (%w)", ErrUnconfirmed, ErrFenced)
+	case <-e.stopped:
+		// Handed to its shard, which stopped: whether its start is
+		// durable is unknown, and the next Start knows (issue 146).
+		return SubmitResult{RunID: id}, fmt.Errorf("%w (%w)", ErrUnconfirmed, e.closedErr())
 	}
 }
 
@@ -1050,6 +1062,8 @@ func (e *Engine) Children(ctx context.Context, parent string) ([]RunInfo, error)
 		return nil, ctx.Err()
 	case <-e.fenced:
 		return nil, ErrFenced
+	case <-e.stopped:
+		return nil, e.closedErr()
 	}
 	out := make([]RunInfo, 0, len(ids))
 	for _, id := range ids {
@@ -1148,6 +1162,8 @@ func (e *Engine) List(ctx context.Context, f ListFilter) ([]RunInfo, error) {
 			return nil, ctx.Err()
 		case <-e.fenced:
 			return nil, ErrFenced
+		case <-e.stopped:
+			return nil, e.closedErr()
 		}
 	}
 
@@ -1214,6 +1230,8 @@ func (e *Engine) guardedEvent(ctx context.Context, runID string, ev core.Event) 
 		return ctx.Err()
 	case <-e.fenced:
 		return ErrFenced
+	case <-e.stopped:
+		return e.closedErr()
 	}
 }
 
@@ -1299,6 +1317,8 @@ func (e *Engine) Get(ctx context.Context, runID string) (RunInfo, error) {
 		return RunInfo{}, ctx.Err()
 	case <-e.fenced:
 		return RunInfo{}, ErrFenced
+	case <-e.stopped:
+		return RunInfo{}, e.closedErr()
 	}
 }
 
@@ -1325,6 +1345,8 @@ func (e *Engine) GetInput(ctx context.Context, runID string) (RunInfo, error) {
 		return RunInfo{}, ctx.Err()
 	case <-e.fenced:
 		return RunInfo{}, ErrFenced
+	case <-e.stopped:
+		return RunInfo{}, e.closedErr()
 	}
 }
 
@@ -1354,6 +1376,9 @@ func (e *Engine) Wait(ctx context.Context, runID string) (RunInfo, error) {
 	case <-e.fenced:
 		// Taken over: this engine will not finish the run (ADR 0091).
 		stop = ErrFenced
+	case <-e.stopped:
+		// Closed: this engine will not finish the run (issue 146).
+		stop = e.closedErr()
 	}
 	if e.removeWaiter(runID, ch) {
 		return RunInfo{}, stop

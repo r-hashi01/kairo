@@ -144,6 +144,8 @@ func (e *Engine) Callback(ctx context.Context, t *task.Task, res task.Result) er
 		return ctx.Err()
 	case <-e.fenced:
 		return ErrFenced // whether the outcome is durable is unknown
+	case <-e.stopped:
+		return e.closedErr()
 	}
 }
 
