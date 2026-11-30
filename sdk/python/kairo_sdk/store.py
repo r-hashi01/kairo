@@ -835,21 +835,44 @@ class PostgresStore:
             return await cur.fetchall() if cur.description else []
 
     async def init(self) -> None:
+        # Processes initializing one database at once take turns: two
+        # sessions making the same table at once can both find it missing.
+        # One session holds an advisory lock of the prefix's while it
+        # initializes, and each statement is a transaction of its own
+        # (autocommit), so no table lock is held from one statement to the
+        # next (holding them, initialization deadlocks with a process already
+        # running on the tables).
         p = self.p
+        key = "hashtextextended('kairo.schema:' || %s::text, 0)"
         async with self.pool.connection() as conn:
-            async with conn.transaction():
-                # Processes initializing one database at once take turns, in
-                # one transaction holding an advisory lock of the prefix's: two
-                # sessions making the same table at once can both find it missing.
-                await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('kairo.schema:' || %s::text, 0))", (p,))
-                for q in _ddl(p, "BYTEA", "BIGINT"):
-                    await conn.execute(q)
-                for col in _ADDED:
-                    await conn.execute(f"ALTER TABLE {p}run ADD COLUMN IF NOT EXISTS {col} TEXT")
-                await conn.execute(f"ALTER TABLE {p}run ADD COLUMN IF NOT EXISTS created_order BIGINT NOT NULL DEFAULT 0")
-                await conn.execute(f"INSERT INTO {p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING")
-                for q in _ddl_removal(p):
-                    await conn.execute(q)
+            autocommit = conn.autocommit
+            if not autocommit:
+                await conn.set_autocommit(True)
+            unlocked = False
+            try:
+                await conn.execute(f"SELECT pg_advisory_lock({key})", (p,))
+                try:
+                    for q in _ddl(p, "BYTEA", "BIGINT"):
+                        await conn.execute(q)
+                    for col in _ADDED:
+                        await conn.execute(f"ALTER TABLE {p}run ADD COLUMN IF NOT EXISTS {col} TEXT")
+                    await conn.execute(f"ALTER TABLE {p}run ADD COLUMN IF NOT EXISTS created_order BIGINT NOT NULL DEFAULT 0")
+                    await conn.execute(f"INSERT INTO {p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING")
+                    for q in _ddl_removal(p):
+                        await conn.execute(q)
+                finally:
+                    try:
+                        await conn.execute(f"SELECT pg_advisory_unlock({key})", (p,))
+                        unlocked = True
+                    except Exception:
+                        pass
+            finally:
+                if not unlocked:
+                    # A session that could not let go of the lock is not put
+                    # back in the pool: closed, it lets go.
+                    await conn.close()
+                elif not autocommit:
+                    await conn.set_autocommit(False)
 
     async def remove_finished(self, cutoff: int, limit: int) -> int:
         p = self.p

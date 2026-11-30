@@ -3,6 +3,7 @@ package kairo
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,9 +83,12 @@ const doneSQL = `('completed', 'failed', 'cancelled')`
 // Init makes the tables, and adds to tables made before them the columns
 // added since. Processes initializing one database at once take turns: on
 // SQLite the look at the columns and the adding of them are one
-// transaction holding the write lock (BEGIN IMMEDIATE); on PostgreSQL one
-// transaction holding an advisory lock of the prefix's, as two sessions
-// making the same table at once can both find it missing.
+// transaction holding the write lock (BEGIN IMMEDIATE). On PostgreSQL, two
+// sessions making the same table at once can both find it missing: one
+// session holds an advisory lock of the prefix's while it initializes, and
+// each statement is a transaction of its own, so no table lock is held
+// from one statement to the next (holding them, initialization deadlocks
+// with a process already running on the tables).
 func (s *SQLStore) Init(ctx context.Context) error {
 	if s.dialect == SQLite {
 		// busy_timeout first, so every statement after it (WAL included)
@@ -95,18 +99,28 @@ func (s *SQLStore) Init(ctx context.Context) error {
 				return fmt.Errorf("kairo: %s: %w", q, err)
 			}
 		}
+		return s.tx(ctx, func(ex execer) error { return s.schema(ctx, ex) })
 	}
-	return s.tx(ctx, func(ex execer) error {
-		if s.dialect == Postgres {
-			if _, err := ex.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('kairo.schema:' || $1, 0))`, s.p); err != nil {
-				return err
-			}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtextextended('kairo.schema:' || $1, 0))`, s.p); err != nil {
+		return err
+	}
+	defer func() {
+		// However ctx ended. A session that could not let go of the lock
+		// is not put back in the pool: closed, it lets go.
+		if _, err := conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(hashtextextended('kairo.schema:' || $1, 0))`, s.p); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
-		return s.schema(ctx, ex)
-	})
+	}()
+	return s.schema(ctx, conn)
 }
 
-// schema makes the tables and adds the columns, in Init's transaction.
+// schema makes the tables and adds the columns, through Init's connection
+// (SQLite: its transaction).
 func (s *SQLStore) schema(ctx context.Context, ex execer) error {
 	blob, big := "BLOB", "INTEGER"
 	if s.dialect == Postgres {

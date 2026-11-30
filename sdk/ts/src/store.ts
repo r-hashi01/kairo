@@ -789,7 +789,8 @@ function lease(l: any): LeaseRow {
 /** A client of the pool (node-postgres's pg.Client fits). */
 export interface PgClient {
 	query(text: string, params?: unknown[]): Promise<{ rows: any[] }>;
-	release(): void;
+	/** err: the client is not put back in the pool (node-postgres destroys it). */
+	release(err?: Error): void;
 	on?(event: 'notification', listener: (msg: { channel: string; payload?: string }) => void): unknown;
 }
 
@@ -810,24 +811,31 @@ export class PostgresStore implements Store {
 	}
 
 	async init(): Promise<void> {
-		// Processes initializing one database at once take turns, in one
-		// transaction holding an advisory lock of the prefix's: two sessions
-		// making the same table at once can both find it missing.
+		// Processes initializing one database at once take turns: two
+		// sessions making the same table at once can both find it missing.
+		// One session holds an advisory lock of the prefix's while it
+		// initializes, and each statement is a transaction of its own, so no
+		// table lock is held from one statement to the next (holding them,
+		// initialization deadlocks with a process already running on the
+		// tables).
+		const key = `hashtextextended('kairo.schema:' || $1::text, 0)`;
 		const c = await this.pool.connect();
+		let unlocked = false;
 		try {
-			await c.query('BEGIN');
-			await c.query(`SELECT pg_advisory_xact_lock(hashtextextended('kairo.schema:' || $1::text, 0))`, [this.p]);
-			for (const q of DDL(this.p, 'BYTEA', 'BIGINT')) await c.query(q);
-			for (const col of ADDED) await c.query(`ALTER TABLE ${this.p}run ADD COLUMN IF NOT EXISTS ${col} TEXT`);
-			await c.query(`ALTER TABLE ${this.p}run ADD COLUMN IF NOT EXISTS created_order BIGINT NOT NULL DEFAULT 0`);
-			await c.query(`INSERT INTO ${this.p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING`);
-			for (const q of DDL_REMOVAL(this.p)) await c.query(q);
-			await c.query('COMMIT');
-		} catch (e) {
-			await c.query('ROLLBACK').catch(() => {});
-			throw e;
+			await c.query(`SELECT pg_advisory_lock(${key})`, [this.p]);
+			try {
+				for (const q of DDL(this.p, 'BYTEA', 'BIGINT')) await c.query(q);
+				for (const col of ADDED) await c.query(`ALTER TABLE ${this.p}run ADD COLUMN IF NOT EXISTS ${col} TEXT`);
+				await c.query(`ALTER TABLE ${this.p}run ADD COLUMN IF NOT EXISTS created_order BIGINT NOT NULL DEFAULT 0`);
+				await c.query(`INSERT INTO ${this.p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING`);
+				for (const q of DDL_REMOVAL(this.p)) await c.query(q);
+			} finally {
+				unlocked = await c.query(`SELECT pg_advisory_unlock(${key})`, [this.p]).then(() => true, () => false);
+			}
 		} finally {
-			c.release();
+			// A session that could not let go of the lock is not put back in
+			// the pool: closed, it lets go.
+			c.release(unlocked ? undefined : new Error('kairo: the schema lock was not let go'));
 		}
 	}
 
