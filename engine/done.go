@@ -61,7 +61,10 @@ func keptKey(runID string, run runGen, known bool, gen uint64) string {
 	case !known:
 		return fmt.Sprintf("kept/%s/%d", runID, gen)
 	case run.legacy():
-		return fmt.Sprintf("kept/%s#legacy/%d", runID, gen)
+		// "#", not "/", before the number: the last part of a key written
+		// before generations is the number alone, so no run's earlier key
+		// is this one, whatever its id.
+		return fmt.Sprintf("kept/%s#legacy#%d", runID, gen)
 	}
 	return "kept/" + runID + "#" + run.String()
 }

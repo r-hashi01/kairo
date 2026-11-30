@@ -128,7 +128,12 @@ func (s *shard) recover() error {
 			regen[t] = h.regenerateFrom(s.id, Tier(t))
 		}
 	}
-	one := func(id string, x *recovered) error {
+	// markers: x may write or drop its id's marker. With several
+	// generations of an id, only the one the marker names may, or, if it
+	// names none of them, those with a generation (a run without one is
+	// earlier than all of them); never one the marker does not name while
+	// it names another (ADR 0092).
+	one := func(id string, x *recovered, markers bool) error {
 		p, err := s.e.loadPlan(x.meta.Plan, x.meta.PlanHash)
 		if err != nil {
 			return fmt.Errorf("run %s: load plan %s@%s: %w", id, x.meta.Plan, x.meta.PlanHash, err)
@@ -194,7 +199,7 @@ func (s *shard) recover() error {
 				}
 				return nil
 			}
-			if d := s.doneLog; d != nil {
+			if d := s.doneLog; d != nil && markers {
 				// Its marker is the one that names its generation. A marker
 				// written before generations names none: it is not taken as
 				// this run's (ADR 0092), and this run gets one of its own.
@@ -209,16 +214,25 @@ func (s *shard) recover() error {
 					if at >= s.markerCut() {
 						m := marker{runID: id, parent: x.meta.Parent, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder,
 							created: startAt, updated: lastAt, at: at, status: st.Status.String(), run: x.meta.Gen, known: true}
+						write := true
 						if x.meta.Keep {
 							// Its output before its marker, as when it
-							// finished (ADR 0050). Its blobs are still here.
+							// finished (ADR 0050). Its blobs are here unless
+							// a marker was written: they go after it.
 							if err := s.e.keepOutput(id, x.meta.Gen, last, st.Output); err != nil {
 								log.Printf("kairo: run %s: keeping its output: %v", id, err)
+								// Kept under a marker from before generations
+								// and not kept again: that marker stays, so the
+								// output is refused as unverified rather than
+								// answered as trimmed (ADR 0092).
+								write = !(ok && !en.known && en.kept)
 							} else {
 								m.kept, m.gen = true, last
 							}
 						}
-						unmarked = append(unmarked, m)
+						if write {
+							unmarked = append(unmarked, m)
+						}
 					} else if ok {
 						delete(d.idx.m, id)
 					}
@@ -299,8 +313,19 @@ func (s *shard) recover() error {
 			return err
 		}
 		marked := len(unmarked)
-		for _, x := range xs {
-			if err := one(id, x); err != nil {
+		owner := -1
+		if d := s.doneLog; d != nil && len(xs) > 1 {
+			if en, ok := d.idx.m[id]; ok && en.known {
+				for i, x := range xs {
+					if x.meta.Gen == en.run {
+						owner = i
+					}
+				}
+			}
+		}
+		for i, x := range xs {
+			markers := len(xs) == 1 || i == owner || (owner < 0 && !x.meta.Gen.legacy())
+			if err := one(id, x, markers); err != nil {
 				return err
 			}
 		}

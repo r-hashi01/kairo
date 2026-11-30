@@ -258,3 +258,114 @@ func TestKeptOutputBeforeGenerationsIsKeptInPlace(t *testing.T) {
 		t.Fatalf("the output kept before generations was not kept in place: %q %v", got, err)
 	}
 }
+
+// Two finished generations of an id, the earlier one's records still in the
+// other tier: after a restart the later one's marker stands, so the id is
+// still taken within its TTL, and its kept output (with blob references)
+// is still there (ADR 0092).
+func TestBothFinishedGenerationsKeepTheLaterMarker(t *testing.T) {
+	for _, tiers := range [][2]Tier{{TierReplicated, TierFile}, {TierFile, TierReplicated}} {
+		t.Run(fmt.Sprintf("%s-then-%s", tiers[0], tiers[1]), func(t *testing.T) {
+			st := newSharedStorage()
+			start := func() *Engine {
+				c := st.config()
+				c.BlobThreshold = 32
+				e := newEngine(t, c)
+				mustPlan(t, e, fiveNodes)
+				e.RegisterExecutor([]string{"llm"}, 4, echoExec())
+				if err := e.Start(); err != nil {
+					t.Fatal(err)
+				}
+				return e
+			}
+			first, later := tiers[0], tiers[1]
+			e1 := start()
+			if _, err := submit(e1, SubmitRequest{Plan: "five", Input: json.RawMessage(`{"q":"x"}`), Tenant: "t", Tier: &first, RunID: "reused"}); err != nil {
+				t.Fatal(err)
+			}
+			wait(t, e1, "reused")
+			e1.Close()
+			st.skew.Store(int64(25 * time.Hour)) // past the earlier run's TTL
+			e1 = start()
+			big := strings.Repeat("y", 200)
+			if r, err := e1.Submit(context.Background(), SubmitRequest{Plan: "five", Input: json.RawMessage(`{"q":"` + big + `"}`), Tenant: "t", Tier: &later, RunID: "reused", KeepOutput: true}); err != nil || r.Existing {
+				t.Fatalf("reusing the id: %+v %v", r, err)
+			}
+			wait(t, e1, "reused")
+			e1.Close()
+
+			e2 := start()
+			defer e2.Close()
+			ri, err := e2.Get(context.Background(), "reused")
+			if err != nil || !strings.Contains(string(ri.Output), big) {
+				t.Fatalf("the later run after a restart: %+v %v", ri, err)
+			}
+			if r, err := e2.Submit(context.Background(), SubmitRequest{Plan: "five", Tenant: "t", Tier: &later, RunID: "reused"}); err != nil || !r.Existing {
+				t.Fatalf("within the later run's TTL the id is not taken: %+v %v", r, err)
+			}
+		})
+	}
+}
+
+// A finished run whose records are still in the log, under a marker
+// written before generations whose kept output had blob references: its
+// blobs are gone, so the output cannot be kept again. The earlier marker
+// stays, and the output is refused as unverified, not answered as trimmed
+// (ADR 0092).
+func TestPreGenerationMarkerOutputThatCannotBeKeptAgainIsUnverified(t *testing.T) {
+	st := newSharedStorage()
+	start := func() *Engine {
+		c := st.config()
+		c.BlobThreshold = 32
+		e := newEngine(t, c)
+		mustPlan(t, e, fiveNodes)
+		e.RegisterExecutor([]string{"llm"}, 4, echoExec())
+		if err := e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	ft := TierFile
+	e1 := start()
+	if _, err := submit(e1, SubmitRequest{Plan: "five", Input: json.RawMessage(`{"q":"` + strings.Repeat("y", 200) + `"}`), Tenant: "t", Tier: &ft, RunID: "k", KeepOutput: true}); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, e1, "k")
+	var en doneEntry
+	waitFor(t, func() bool { var ok bool; en, ok = e1.marker("k"); return ok && en.kept })
+	out, err := e1.blobs.Get(keptKey("k", en.run, en.known, en.gen))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1.Close()
+	// As if the marker and the kept output were written before generations.
+	st.mu.Lock()
+	st.logs["done-0"] = &wal.MemSink{}
+	st.mu.Unlock()
+	m := marker{runID: "k", at: en.at, status: en.status, kept: true, gen: en.gen, creationOrder: 1}
+	if err := st.sink("done-0").Append(wal.Frame(nil, encodeMarkerVersion(nil, m, 5))); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.blobs.Put(keptKey("k", runGen{}, false, en.gen), out); err != nil {
+		t.Fatal(err)
+	}
+
+	e2 := start()
+	defer e2.Close()
+	if ri, err := e2.Get(context.Background(), "k"); !errors.Is(err, ErrKeptOutputUnverified) {
+		t.Fatalf("after a restart: %+v %v, want ErrKeptOutputUnverified", ri, err)
+	}
+}
+
+// The key of an output kept for a run without a generation, since
+// generations, is no key written before them, whatever the run ids.
+func TestLegacyKeptKeyIsNoEarlierKey(t *testing.T) {
+	now := keptKey("x", runGen{}, true, 5)
+	for _, id := range []string{"x", "x#legacy", "x#legacy#5", "x#legacy/5"} {
+		for _, n := range []uint64{0, 5} {
+			if before := keptKey(id, runGen{}, false, n); before == now {
+				t.Fatalf("%s is also the key run %q kept before generations", now, id)
+			}
+		}
+	}
+}
