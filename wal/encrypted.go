@@ -35,7 +35,9 @@ func (s *encSink) aad(dst []byte, lsn uint64) []byte {
 func (s *encSink) Append(batch []byte) error {
 	b, err := seal.NewBatch(s.keys)
 	if err != nil {
-		return err
+		// Nothing was written (the key or the randomness was not there):
+		// the committer tries the batch again.
+		return fmt.Errorf("%w: sealing a batch: %w", ErrTransient, err)
 	}
 	lsn := s.inner.Next()
 	out := s.buf[:0]

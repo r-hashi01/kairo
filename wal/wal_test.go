@@ -383,3 +383,55 @@ func TestCommitterRetriesTransientErrors(t *testing.T) {
 		t.Fatalf("%d records stored", n)
 	}
 }
+
+// A sink whose first Append fails with an unknown outcome, and whose later
+// ones would succeed: a key service or a replaced sink that fails once.
+type failOnceSink struct {
+	MemSink
+	appends int
+}
+
+func (f *failOnceSink) Append(b []byte) error {
+	f.appends++
+	if f.appends == 1 {
+		return errors.New("disk on fire")
+	}
+	return f.MemSink.Append(b)
+}
+
+// Once an Append's outcome is unknown the log has failed: the committer
+// writes nothing after it (its records would land at the wrong LSNs, after
+// a gap) and acknowledges every later batch with the same error, so the
+// shard never takes what came before as durable.
+func TestCommitterWritesNothingAfterAFailure(t *testing.T) {
+	sink := &failOnceSink{}
+	acks := make(chan error, 10)
+	c := NewCommitter(sink, func(lsn uint64, err error) { acks <- err })
+	defer c.Close()
+	ack := func() error {
+		select {
+		case err := <-acks:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("never acknowledged")
+			return nil
+		}
+	}
+	c.Submit(Frame(c.Buffer(), []byte("a")), 1)
+	first := ack()
+	if first == nil {
+		t.Fatal("the failed write was acknowledged as durable")
+	}
+	c.Submit(Frame(c.Buffer(), []byte("b")), 2)
+	if err := ack(); err != first {
+		t.Fatalf("a write after the failure: %v, want %v", err, first)
+	}
+	if sink.appends != 1 {
+		t.Fatalf("%d appends, want 1: nothing is written after a failure", sink.appends)
+	}
+	n := 0
+	sink.ReadAll(func(uint64, []byte) error { n++; return nil })
+	if n != 0 {
+		t.Fatalf("%d records stored after the failure", n)
+	}
+}
