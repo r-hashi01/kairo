@@ -81,6 +81,8 @@ func (e *Engine) ApplySignal(ctx context.Context, runID string, req SignalReques
 	case decision = <-appliedReply:
 	case <-ctx.Done():
 		return SignalResult{}, ctx.Err()
+	case <-e.fenced:
+		return SignalResult{}, ErrFenced
 	}
 	select {
 	case err := <-errReply:
@@ -89,6 +91,8 @@ func (e *Engine) ApplySignal(ctx context.Context, runID string, req SignalReques
 		}
 	case <-ctx.Done():
 		return SignalResult{}, ctx.Err()
+	case <-e.fenced:
+		return SignalResult{}, ErrFenced
 	}
 	if decision.applied {
 		return SignalResult{Applied: true, Duplicate: decision.duplicate, Early: decision.early}, nil

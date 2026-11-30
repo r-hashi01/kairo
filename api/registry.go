@@ -120,6 +120,9 @@ func (a *API) writeCatalog(c *registryCatalog) error {
 			return err
 		}
 		if err := a.Catalog.Put(registryCatalogKey, append(b, '\n')); err != nil {
+			if a.E != nil {
+				a.E.StorageError(err) // taken over: the engine stops (ADR 0091)
+			}
 			return err
 		}
 	}

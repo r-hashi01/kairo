@@ -176,3 +176,61 @@ func engineTakeover(t *testing.T, db *sql.DB, d sqlstore.Dialect) {
 		t.Fatalf("new run: %+v", ri)
 	}
 }
+
+// engineStops: an engine whose namespace another backend claimed stops on
+// its first refused write (ADR 0091). Whoever waits is released with
+// ErrFenced, it accepts nothing more, and the new owner's engine recovers
+// the runs as they were.
+func engineStops(t *testing.T, db *sql.DB, d sqlstore.Dialect) {
+	o := sqlstore.Options{Namespace: namespace(t.Name() + time.Now().String())}
+	ft := engine.TierFile
+	b1, err := sqlstore.NewBackend(db, d, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1 := engineOn(t, b1, engine.Config{Shards: 1})
+	defer e1.Close()
+	waiting, err := submit(e1, engine.SubmitRequest{Plan: "approve", Tenant: "t", Tier: &ft})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waited := make(chan error, 1)
+	go func() {
+		_, err := e1.Wait(context.Background(), waiting) // no deadline
+		waited <- err
+	}()
+
+	b2, err := sqlstore.NewBackend(db, d, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A deadline only so that a regression fails instead of hanging.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err = e1.Submit(ctx, engine.SubmitRequest{Plan: "five", Input: json.RawMessage(`{"q":"x"}`), Tenant: "t", Tier: &ft})
+	if !errors.Is(err, engine.ErrFenced) || !errors.Is(err, engine.ErrUnconfirmed) {
+		t.Fatalf("a start in flight on a taken-over engine: %v, want ErrUnconfirmed and ErrFenced", err)
+	}
+	select {
+	case err := <-waited:
+		if !errors.Is(err, engine.ErrFenced) {
+			t.Fatalf("Wait: %v, want ErrFenced", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Wait was left waiting after the takeover")
+	}
+	if _, err := e1.Submit(context.Background(), engine.SubmitRequest{Plan: "five", Tenant: "t", Tier: &ft}); !errors.Is(err, engine.ErrFenced) {
+		t.Fatalf("Submit after the takeover: %v, want ErrFenced", err)
+	}
+	e1.Close()
+
+	e2 := engineOn(t, b2, engine.Config{Shards: 1})
+	defer e2.Close()
+	if st := e2.Stats(); st.Active != 1 {
+		t.Fatalf("the new owner recovered %d active runs, want 1", st.Active)
+	}
+	e2.Signal(waiting, "go", json.RawMessage(`"bob"`))
+	if ri := wait(t, e2, waiting); ri.Status != "completed" {
+		t.Fatalf("%+v", ri)
+	}
+}

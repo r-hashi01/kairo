@@ -57,6 +57,7 @@ func Run(t *testing.T, db *sql.DB, d sqlstore.Dialect) {
 	t.Run("Takeover", func(t *testing.T) { takeover(t, db, d) })
 	t.Run("EngineCompactionAndRecovery", func(t *testing.T) { engineScenario(t, db, d) })
 	t.Run("EngineTakeover", func(t *testing.T) { engineTakeover(t, db, d) })
+	t.Run("EngineStopsWhenTakenOver", func(t *testing.T) { engineStops(t, db, d) })
 }
 
 const fiveNodes = `{"name":"five","root":{"kind":"seq","nodes":[

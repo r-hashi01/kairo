@@ -1121,6 +1121,7 @@ func (s *shard) ack(t Tier, lsn uint64, err error) {
 			s.failedLogs.Add(1)
 		}
 		l.failed = err
+		s.e.checkFenced(err)
 		s.e.starts.FailRound(sched.StartKey{Shard: s.id, Tier: int(t)}, lsn)
 		log.Printf("kairo: shard %d: %s log write failed: %v", s.id, t, err)
 		s.dropAdmitted(l)
