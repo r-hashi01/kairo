@@ -600,6 +600,7 @@ func (e *Engine) Close() {
 
 func (e *Engine) closeEngine() {
 	close(e.stopped)
+	e.notifyDrive() // long polls for a workflow claim ask again, and get ErrClosed (issue 146)
 	e.execMu.Lock()
 	for _, p := range e.pollers {
 		e.disp.Unpoll(p)
@@ -811,8 +812,6 @@ func (e *Engine) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, e
 	select {
 	case <-e.fenced:
 		return SubmitResult{}, ErrFenced
-	case <-e.stopped:
-		return SubmitResult{}, e.closedErr()
 	case <-e.stopped:
 		return SubmitResult{}, e.closedErr()
 	default:

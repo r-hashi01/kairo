@@ -34,6 +34,7 @@ type API struct {
 
 	registry   registryState
 	catalogOps *catalogFileOps
+	longPoll   func() // tests: called as a workflow claim starts to wait
 }
 
 const (
@@ -532,6 +533,9 @@ func (a *API) claimWorkflow(w http.ResponseWriter, r *http.Request) {
 			a.claimMetric("scan", "empty", scanAt)
 			reply(w, http.StatusOK, driveClaimResponse{NextAt: next})
 			return
+		}
+		if a.longPoll != nil {
+			a.longPoll() // tests: the claim is about to wait
 		}
 		var timer <-chan time.Time
 		var stop *time.Timer
