@@ -296,3 +296,91 @@ func TestPostgresInitTakesTheSchemaLock(t *testing.T) {
 		t.Fatalf("added columns: %d of 4", cols)
 	}
 }
+
+// PostgreSQL: initialization holds no table lock from one statement to the
+// next. A process already running on the tables locks them in its own
+// order; were initialization to keep, say, its lock on the lease table
+// while it waits for the run table, the two would deadlock. Here a
+// transaction holds the run table as a running process does: while
+// initialization waits for it, another session still takes the lease
+// table at once.
+func TestPostgresInitHoldsNoTableLockAcrossStatements(t *testing.T) {
+	dsn := os.Getenv("KAIRO_SDK_PG_DSN")
+	if dsn == "" {
+		t.Skip("KAIRO_SDK_PG_DSN not set")
+	}
+	ctx := context.Background()
+	prefix := fmt.Sprintf("kgolock%d_", os.Getpid())
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	drop := func() {
+		for _, tbl := range []string{"run", "counter", "event", "timer", "lease", "rate"} {
+			db.ExecContext(ctx, "DROP TABLE IF EXISTS "+prefix+tbl)
+		}
+	}
+	drop()
+	t.Cleanup(drop)
+	open := func() kairo.Store {
+		d, err := sql.Open("pgx", dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { d.Close() })
+		s, err := kairo.NewSQLStore(d, kairo.Postgres, prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if err := open().Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	running, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer running.Rollback()
+	if _, err := running.ExecContext(ctx, "LOCK TABLE "+prefix+"run IN ROW EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- open().Init(ctx) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var n int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = $1::regclass`, prefix+"run").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n > 0 {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("initialization did not wait for the run table: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("initialization never asked for the run table")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	probe, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, lockErr := probe.ExecContext(ctx, "LOCK TABLE "+prefix+"lease IN ROW EXCLUSIVE MODE NOWAIT")
+	probe.Rollback()
+	if lockErr != nil {
+		t.Fatalf("initialization holds the lease table while it waits for the run table: %v", lockErr)
+	}
+	if err := running.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
