@@ -118,3 +118,39 @@ func uvarint(b []byte) (uint64, int) {
 	}
 	return 0, 0
 }
+
+// Keys whose current key is not there for a while (a key service down).
+type absentKeys struct {
+	seal.Keys
+	absent int
+}
+
+func (k *absentKeys) Current() (uint32, []byte, error) {
+	if k.absent > 0 {
+		k.absent--
+		return 0, nil, errors.New("key service unavailable")
+	}
+	return k.Keys.Current()
+}
+
+// A batch that cannot be sealed is not written: the error is transient,
+// for the committer to try the batch again, not a failed log.
+func TestEncryptedSinkSealingFailureIsTransient(t *testing.T) {
+	inner := &wal.MemSink{}
+	k := &absentKeys{Keys: keys(t), absent: 1}
+	s := wal.Encrypted(inner, k, "shard-000/file")
+	batch := wal.Frame(nil, []byte("r"))
+	if err := s.Append(batch); !errors.Is(err, wal.ErrTransient) {
+		t.Fatalf("sealing failure: %v, want ErrTransient", err)
+	}
+	if inner.Next() != 1 {
+		t.Fatalf("something was written: next LSN %d", inner.Next())
+	}
+	if err := s.Append(batch); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	if err := s.ReadAll(func(uint64, []byte) error { n++; return nil }); err != nil || n != 1 {
+		t.Fatalf("%d records, %v", n, err)
+	}
+}

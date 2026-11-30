@@ -1121,6 +1121,12 @@ func (s *shard) ack(t Tier, lsn uint64, err error) {
 		s.dropAdmitted(l)
 		return
 	}
+	if l.failed != nil {
+		// A write after the failure cannot make what came before it
+		// durable (the committer writes nothing more once a log fails):
+		// what is held stays held.
+		return
+	}
 	if lsn > l.durable {
 		l.durable = lsn
 	}
