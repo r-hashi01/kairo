@@ -453,6 +453,11 @@ func (a *API) claimWorkflow(w http.ResponseWriter, r *http.Request) {
 		if req.RunID != "" {
 			directAt := a.metricStart()
 			ri, getErr := a.E.GetInput(ctx, req.RunID)
+			if errors.Is(getErr, engine.ErrFenced) {
+				a.claimMetric("direct", "failed", directAt)
+				fail(w, http.StatusServiceUnavailable, getErr)
+				return
+			}
 			if getErr == nil && driveMatch(req, ri) {
 				claim, ok, claimErr := a.E.ClaimWorkflow(ctx, req.RunID, req.Owner, time.Duration(req.LeaseMS)*time.Millisecond)
 				if claimErr != nil {
@@ -477,6 +482,12 @@ func (a *API) claimWorkflow(w http.ResponseWriter, r *http.Request) {
 		scanAt := a.metricStart()
 		rows, err := a.E.DriveCandidates(ctx)
 		if err != nil {
+			if ctx.Err() == nil {
+				// Not the caller's deadline: the engine stopped (ADR 0091).
+				a.claimMetric("scan", "failed", scanAt)
+				fail(w, http.StatusServiceUnavailable, err)
+				return
+			}
 			a.claimMetric("scan", "cancelled", scanAt)
 			reply(w, http.StatusOK, driveClaimResponse{})
 			return
@@ -484,6 +495,11 @@ func (a *API) claimWorkflow(w http.ResponseWriter, r *http.Request) {
 		var next int64
 		for _, row := range rows {
 			ri, err := a.E.GetInput(ctx, row.Run.RunID)
+			if errors.Is(err, engine.ErrFenced) {
+				a.claimMetric("scan", "failed", scanAt)
+				fail(w, http.StatusServiceUnavailable, err)
+				return
+			}
 			if err != nil || !driveMatch(req, ri) {
 				continue
 			}
@@ -655,6 +671,11 @@ func (a *API) streamRun(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if ri, err := a.E.Wait(ctx, id); err == nil {
 		writeEvent(w, "done", ri)
+		fl.Flush()
+	} else if errors.Is(err, engine.ErrFenced) {
+		// The engine stopped (ADR 0091): say why the stream ends without a
+		// result, so the client goes to the new owner.
+		writeEvent(w, "error", map[string]string{"error": err.Error()})
 		fl.Flush()
 	}
 }
