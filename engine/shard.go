@@ -48,8 +48,13 @@ type shard struct {
 	feedOut   []FeedEntry
 	feedBound [tierCount]uint64
 	feedWait  []*run
-	fired     []timerRef
-	now       int64
+	// Per tier: the last LSN of traces handed to the feed, and the LSN up
+	// to which the feed was told the log is durable (it delivers them only
+	// once they are).
+	feedLogged [tierCount]uint64
+	feedTold   [tierCount]uint64
+	fired      []timerRef
+	now        int64
 	// inputWaits: GetInput's replies for evicted runs being loaded for
 	// them (made on first use: no cost to runs nobody asks about).
 	inputWaits map[*run][]chan queryReply
@@ -1118,10 +1123,20 @@ func (s *shard) ack(t Tier, lsn uint64, err error) {
 		l.failed = err
 		s.e.starts.FailRound(sched.StartKey{Shard: s.id, Tier: int(t)}, lsn)
 		log.Printf("kairo: shard %d: %s log write failed: %v", s.id, t, err)
+		s.dropAdmitted(l)
+		return
+	}
+	if l.failed != nil {
+		// A write after the failure cannot make what came before it
+		// durable (the committer writes nothing more once a log fails):
+		// what is held stays held.
 		return
 	}
 	if lsn > l.durable {
 		l.durable = lsn
+	}
+	if s.e.feed != nil && t >= TierFile && l.failed == nil {
+		s.feedDurable(t, l.durable)
 	}
 	i := 0
 	var starts []*sched.StartTicket
@@ -1148,6 +1163,25 @@ func (s *shard) ack(t Tier, lsn uint64, err error) {
 	}
 	s.e.starts.ConfirmRound(sched.StartKey{Shard: s.id, Tier: int(t)}, lsn, starts, s.e.cfg.Now())
 	s.maybeCompact(l)
+}
+
+// dropAdmitted gives back the credit of the real steps held on failed log l
+// for their intent (ADR 0085), as admitted does for one admitted after the
+// failure: their intent will never be durable, so they are never handed
+// over, and their workers serve other shards meanwhile. The steps stay
+// dispatched; a restart recovers them. Whatever else is held stays held.
+func (s *shard) dropAdmitted(l *shardLog) {
+	kept := l.held[:0]
+	for _, h := range l.held {
+		if h.kind != hAdmitted {
+			kept = append(kept, h)
+			continue
+		}
+		h.run.holds--
+		s.e.disp.Finish(h.task, sched.Outcome{})
+	}
+	clear(l.held[len(kept):])
+	l.held = kept
 }
 
 func (s *shard) release(h held) {

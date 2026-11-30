@@ -326,6 +326,10 @@ func (s *shard) doneAck(lsn uint64, err error) {
 		log.Printf("kairo: shard %d: done log write failed: %v", s.id, err)
 		return
 	}
+	if d.failed != nil {
+		// As for the run logs (shard.ack): nothing after a failure is durable.
+		return
+	}
 	d.durable = max(d.durable, lsn)
 	i := 0
 	for ; i < len(d.waiting) && d.waiting[i].lsn <= d.durable; i++ {
