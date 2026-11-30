@@ -28,6 +28,7 @@ func (e *Engine) fence(err error) {
 		// No new command from here on: what was handed out sees its
 		// context end, as when the engine closes.
 		e.closeDispatcher()
+		e.notifyDrive() // long polls for a workflow claim ask again, and get ErrFenced
 		// The rest of Close waits for the shard loops, and this may run on
 		// one: stop from a goroutine of its own (once per engine), after
 		// Start, which may be running (recovery writes too), is done.

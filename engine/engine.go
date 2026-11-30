@@ -617,6 +617,7 @@ func (e *Engine) closeEngine() {
 	for _, s := range e.shards {
 		s.close()
 	}
+	e.live.CloseAll() // streams end: nothing is published any more
 	e.obs.Close()
 	e.metrics.Close()
 }
