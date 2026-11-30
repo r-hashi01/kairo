@@ -53,7 +53,9 @@ const (
 // Tick or Signal drives it on later.
 var ErrSuspended = errors.New("kairo: the workflow waits")
 
-// ErrCancelled: the workflow was cancelled.
+// ErrCancelled: the workflow was cancelled. A workflow function that
+// returns an error that is ErrCancelled (a cancelled call, wait or child
+// workflow it did not handle) ends cancelled, not failed (ADR 0089).
 var ErrCancelled = errors.New("kairo: cancelled")
 
 // ErrStopped: the caller stopped waiting (its context ended), or the
@@ -1470,6 +1472,14 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 			return nil, fmt.Errorf("workflow %s: %w", id, ErrStopped)
 		}
 		cancel() // no branch left may start another child while the tree settles
+		if errors.Is(err, ErrCancelled) {
+			// A cancellation the function did not handle cancels the
+			// workflow, from whichever process it came (ADR 0089).
+			if cerr := k.cancelTree(ctx, id); cerr != nil {
+				return nil, cerr
+			}
+			return k.workflowOutcome(ctx, id, err)
+		}
 		if signalErr := k.finishWorkflow(ctx, id, map[string]any{"ok": false, "error": err.Error()}); signalErr != nil {
 			return nil, signalErr
 		}
@@ -2006,6 +2016,24 @@ func (k *Kairo) Cancel(ctx context.Context, id string) (retErr error) {
 			k.mu.Unlock()
 		}()
 	}
+	if err := k.cancelTree(ctx, id); err != nil {
+		return err
+	}
+	ri, err := k.runs.wait(ctx, id)
+	if err != nil {
+		return err
+	}
+	settled = true
+	if ri.Status == "cancelled" {
+		return nil
+	}
+	return fmt.Errorf("workflow %s is %s: %w", id, ri.Status, ErrRunSettled)
+}
+
+// cancelTree cancels workflow id as a tree: its unfinished descendants
+// deepest first, then it, then what was made meanwhile (ADR 0062).
+// Idempotent.
+func (k *Kairo) cancelTree(ctx context.Context, id string) error {
 	for {
 		if err := k.settleDescendants(ctx, id); err != nil {
 			return err
@@ -2019,18 +2047,7 @@ func (k *Kairo) Cancel(ctx context.Context, id string) (retErr error) {
 		}
 		break
 	}
-	if err := k.settleDescendants(ctx, id); err != nil {
-		return err
-	}
-	ri, err := k.runs.wait(ctx, id)
-	if err != nil {
-		return err
-	}
-	settled = true
-	if ri.Status == "cancelled" {
-		return nil
-	}
-	return fmt.Errorf("workflow %s is %s: %w", id, ri.Status, ErrRunSettled)
+	return k.settleDescendants(ctx, id)
 }
 
 // Get describes run id (a workflow or a call).

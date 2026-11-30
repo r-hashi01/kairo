@@ -233,6 +233,90 @@ class DrivingTest(unittest.TestCase):
 
         asyncio.run(main())
 
+    def test_cancelling_from_another_process_cancels_the_workflow(self) -> None:
+        """Cancelled from another process, the workflow ends cancelled, not
+        failed by its driver seeing a cancelled call first (issue #128, ADR
+        0089). The canceller's steps are taken one at a time: its wait first,
+        as cancel settles the descendants; the driver, notified, sees it
+        before the root is cancelled; then the root."""
+        path = self.path("cancel-elsewhere.db")
+
+        async def main() -> None:
+            a = await self.open(path, store=SQLiteStore(path, notify=True))
+            b = await self.open(path, store=SQLiteStore(path, notify=True))
+            try:
+                for k in (a, b):
+
+                    @k.workflow("held")
+                    async def held(ctx, _):
+                        return await ctx.wait_for("go")
+
+                await a.start()
+                await b.start()
+                res = asyncio.ensure_future(a.run("held", None, id="elsewhere-1"))
+                await wait_until(lambda: bool(children(path, "elsewhere-1")))
+                await b.cancel(children(path, "elsewhere-1")[0])
+                await wait_until(lambda: self.status(path, "elsewhere-1") in DONE)
+                await b.cancel("elsewhere-1")
+                with self.assertRaises(Cancelled):
+                    await res
+                self.assertEqual(self.status(path, "elsewhere-1"), "cancelled")
+                await b.cancel("elsewhere-1")  # idempotent
+            finally:
+                await a.close()
+                await b.close()
+
+        asyncio.run(main())
+
+    def test_cancelled_child_caught_or_not_by_its_parent(self) -> None:
+        """Cancelling only a child: a parent that does not catch it ends
+        cancelled too; one that catches it ends as it returns (ADR 0089)."""
+
+        async def case(caught: bool) -> None:
+            path = self.path(f"child-cancel-{caught}.db")
+            k = await self.open(path)
+
+            @k.workflow("inner")
+            async def inner(ctx, _):
+                return await ctx.wait_for("go")
+
+            @k.workflow("outer")
+            async def outer(ctx, _):
+                try:
+                    return await ctx.workflow("inner")
+                except Cancelled:
+                    if caught:
+                        return "caught"
+                    raise
+
+            await k.start()
+            id = f"child-cancel-{caught}"
+            res = asyncio.ensure_future(k.run("outer", None, id=id))
+            found: list[str] = []
+
+            def waiting() -> bool:
+                kids = children(path, id)
+                if kids and children(path, kids[0]):
+                    found.append(kids[0])
+                    return True
+                return False
+
+            await wait_until(waiting)
+            await k.cancel(found[0])
+            if caught:
+                self.assertEqual(await res, "caught")
+                self.assertEqual(self.status(path, id), "completed")
+            else:
+                with self.assertRaises(Cancelled):
+                    await res
+                self.assertEqual(self.status(path, id), "cancelled")
+            self.assertEqual(self.status(path, found[0]), "cancelled")
+            await k.close()
+
+        for caught in (False, True):
+            with self.subTest(caught=caught):
+                asyncio.run(case(caught))
+
     def test_unreached_child_is_cancelled_before_parent_settles(self) -> None:
         """A replay that takes another path cancels the child left by the
         stopped process without recovering its action first (ADR 0062)."""

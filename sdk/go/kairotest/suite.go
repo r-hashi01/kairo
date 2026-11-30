@@ -41,6 +41,7 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 		"ExternalParentSettlementRace":       testExternalParentSettlementRace,
 		"StopWaitingIsNotCancel":             testStopWaitingIsNotCancel,
 		"CancelReachesChildren":              testCancelReachesChildren,
+		"UncaughtCancellation":               testUncaughtCancellation,
 		"PanicIsAFailure":                    testPanicIsAFailure,
 		"StoppedDriverIsTakenUp":             testStoppedDriverIsTakenUp,
 		"WaitingStepsAreNotLeftForReview":    testWaitingStepsAreNotLeftForReview,
@@ -881,6 +882,68 @@ func testCancelReachesChildren(t *testing.T, open Opener) {
 		t.Fatalf("%v", err)
 	}
 	<-stopped
+}
+
+// Cancelling only a child: a parent that does not handle it ends cancelled
+// too; one that handles it ends as it returns (ADR 0089).
+func testUncaughtCancellation(t *testing.T, open Opener) {
+	for _, caught := range []bool{false, true} {
+		t.Run(fmt.Sprintf("caught=%v", caught), func(t *testing.T) {
+			k, err := kairo.Open(context.Background(), kairo.Options{Store: open()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k.Close()
+			kairo.Workflow(k, "inner", func(ctx *kairo.Context, _ any) (string, error) { return kairo.WaitFor[string](ctx, "go") })
+			kairo.Workflow(k, "outer", func(ctx *kairo.Context, _ any) (string, error) {
+				out, err := kairo.Child[string](ctx, "inner", nil)
+				if caught && errors.Is(err, kairo.ErrCancelled) {
+					return "caught", nil
+				}
+				return out, err
+			})
+			k.Start(context.Background())
+			id := fmt.Sprintf("uncaught-%v", caught)
+			type result struct {
+				out string
+				err error
+			}
+			res := make(chan result, 1)
+			go func() {
+				out, err := kairo.Run[string](context.Background(), k, "outer", nil, kairo.WithID(id))
+				res <- result{out, err}
+			}()
+			var inner string
+			waitUntil(t, func() bool {
+				kids, err := k.Children(context.Background(), id)
+				if err != nil || len(kids) == 0 {
+					return false
+				}
+				inner = kids[0].RunID
+				waits, err := k.Children(context.Background(), inner)
+				return err == nil && len(waits) > 0
+			})
+			if err := k.Cancel(context.Background(), inner); err != nil {
+				t.Fatal(err)
+			}
+			r := <-res
+			want := "cancelled"
+			if caught {
+				want = "completed"
+				if r.err != nil || r.out != "caught" {
+					t.Fatalf("outer: %q %v", r.out, r.err)
+				}
+			} else if !errors.Is(r.err, kairo.ErrCancelled) {
+				t.Fatalf("outer: %q %v", r.out, r.err)
+			}
+			if ri, err := k.Get(context.Background(), id); err != nil || ri.Status != want {
+				t.Fatalf("outer after the child's cancel: %+v %v", ri, err)
+			}
+			if ri, err := k.Get(context.Background(), inner); err != nil || ri.Status != "cancelled" {
+				t.Fatalf("inner: %+v %v", ri, err)
+			}
+		})
+	}
 }
 
 // A workflow that panics fails; the process goes on.

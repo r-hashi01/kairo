@@ -3,6 +3,7 @@ package storetest
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -56,6 +57,77 @@ func TestSQLiteNotifyPublishesAfterCommit(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("SQLite notification was not delivered")
+	}
+}
+
+// Cancelled from another process, the workflow ends cancelled, not failed
+// by its driver seeing a cancelled call first (issue #128, ADR 0089). The
+// canceller's steps are taken one at a time: its wait first, as Cancel
+// settles the descendants; the driver, notified, sees it before the root
+// is cancelled; then the root.
+func TestSQLiteCancelFromAnotherProcess(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kairo.db")
+	open := func() *kairo.Kairo {
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		store, err := kairo.NewSQLStore(db, kairo.SQLite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k, err := kairo.Open(context.Background(), kairo.Options{Store: sqlitenotify.Wrap(store, path)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { k.Close() })
+		kairo.Workflow(k, "held", func(ctx *kairo.Context, _ any) (string, error) { return kairo.WaitFor[string](ctx, "go") })
+		k.Start(context.Background())
+		return k
+	}
+	a, b := open(), open()
+	res := make(chan error, 1)
+	go func() {
+		_, err := kairo.Run[string](context.Background(), a, "held", nil, kairo.WithID("elsewhere-1"))
+		res <- err
+	}()
+	until := func(what string, cond func() bool) {
+		t.Helper()
+		for i := 0; !cond(); i++ {
+			if i == 400 {
+				t.Fatal(what)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	var wait string
+	until("no wait made", func() bool {
+		kids, err := b.Children(context.Background(), "elsewhere-1")
+		if err != nil || len(kids) == 0 {
+			return false
+		}
+		wait = kids[0].RunID
+		return true
+	})
+	if err := b.Cancel(context.Background(), wait); err != nil {
+		t.Fatal(err)
+	}
+	until("the driver did not settle the workflow", func() bool {
+		ri, err := b.Get(context.Background(), "elsewhere-1")
+		return err == nil && ri.Finished()
+	})
+	if err := b.Cancel(context.Background(), "elsewhere-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-res; !errors.Is(err, kairo.ErrCancelled) {
+		t.Fatalf("driver: %v", err)
+	}
+	if ri, err := b.Get(context.Background(), "elsewhere-1"); err != nil || ri.Status != "cancelled" {
+		t.Fatalf("%+v %v", ri, err)
+	}
+	if err := b.Cancel(context.Background(), "elsewhere-1"); err != nil {
+		t.Fatalf("again: %v", err)
 	}
 }
 
