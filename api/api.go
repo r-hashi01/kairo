@@ -34,6 +34,7 @@ type API struct {
 
 	registry   registryState
 	catalogOps *catalogFileOps
+	longPoll   func() // tests: called as a workflow claim starts to wait
 }
 
 const (
@@ -75,9 +76,10 @@ func reply(w http.ResponseWriter, code int, v any) {
 }
 
 func fail(w http.ResponseWriter, code int, err error) {
-	if errors.Is(err, engine.ErrFenced) {
-		// Another kairod took over the storage (ADR 0091): the outcome is
-		// unknown here, not a failure of the request. Ask the new owner.
+	if errors.Is(err, engine.ErrFenced) || errors.Is(err, engine.ErrClosed) {
+		// Another kairod took over the storage (ADR 0091), or this one is
+		// stopping: the outcome is unknown here, not a failure of the
+		// request. Ask again (the new owner, or after the restart).
 		code = http.StatusServiceUnavailable
 	}
 	reply(w, code, map[string]string{"error": err.Error()})
@@ -531,6 +533,9 @@ func (a *API) claimWorkflow(w http.ResponseWriter, r *http.Request) {
 			a.claimMetric("scan", "empty", scanAt)
 			reply(w, http.StatusOK, driveClaimResponse{NextAt: next})
 			return
+		}
+		if a.longPoll != nil {
+			a.longPoll() // tests: the claim is about to wait
 		}
 		var timer <-chan time.Time
 		var stop *time.Timer
