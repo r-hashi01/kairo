@@ -19,6 +19,11 @@ type Dialect struct {
 	// ForUpdate is appended to the fencing SELECT to lock the meta row
 	// (" FOR UPDATE"); empty where the database has a single writer.
 	ForUpdate string
+	// ForShare is appended to the SELECT that checks a namespace's owner
+	// before a snapshot or blob changes (ADR 0091): a shared lock that a
+	// claim's UPDATE waits for (" FOR SHARE"). Empty: ForUpdate is used,
+	// which serializes those changes.
+	ForShare string
 	// MultiRowInsert: INSERT ... VALUES (...), (...) is supported.
 	MultiRowInsert bool
 	// InsertRows, if set, builds a multi-row INSERT of rows rows into
