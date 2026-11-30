@@ -12,6 +12,11 @@
 //     or may not have committed, so the sink then refuses further appends.
 //   - Fencing: opening a log bumps its owner epoch; appends and retires
 //     check it under a row lock, so only the latest opener can write.
+//   - Ownership (ADR 0091): NewBackend claims the whole namespace. The
+//     claim fences every log in it at once, and the backend's Store checks
+//     the namespace's owner in the same transaction as each change, so an
+//     engine that was taken over cannot change snapshots or blobs, even
+//     from I/O it queued before.
 package sqlstore
 
 import (
@@ -46,7 +51,8 @@ var (
 	prefixRe    = regexp.MustCompile(`^[a-z][a-z0-9_]{0,30}$`)
 	namespaceRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 
-	// ErrFenced: another process opened the same log after this one.
+	// ErrFenced: another process opened the same log, or claimed the
+	// namespace, after this one.
 	ErrFenced = errors.New("sqlstore: log taken over by a newer owner")
 )
 
@@ -86,6 +92,8 @@ type queries struct {
 	blobInsert  string
 	blobGet     string
 	blobGroup   string // delete a bounded batch of names in [p1, p2)
+	ownerCheck  string // a namespace's owner epoch (locks the row against a claim)
+	fenceLogs   string // bump the owner epoch of every log in [p1, p2)
 }
 
 func buildQueries(d *Dialect, prefix string) *queries {
@@ -102,6 +110,12 @@ func buildQueries(d *Dialect, prefix string) *queries {
 		fmt.Sprintf("%s%s (k %s NOT NULL, part %s NOT NULL, data %s, PRIMARY KEY (k, part))", create, obj, d.IDType, d.BigInt, d.BytesType),
 	}
 	q.metaSelect = fmt.Sprintf("SELECT owner_epoch, next_lsn FROM %s WHERE log_id = %s%s", meta, p(1), d.ForUpdate)
+	lock := d.ForShare
+	if lock == "" {
+		lock = d.ForUpdate
+	}
+	q.ownerCheck = fmt.Sprintf("SELECT owner_epoch FROM %s WHERE log_id = %s%s", meta, p(1), lock)
+	q.fenceLogs = fmt.Sprintf("UPDATE %s SET owner_epoch = owner_epoch + 1 WHERE log_id >= %s AND log_id < %s", meta, p(1), p(2))
 	q.metaInsert = fmt.Sprintf("INSERT INTO %s (log_id, next_lsn, owner_epoch) VALUES (%s, 1, 1)", meta, p(1))
 	q.metaClaim = fmt.Sprintf("UPDATE %s SET owner_epoch = owner_epoch + 1 WHERE log_id = %s", meta, p(1))
 	q.metaAdvance = fmt.Sprintf("UPDATE %s SET next_lsn = %s WHERE log_id = %s", meta, p(1), p(2))
@@ -187,6 +201,7 @@ type Sink struct {
 	epoch  int64
 	next   uint64
 	broken error
+	owner  *owner // nil unless opened by a Backend
 }
 
 var _ wal.Sink = (*Sink)(nil)
@@ -199,15 +214,20 @@ func OpenSink(db *sql.DB, d Dialect, logID string, o Options) (*Sink, error) {
 	if err != nil {
 		return nil, err
 	}
+	return openSink(db, q, o, logID, nil)
+}
+
+func openSink(db *sql.DB, q *queries, o Options, logID string, own *owner) (*Sink, error) {
 	full := o.Namespace + "/" + logID
 	if len(full) > MaxKeyLen {
 		return nil, fmt.Errorf("sqlstore: log id longer than %d bytes", MaxKeyLen)
 	}
-	s := &Sink{db: db, q: q, o: o, logID: full}
+	s := &Sink{db: db, q: q, o: o, logID: full, owner: own}
+	var err error
 	// A concurrent first open may lose the INSERT race; retry once.
 	for attempt := 0; ; attempt++ {
 		err = s.claim()
-		if err == nil || attempt == 2 {
+		if err == nil || attempt == 2 || errors.Is(err, ErrFenced) {
 			break
 		}
 	}
@@ -229,6 +249,13 @@ func (s *Sink) claim() error {
 		return err
 	}
 	defer tx.Rollback()
+	if s.owner != nil {
+		// A backend opens its logs only while it owns the namespace: one
+		// taken over must not take a log back.
+		if err := s.owner.check(ctx, tx); err != nil {
+			return err
+		}
+	}
 	res, err := tx.ExecContext(ctx, s.q.metaClaim, s.logID)
 	if err != nil {
 		return err
@@ -391,10 +418,11 @@ func (s *Sink) Close() error { return nil }
 // Store is a blob.Store. Objects larger than the dialect's PartSize are
 // split into rows; Put replaces an object in one transaction.
 type Store struct {
-	db   *sql.DB
-	q    *queries
-	o    Options
-	part int
+	db    *sql.DB
+	q     *queries
+	o     Options
+	part  int
+	owner *owner // nil unless opened by a Backend
 }
 
 var (
@@ -418,6 +446,23 @@ func (s *Store) name(key string) (string, error) {
 	return full, nil
 }
 
+// begin starts a transaction that changes objects: for a backend's store,
+// it first checks, under a lock a claim waits for, that the backend still
+// owns the namespace (ADR 0091).
+func (s *Store) begin(ctx context.Context) (*sql.Tx, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if s.owner != nil {
+		if err := s.owner.check(ctx, tx); err != nil {
+			tx.Rollback()
+			return nil, err
+		}
+	}
+	return tx, nil
+}
+
 func (s *Store) Put(key string, data []byte) error {
 	name, err := s.name(key)
 	if err != nil {
@@ -425,7 +470,7 @@ func (s *Store) Put(key string, data []byte) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), s.o.StatementTimeout)
 	defer cancel()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -487,13 +532,8 @@ func (s *Store) DeleteGroup(group string) error {
 	}
 	hi := lo[:len(lo)-1] + "0"
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), s.o.StatementTimeout)
-		res, err := s.db.ExecContext(ctx, s.q.blobGroup, lo, hi)
-		cancel()
-		if err != nil {
-			return err
-		}
-		if n, err := res.RowsAffected(); err != nil || n == 0 {
+		n, err := s.exec(s.q.blobGroup, lo, hi)
+		if err != nil || n == 0 {
 			return err
 		}
 	}
@@ -504,8 +544,107 @@ func (s *Store) Delete(key string) error {
 	if err != nil {
 		return err
 	}
+	_, err = s.exec(s.q.blobDelete, name)
+	return err
+}
+
+// exec runs one changing statement, in its own transaction when there is
+// an owner to check (see begin), and returns the rows it affected.
+func (s *Store) exec(stmt string, args ...any) (int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.o.StatementTimeout)
 	defer cancel()
-	_, err = s.db.ExecContext(ctx, s.q.blobDelete, name)
-	return err
+	if s.owner == nil {
+		res, err := s.db.ExecContext(ctx, stmt, args...)
+		if err != nil {
+			return 0, err
+		}
+		return res.RowsAffected()
+	}
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, stmt, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return n, tx.Commit()
+}
+
+// owner is a claim on a namespace (ADR 0091): the row named after the
+// namespace in the log meta table holds its owner epoch. Log ids are
+// "namespace/...", so that row is never a log.
+type owner struct {
+	db    *sql.DB
+	q     *queries
+	o     Options
+	epoch int64
+}
+
+// claimNamespace makes the caller the namespace's owner: in one
+// transaction, it bumps the namespace's epoch and that of every log in it,
+// so the previous owner can change nothing from the commit on (its sinks
+// and its store are fenced). A failed claim commits nothing and leaves the
+// current owner in place.
+func claimNamespace(db *sql.DB, q *queries, o Options) (*owner, error) {
+	own := &owner{db: db, q: q, o: o}
+	var err error
+	for attempt := 0; attempt < 3; attempt++ { // a concurrent first claim may lose the INSERT race
+		if err = own.claim(); err == nil {
+			return own, nil
+		}
+	}
+	return nil, fmt.Errorf("sqlstore: claiming namespace %s: %w", o.Namespace, err)
+}
+
+func (w *owner) claim() error {
+	ctx, cancel := context.WithTimeout(context.Background(), w.o.StatementTimeout)
+	defer cancel()
+	tx, err := w.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	ns := w.o.Namespace
+	res, err := tx.ExecContext(ctx, w.q.metaClaim, ns)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if _, err := tx.ExecContext(ctx, w.q.metaInsert, ns); err != nil {
+			return err
+		}
+	}
+	var next uint64
+	if err := tx.QueryRowContext(ctx, w.q.metaSelect, ns).Scan(&w.epoch, &next); err != nil {
+		return err
+	}
+	// Every log of the namespace: names compare as bytes (ADR 0025), so
+	// [ns+"/", ns+"0") is exactly the names starting with ns+"/".
+	if _, err := tx.ExecContext(ctx, w.q.fenceLogs, ns+"/", ns+"0"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// check fails with ErrFenced unless w still owns the namespace. It locks
+// the namespace's row in tx, so a claim waits for tx to end: a change
+// made in tx commits before the claim or not at all.
+func (w *owner) check(ctx context.Context, tx *sql.Tx) error {
+	var epoch int64
+	if err := tx.QueryRowContext(ctx, w.q.ownerCheck, w.o.Namespace).Scan(&epoch); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrFenced
+		}
+		return err
+	}
+	if epoch != w.epoch {
+		return ErrFenced
+	}
+	return nil
 }

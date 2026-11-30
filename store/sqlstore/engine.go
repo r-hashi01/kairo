@@ -11,7 +11,8 @@ import (
 // Sinks returns an engine.Config.Sinks function storing each shard's file
 // tier log in db as "shard-NNN/file". The memory tier keeps wal.MemSink.
 // Use the database only where it is at least as durable as a local file;
-// it is not reported as the replicated tier.
+// it is not reported as the replicated tier. These logs do not claim the
+// namespace; NewBackend does (ADR 0091).
 func Sinks(db *sql.DB, d Dialect, o Options) func(engine.Tier, int) (wal.Sink, error) {
 	return func(t engine.Tier, shard int) (wal.Sink, error) {
 		switch t {
@@ -41,7 +42,10 @@ func DoneLogs(db *sql.DB, d Dialect, o Options) func(int) (wal.Sink, error) {
 }
 
 // Backend bundles what engine.Config needs: Sinks and DoneLogs for the
-// logs and one Store for snapshots and blobs.
+// logs and one Store for snapshots and blobs. It owns its namespace (ADR
+// 0091): another NewBackend on the same namespace takes it over, and from
+// then on this backend can change nothing in it, neither logs nor
+// snapshots nor blobs.
 type Backend struct {
 	Sinks    func(engine.Tier, int) (wal.Sink, error)
 	DoneLogs func(int) (wal.Sink, error)
@@ -53,12 +57,35 @@ func (b *Backend) Configure(cfg *engine.Config) {
 	cfg.Sinks, cfg.DoneLogs, cfg.Snapshots, cfg.Blobs = b.Sinks, b.DoneLogs, b.Store, b.Store
 }
 
-// NewBackend creates the tables (unless Options.SkipCreate) and returns
-// the backend for db.
+// NewBackend creates the tables (unless Options.SkipCreate), claims the
+// namespace and returns the backend for db.
 func NewBackend(db *sql.DB, d Dialect, o Options) (*Backend, error) {
-	st, err := OpenStore(db, d, o)
+	q, err := prepare(db, &d, &o)
 	if err != nil {
 		return nil, err
 	}
-	return &Backend{Sinks: Sinks(db, d, o), DoneLogs: DoneLogs(db, d, o), Store: st}, nil
+	own, err := claimNamespace(db, q, o)
+	if err != nil {
+		return nil, err
+	}
+	open := func(logID string) (wal.Sink, error) {
+		s, err := openSink(db, q, o, logID, own)
+		if err != nil {
+			return nil, err // not a typed nil inside the interface
+		}
+		return s, nil
+	}
+	return &Backend{
+		Sinks: func(t engine.Tier, shard int) (wal.Sink, error) {
+			switch t {
+			case engine.TierMemory:
+				return &wal.MemSink{}, nil
+			case engine.TierFile:
+				return open(fmt.Sprintf("shard-%03d/file", shard))
+			}
+			return nil, nil
+		},
+		DoneLogs: func(shard int) (wal.Sink, error) { return open(fmt.Sprintf("shard-%03d/done", shard)) },
+		Store:    &Store{db: db, q: q, o: o, part: d.PartSize, owner: own},
+	}, nil
 }

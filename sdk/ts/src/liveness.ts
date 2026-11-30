@@ -111,7 +111,14 @@ export class PgLiveness implements Liveness {
 	async hold(owner: string): Promise<void> {
 		const c = await this.pool.connect();
 		(c as unknown as { on?: (e: string, f: () => void) => void }).on?.('error', () => (this.broken = true));
-		await c.query("SELECT pg_advisory_lock(hashtextextended('kairo.owner:' || $1, 0))", [owner]);
+		try {
+			await c.query("SELECT pg_advisory_lock(hashtextextended('kairo.owner:' || $1, 0))", [owner]);
+		} catch (err) {
+			// The server may have taken the lock before the response failed.
+			// Destroy the session so it cannot keep the lock in the pool.
+			(c.release as (destroy?: boolean) => void)(true);
+			throw err;
+		}
 		this.client = c;
 		this.owner = owner;
 	}

@@ -27,12 +27,13 @@ func limited(t, w string, n int) string {
 var MySQL = sqlstore.Dialect{
 	Name: "mysql", Placeholder: sqlstore.Q,
 	IDType: "VARBINARY(512)", BigInt: "BIGINT", BytesType: "LONGBLOB",
-	ForUpdate: " FOR UPDATE", MultiRowInsert: true, DeleteLimited: limited,
+	ForUpdate: " FOR UPDATE", ForShare: " FOR SHARE", MultiRowInsert: true, DeleteLimited: limited,
 	PartSize: 1 << 20, RetireBatch: 10000,
 }
 
 // TiDB is the TiDB dialect: smaller retire batches and parts, to stay
-// under TiDB's entry and transaction size limits.
+// under TiDB's entry and transaction size limits. No ForShare: by
+// default TiDB takes no shared row lock for FOR SHARE.
 var TiDB = sqlstore.Dialect{
 	Name: "tidb", Placeholder: sqlstore.Q,
 	IDType: "VARBINARY(512)", BigInt: "BIGINT", BytesType: "LONGBLOB",
