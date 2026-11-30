@@ -69,7 +69,10 @@ class ResultLostError(Exception):
 
 
 class Cancelled(Exception):
-    """The workflow was cancelled."""
+    """The workflow was cancelled. A workflow function that ends with an
+    exception that is, or whose __cause__ chain reaches, a Cancelled (a
+    cancelled call, wait or child workflow it did not catch) ends
+    cancelled, not failed (ADR 0089)."""
 
 
 class RunSettledError(Exception):
@@ -181,6 +184,18 @@ class CallError(RuntimeError):
 
 class _CancelledCall(CallError, Cancelled):
     """A call that was cancelled: caught as CallError or as Cancelled."""
+
+
+def _caused_by_cancellation(e: BaseException | None) -> bool:
+    """Whether a function ended with a cancellation it did not catch: what
+    it raised, or its __cause__ chain, is a Cancelled (ADR 0089)."""
+    for _ in range(64):
+        if e is None:
+            return False
+        if isinstance(e, Cancelled):
+            return True
+        e = e.__cause__
+    return False
 
 
 def _call_error(run_id: str, plan: str, status: str, message: str = "") -> CallError:
@@ -1875,14 +1890,7 @@ class Kairo:
             _set(stop)
         settled = False
         try:
-            while True:
-                await self._settle_descendants(id)
-                try:
-                    await self.backend.cancel(id)
-                    break
-                except ChildrenUnsettledError:
-                    pass
-            await self._settle_descendants(id)
+            await self._cancel_tree(id)
             info = await self.backend.wait(id)
             settled = True
             if info.get("status") != "cancelled":
@@ -2053,7 +2061,8 @@ class Kairo:
         self._driving_ids.add(id)
         div = Divergence(id, lambda: self.backend.children(id), lambda r: self._has_effect(id, r))
         ctx = Context(self, id, stop, cancelled, div=div)
-        # A function that raises, at once or later, fails the workflow; one
+        # A function that raises, at once or later, fails the workflow
+        # (unless what it raises comes from a cancellation, ADR 0089); one
         # that does not stop when the workflow is cancelled or the process
         # closes is left behind.
         body = asyncio.ensure_future(_call(fn, ctx, input))
@@ -2126,8 +2135,13 @@ class Kairo:
                 failed, cause = True, e
             if failed:
                 assert cause is not None
-                error = str(cause) or type(cause).__name__
                 _set(stop)
+                if _caused_by_cancellation(cause):
+                    # A cancellation the function did not catch cancels the
+                    # workflow, from whichever process it came (ADR 0089).
+                    await self._cancel_tree(id)
+                    return await self._workflow_outcome(id, cause)
+                error = str(cause) or type(cause).__name__
                 await self._finish_workflow(id, {"ok": False, "error": error})
                 return await self._workflow_outcome(id, cause)
             _set(stop)
@@ -2145,6 +2159,18 @@ class Kairo:
             if watcher is not None:
                 watcher.cancel()
             _set(stop)
+
+    async def _cancel_tree(self, id: str) -> None:
+        """Cancels workflow id as a tree: its unfinished descendants deepest
+        first, then it, then what was made meanwhile (ADR 0062). Idempotent."""
+        while True:
+            await self._settle_descendants(id)
+            try:
+                await self.backend.cancel(id)
+                break
+            except ChildrenUnsettledError:
+                pass
+        await self._settle_descendants(id)
 
     async def _finish_workflow(self, id: str, payload: Any) -> None:
         """Atomically finishes after the last descendant scan (ADR 0065)."""

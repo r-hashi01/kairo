@@ -183,7 +183,11 @@ export interface DestinationLimits {
 
 /** The workflow ran into a call whose result kairo no longer keeps. */
 export class ResultLostError extends Error {}
-/** The workflow was cancelled. */
+/**
+ * The workflow was cancelled. A workflow function that ends with an error
+ * whose causes reach a CancelledError (a cancelled call, wait or child
+ * workflow it did not catch) ends cancelled, not failed (ADR 0089).
+ */
 export class CancelledError extends Error {}
 /** Cancel did not change the workflow because it had completed or failed. */
 export class RunSettledError extends Error {}
@@ -1688,16 +1692,7 @@ export class Kairo {
 		this.drivingById.get(id)?.abort();
 		let settled = false;
 		try {
-			for (;;) {
-				await this.settleDescendants(id);
-				try {
-					await this.backend.cancel(id);
-					break;
-				} catch (e) {
-					if (!(e instanceof ChildrenUnsettledError)) throw e;
-				}
-			}
-			await this.settleDescendants(id);
+			await this.cancelTree(id);
 			const info = await this.backend.wait(id);
 			settled = true;
 			if (info.status !== 'cancelled') throw new RunSettledError(`workflow ${id} is ${info.status}`);
@@ -1837,7 +1832,8 @@ export class Kairo {
 			let failed = false;
 			let cause: unknown;
 			try {
-				// A function that throws, at once or later, fails the workflow; one
+				// A function that throws, at once or later, fails the workflow
+				// (unless what it throws comes from a cancellation, ADR 0089); one
 				// that does not stop when the workflow is cancelled or the process
 				// closes is left behind.
 				const running = Promise.resolve().then(() => fn(ctx, input));
@@ -1870,8 +1866,14 @@ export class Kairo {
 				cause = e;
 			}
 			if (failed) {
-				const error = String((cause as Error)?.message ?? cause);
 				abort.abort();
+				if (causedByCancellation(cause)) {
+					// A cancellation the function did not catch cancels the
+					// workflow, from whichever process it came (ADR 0089).
+					await this.cancelTree(id);
+					return await this.workflowOutcome(id, cause);
+				}
+				const error = String((cause as Error)?.message ?? cause);
 				await this.finishWorkflow(id, { ok: false, error });
 				return await this.workflowOutcome(id, cause);
 			}
@@ -1903,6 +1905,23 @@ export class Kairo {
 				if (!(e instanceof ChildrenUnsettledError)) throw e;
 			}
 		}
+	}
+
+	/**
+	 * Cancels workflow id as a tree: its unfinished descendants deepest
+	 * first, then it, then what was made meanwhile (ADR 0062). Idempotent.
+	 */
+	private async cancelTree(id: string): Promise<void> {
+		for (;;) {
+			await this.settleDescendants(id);
+			try {
+				await this.backend.cancel(id);
+				break;
+			} catch (e) {
+				if (!(e instanceof ChildrenUnsettledError)) throw e;
+			}
+		}
+		await this.settleDescendants(id);
 	}
 
 	/** Cancels unfinished descendants deepest first before their parent settles. */
@@ -2288,6 +2307,17 @@ class Limiter {
 			after = Math.max(after, (this.weightCapacity - this.weight) / this.weightRate);
 		return after;
 	}
+}
+
+/**
+ * Whether a function ended with a cancellation it did not catch: following
+ * the causes of what it threw reaches a CancelledError (ADR 0089).
+ */
+function causedByCancellation(e: unknown): boolean {
+	for (let i = 0; i < 64 && e instanceof Error; i++, e = e.cause) {
+		if (e instanceof CancelledError) return true;
+	}
+	return false;
 }
 
 /** The result of a finished workflow run. */

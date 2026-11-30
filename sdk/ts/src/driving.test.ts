@@ -175,6 +175,72 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 		await k.close();
 	});
 
+	// Cancelled from another process, the workflow ends cancelled, not
+	// failed by its driver seeing a cancelled call first (issue #128, ADR
+	// 0089). The canceller's steps are taken one at a time: its wait first,
+	// as cancel settles the descendants; the driver, notified, sees it
+	// before the root is cancelled; then the root.
+	test('cancelling from another process cancels the workflow', async () => {
+		const path = join(dir, 'cancel-elsewhere.db');
+		const a = await open(path, { store: new SQLiteStore(path, { notify: true }) });
+		const b = await open(path, { store: new SQLiteStore(path, { notify: true }) });
+		try {
+			for (const k of [a, b]) k.workflow('held', async (ctx) => ctx.waitFor<string>('go'));
+			await a.start();
+			await b.start();
+			const res = a.run('held', null, { id: 'elsewhere-1' });
+			const rejected = assert.rejects(res, CancelledError);
+			let wait = '';
+			await waitUntil(async () => (wait = (await children(path, 'elsewhere-1'))[0] ?? '') !== '');
+			await b.cancel(wait);
+			await waitUntil(async () => finished(await b.backend.get('elsewhere-1')));
+			await b.cancel('elsewhere-1');
+			await rejected;
+			assert.equal((await b.backend.get('elsewhere-1')).status, 'cancelled');
+			for (const id of await children(path, 'elsewhere-1')) assert.equal((await b.backend.get(id)).status, 'cancelled', id);
+			await b.cancel('elsewhere-1'); // idempotent
+		} finally {
+			await a.close();
+			await b.close();
+		}
+	});
+
+	// Cancelling only a child: a parent that does not catch it ends
+	// cancelled too; one that catches it ends as it returns (ADR 0089).
+	for (const caught of [false, true]) {
+		test(`a cancelled child ${caught ? 'caught' : 'not caught'} by its parent`, async () => {
+			const path = join(dir, `child-cancel-${caught}.db`);
+			const k = await open(path);
+			k.workflow('inner', async (ctx) => ctx.waitFor<string>('go'));
+			k.workflow('outer', async (ctx) => {
+				try {
+					return await ctx.workflow<string>('inner', null);
+				} catch (e) {
+					if (caught && e instanceof CancelledError) return 'caught';
+					throw e;
+				}
+			});
+			await k.start();
+			const id = `child-cancel-${caught}`;
+			const res = k.run('outer', null, { id });
+			let inner = '';
+			await waitUntil(async () => {
+				inner = (await children(path, id))[0] ?? '';
+				return inner !== '' && (await children(path, inner)).length > 0;
+			});
+			await k.cancel(inner);
+			if (caught) {
+				assert.equal(await res, 'caught');
+				assert.equal((await k.backend.get(id)).status, 'completed');
+			} else {
+				await assert.rejects(res, CancelledError);
+				assert.equal((await k.backend.get(id)).status, 'cancelled');
+			}
+			assert.equal((await k.backend.get(inner)).status, 'cancelled');
+			await k.close();
+		});
+	}
+
 	// A replay that takes another path cancels the child left by the stopped
 	// process without recovering its action first (ADR 0062).
 	for (const outcome of ['success', 'failure'] as const) {
