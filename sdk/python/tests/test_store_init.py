@@ -187,5 +187,61 @@ class PostgresInitTest(unittest.TestCase):
         asyncio.run(main())
 
 
+    def test_initialization_holds_no_table_lock_across_statements(self) -> None:
+        """A process already running on the tables locks them in its own
+        order; were initialization to keep, say, its lock on the lease table
+        while it waits for the run table, the two would deadlock. Here a
+        transaction holds the run table as a running process does: while
+        initialization waits for it, another session still takes the lease
+        table at once. The pool's sessions are not autocommit, as an
+        application's may not be."""
+        import psycopg
+        from psycopg_pool import AsyncConnectionPool
+
+        from kairo_sdk.store import PostgresStore
+
+        prefix = f"kpylock{os.getpid()}_"
+
+        async def main() -> None:
+            async with AsyncConnectionPool(DSN, min_size=1, max_size=8) as pool:
+                async def drop() -> None:
+                    async with pool.connection() as conn:
+                        for t in ("run", "counter", "event", "timer", "lease", "rate"):
+                            await conn.execute(f"DROP TABLE IF EXISTS {prefix}{t}")
+
+                await drop()
+                try:
+                    await PostgresStore(pool, prefix=prefix).init()
+                    async with pool.connection() as running:
+                        await running.execute(f"LOCK TABLE {prefix}run IN ROW EXCLUSIVE MODE")
+                        init = asyncio.ensure_future(PostgresStore(pool, prefix=prefix).init())
+                        deadline = time.monotonic() + 10
+                        while True:
+                            async with pool.connection() as conn:
+                                cur = await conn.execute(
+                                    "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = %s::regclass", (prefix + "run",)
+                                )
+                                (n,) = await cur.fetchone()  # type: ignore[misc]
+                            if n > 0:
+                                break
+                            self.assertFalse(init.done(), "initialization did not wait for the run table")
+                            self.assertLess(time.monotonic(), deadline, "initialization never asked for the run table")
+                            await asyncio.sleep(0.005)
+                        lock_err: Exception | None = None
+                        async with pool.connection() as probe:
+                            try:
+                                await probe.execute(f"LOCK TABLE {prefix}lease IN ROW EXCLUSIVE MODE NOWAIT")
+                            except psycopg.errors.LockNotAvailable as e:
+                                lock_err = e
+                            await probe.rollback()
+                    # running commits as its block ends
+                    await init
+                    self.assertIsNone(lock_err, "initialization holds the lease table while it waits for the run table")
+                finally:
+                    await drop()
+
+        asyncio.run(main())
+
+
 if __name__ == "__main__":
     unittest.main()

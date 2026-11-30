@@ -156,4 +156,57 @@ describe('initializing a PostgreSQL store', { skip: !dsn || !pgDir }, () => {
 			await pool.end();
 		}
 	});
+
+	// Initialization holds no table lock from one statement to the next. A
+	// process already running on the tables locks them in its own order;
+	// were initialization to keep, say, its lock on the lease table while it
+	// waits for the run table, the two would deadlock. Here a transaction
+	// holds the run table as a running process does: while initialization
+	// waits for it, another session still takes the lease table at once.
+	test('initialization holds no table lock across statements', async () => {
+		const pg = createRequire(join(pgDir!, 'x.js'))('pg');
+		const pool = new pg.Pool({ connectionString: dsn, max: 8 });
+		const prefix = `ktslock${process.pid}_`;
+		const drop = async () => {
+			for (const t of ['run', 'counter', 'event', 'timer', 'lease', 'rate']) await pool.query(`DROP TABLE IF EXISTS ${prefix}${t}`);
+		};
+		try {
+			await drop();
+			await new PostgresStore(pool, { prefix }).init();
+			const running = await pool.connect();
+			try {
+				await running.query('BEGIN');
+				await running.query(`LOCK TABLE ${prefix}run IN ROW EXCLUSIVE MODE`);
+				let settled = false;
+				const init = new PostgresStore(pool, { prefix }).init().finally(() => (settled = true));
+				init.catch(() => {});
+				const deadline = Date.now() + 10_000;
+				for (;;) {
+					const { rows } = await pool.query(`SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted AND relation = $1::regclass`, [`${prefix}run`]);
+					if (rows[0].n > 0) break;
+					assert.equal(settled, false, 'initialization did not wait for the run table');
+					assert.ok(Date.now() < deadline, 'initialization never asked for the run table');
+					await new Promise((r) => setTimeout(r, 5));
+				}
+				const probe = await pool.connect();
+				let lockErr: unknown;
+				try {
+					await probe.query('BEGIN');
+					await probe.query(`LOCK TABLE ${prefix}lease IN ROW EXCLUSIVE MODE NOWAIT`).catch((e: unknown) => (lockErr = e));
+					await probe.query('ROLLBACK');
+				} finally {
+					probe.release();
+				}
+				await running.query('COMMIT');
+				await init;
+				assert.equal(lockErr, undefined, `initialization holds the lease table while it waits for the run table: ${lockErr}`);
+			} finally {
+				await running.query('ROLLBACK').catch(() => {});
+				running.release();
+			}
+		} finally {
+			await drop();
+			await pool.end();
+		}
+	});
 });
