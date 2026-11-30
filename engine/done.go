@@ -323,6 +323,7 @@ func (s *shard) doneAck(lsn uint64, err error) {
 			s.failedLogs.Add(1)
 		}
 		d.failed = err
+		s.e.checkFenced(err)
 		log.Printf("kairo: shard %d: done log write failed: %v", s.id, err)
 		return
 	}

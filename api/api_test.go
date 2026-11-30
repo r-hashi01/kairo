@@ -151,3 +151,13 @@ func TestStartAdmissionOverloadReturnsRetryAfterBeforeCreatingRun(t *testing.T) 
 		}
 	}
 }
+
+// A request refused because another kairod took over the storage is not
+// the client's fault (ADR 0091).
+func TestFencedIsUnavailable(t *testing.T) {
+	w := httptest.NewRecorder()
+	fail(w, http.StatusBadRequest, fmt.Errorf("submit: %w", engine.ErrFenced))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503", w.Code)
+	}
+}

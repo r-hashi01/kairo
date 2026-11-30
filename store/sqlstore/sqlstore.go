@@ -53,7 +53,7 @@ var (
 
 	// ErrFenced: another process opened the same log, or claimed the
 	// namespace, after this one.
-	ErrFenced = errors.New("sqlstore: log taken over by a newer owner")
+	ErrFenced = wal.ErrFenced
 )
 
 func (o *Options) normalize() error {

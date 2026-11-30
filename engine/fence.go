@@ -1,0 +1,94 @@
+package engine
+
+import (
+	"errors"
+	"log"
+
+	"github.com/r-hashi01/kairo/blob"
+	"github.com/r-hashi01/kairo/wal"
+)
+
+// Losing the storage to a newer owner (ADR 0091). The storage refuses every
+// change from this engine from then on (a log append, a snapshot, a blob).
+// The engine stops: it hands out no new command, accepts nothing, and
+// releases everyone waiting with ErrFenced, which says the outcome is
+// unknown. It never claims the storage back; a restart is a new owner.
+
+// checkFenced stops the engine if err says the storage was taken over.
+func (e *Engine) checkFenced(err error) {
+	if err != nil && errors.Is(err, wal.ErrFenced) {
+		e.fence(err)
+	}
+}
+
+func (e *Engine) fence(err error) {
+	e.fenceOnce.Do(func() {
+		log.Printf("kairo: the storage was taken over by a newer owner; this engine stops: %v", err)
+		close(e.fenced) // waiters and new requests get ErrFenced from here on
+		// No new command from here on: what was handed out sees its
+		// context end, as when the engine closes.
+		e.closeDispatcher()
+		// The rest of Close waits for the shard loops, and this may run on
+		// one: stop from a goroutine of its own (once per engine), after
+		// Start, which may be running (recovery writes too), is done.
+		go func() {
+			e.startMu.Lock()
+			e.startMu.Unlock()
+			e.Close()
+		}()
+	})
+}
+
+func (e *Engine) closeDispatcher() { e.dispOnce.Do(e.disp.Close) }
+
+// Fenced is ErrFenced once the engine stopped because its storage was
+// taken over, nil otherwise. Requests that return nothing (Signal,
+// Resolve, ...) are dropped from then on; a caller that answers someone
+// checks it to say so.
+func (e *Engine) Fenced() error {
+	select {
+	case <-e.fenced:
+		return ErrFenced
+	default:
+		return nil
+	}
+}
+
+// closedErr is the error of a request refused because the engine stopped.
+func (e *Engine) closedErr() error {
+	select {
+	case <-e.fenced:
+		return ErrFenced
+	default:
+		return ErrClosed
+	}
+}
+
+// fenceStore reports a change refused because the store was taken over
+// to the engine. It keeps the inner store's groups (ADR 0024).
+type fenceStore struct {
+	blob.Store
+	e *Engine
+}
+
+func (s *fenceStore) Put(key string, data []byte) error {
+	err := s.Store.Put(key, data)
+	s.e.checkFenced(err)
+	return err
+}
+
+func (s *fenceStore) Delete(key string) error {
+	err := s.Store.Delete(key)
+	s.e.checkFenced(err)
+	return err
+}
+
+func (s *fenceStore) DeleteGroup(group string) error {
+	g, ok := s.Store.(blob.Grouper)
+	if !ok {
+		return blob.ErrNoGroups
+	}
+	err := g.DeleteGroup(group)
+	s.e.checkFenced(err)
+	return err
+}

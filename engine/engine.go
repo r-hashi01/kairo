@@ -278,6 +278,11 @@ var (
 	ErrClosed            = errors.New("engine: closed")
 	ErrParentUnavailable = errors.New("engine: parent unavailable")
 	ErrChildrenUnsettled = errors.New("engine: children unsettled")
+	// ErrFenced: another engine took over this engine's storage (ADR 0091),
+	// and this engine stopped. A request that was in flight may or may not
+	// have been recorded: ask the new owner (submit again with the same
+	// RunID, read the run there). Never "not accepted", never a failure.
+	ErrFenced = wal.ErrFenced
 )
 
 type Engine struct {
@@ -325,6 +330,10 @@ type Engine struct {
 	budgets   map[string]chan struct{} // in-process tasks at once, by resource (ADR 0039)
 	stopped   chan struct{}
 	closeOnce sync.Once
+	fenced    chan struct{} // closed when the storage was taken over (ADR 0091)
+	fenceOnce sync.Once
+	startMu   sync.Mutex // held by Start
+	dispOnce  sync.Once
 	wg        sync.WaitGroup // shard loops
 	ioWG      sync.WaitGroup
 
@@ -394,6 +403,7 @@ func New(cfg Config) (*Engine, error) {
 		ioq:          mpsc.New[func()](),
 		ioStop:       make(chan struct{}),
 		stopped:      make(chan struct{}),
+		fenced:       make(chan struct{}),
 		driveChanged: make(chan struct{}),
 	}
 	var err error
@@ -494,6 +504,7 @@ func New(cfg Config) (*Engine, error) {
 		e.snaps = blob.Encrypted(e.snaps, cfg.Keys)
 		e.blobs = blob.Encrypted(e.blobs, cfg.Keys)
 	}
+	e.snaps, e.blobs = &fenceStore{Store: e.snaps, e: e}, &fenceStore{Store: e.blobs, e: e}
 	dones, err := e.doneSinks(sinks)
 	if err != nil {
 		return nil, err
@@ -539,6 +550,13 @@ func New(cfg Config) (*Engine, error) {
 // Start recovers runs from the logs (plans must already be registered) and
 // starts the shard loops.
 func (e *Engine) Start() error {
+	// A takeover noticed while starting stops the engine only once Start
+	// is done with the shards (fence waits for startMu).
+	e.startMu.Lock()
+	defer e.startMu.Unlock()
+	if err := e.Fenced(); err != nil {
+		return err
+	}
 	if h := e.feed; h != nil {
 		if err := h.load(); err != nil {
 			return err
@@ -568,7 +586,7 @@ func (e *Engine) Start() error {
 		e.wg.Add(1)
 		go s.loop()
 	}
-	return nil
+	return e.Fenced()
 }
 
 // Close stops the engine. Runs stay in their logs and are recovered by the
@@ -593,7 +611,7 @@ func (e *Engine) closeEngine() {
 		close(e.feed.stop)
 		<-e.feed.done
 	}
-	e.disp.Close()
+	e.closeDispatcher()
 	close(e.ioStop) // the feeder drains what is queued, then closes e.io
 	e.ioWG.Wait()
 	for _, s := range e.shards {
@@ -787,8 +805,10 @@ var (
 // would start a second run.
 func (e *Engine) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, error) {
 	select {
+	case <-e.fenced:
+		return SubmitResult{}, ErrFenced
 	case <-e.stopped:
-		return SubmitResult{}, ErrClosed
+		return SubmitResult{}, e.closedErr()
 	default:
 	}
 	p, err := e.planForSubmit(req.Plan)
@@ -923,6 +943,10 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			e.detach(req.Parent, id)
 		}
 		return SubmitResult{}, ErrNotAccepted
+	case <-e.fenced:
+		// Not handed to a shard, but the engine is gone: the new owner
+		// decides. Not ErrNotAccepted, which invites a retry here.
+		return SubmitResult{}, ErrFenced
 	}
 	var startTicket *sched.StartTicket
 	if tier == TierNone {
@@ -970,6 +994,10 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			return SubmitResult{RunID: id}, ErrUnconfirmed
 		}
 		return SubmitResult{RunID: id}, ErrUnconfirmed
+	case <-e.fenced:
+		// Handed to its shard, but whether its start is durable is
+		// unknown: the new owner knows.
+		return SubmitResult{RunID: id}, fmt.Errorf("%w (%w)", ErrUnconfirmed, ErrFenced)
 	}
 }
 
@@ -983,7 +1011,7 @@ func (e *Engine) attach(parent, child string) (bool, error) {
 	case r := <-reply:
 		return r.added, r.err
 	case <-e.stopped:
-		return false, ErrClosed
+		return false, e.closedErr()
 	}
 }
 
@@ -1019,6 +1047,8 @@ func (e *Engine) Children(ctx context.Context, parent string) ([]RunInfo, error)
 	case ids = <-reply:
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-e.fenced:
+		return nil, ErrFenced
 	}
 	out := make([]RunInfo, 0, len(ids))
 	for _, id := range ids {
@@ -1115,6 +1145,8 @@ func (e *Engine) List(ctx context.Context, f ListFilter) ([]RunInfo, error) {
 			items = append(items, rows...)
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-e.fenced:
+			return nil, ErrFenced
 		}
 	}
 
@@ -1179,6 +1211,8 @@ func (e *Engine) guardedEvent(ctx context.Context, runID string, ev core.Event) 
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-e.fenced:
+		return ErrFenced
 	}
 }
 
@@ -1204,22 +1238,34 @@ func hasEntry(p *ir.Plan, id string) bool {
 
 // Signal delivers an external event (webhook, approval) to a run.
 func (e *Engine) Signal(runID, name string, payload json.RawMessage) {
+	if e.Fenced() != nil {
+		return
+	}
 	e.shardFor(runID).inbox.Push(msg{kind: mEvent, runID: runID, ev: core.Event{Kind: core.EvSignal, Name: name, Data: payload}})
 }
 
 // SignalStep delivers a signal to one specific waiting step (an entry of
 // RunInfo.Waits). It is dropped if that step is not waiting for name.
 func (e *Engine) SignalStep(runID string, act uint32, name string, payload json.RawMessage) {
+	if e.Fenced() != nil {
+		return
+	}
 	e.shardFor(runID).inbox.Push(msg{kind: mEvent, runID: runID, ev: core.Event{Kind: core.EvSignal, Act: act, Name: name, Data: payload}})
 }
 
 // Resolve settles a step that needs review: either with its output (it did
 // take effect) or with an error (it did not, and the run fails).
 func (e *Engine) Resolve(runID string, act uint32, output json.RawMessage, errMsg string) {
+	if e.Fenced() != nil {
+		return
+	}
 	e.shardFor(runID).inbox.Push(msg{kind: mEvent, runID: runID, ev: core.Event{Kind: core.EvResolve, Act: act, Data: output, Err: errMsg}})
 }
 
 func (e *Engine) Cancel(runID, reason string) {
+	if e.Fenced() != nil {
+		return
+	}
 	e.shardFor(runID).inbox.Push(msg{kind: mEvent, runID: runID, ev: core.Event{Kind: core.EvCancel, Err: reason}})
 }
 
@@ -1250,6 +1296,8 @@ func (e *Engine) Get(ctx context.Context, runID string) (RunInfo, error) {
 		return r.info, nil
 	case <-ctx.Done():
 		return RunInfo{}, ctx.Err()
+	case <-e.fenced:
+		return RunInfo{}, ErrFenced
 	}
 }
 
@@ -1274,6 +1322,8 @@ func (e *Engine) GetInput(ctx context.Context, runID string) (RunInfo, error) {
 		return r.info, nil
 	case <-ctx.Done():
 		return RunInfo{}, ctx.Err()
+	case <-e.fenced:
+		return RunInfo{}, ErrFenced
 	}
 }
 
@@ -1294,17 +1344,22 @@ func (e *Engine) Wait(ctx context.Context, runID string) (RunInfo, error) {
 	}
 	e.waiters[runID] = append(e.waiters[runID], ch)
 	e.waitMu.Unlock()
+	var stop error
 	select {
 	case ri := <-ch:
 		return ri, nil
 	case <-ctx.Done():
-		if e.removeWaiter(runID, ch) {
-			return RunInfo{}, ctx.Err()
-		}
-		// finish removed the waiter and owns its notification. Its send is
-		// buffered and happens immediately after releasing waitMu.
-		return <-ch, nil
+		stop = ctx.Err()
+	case <-e.fenced:
+		// Taken over: this engine will not finish the run (ADR 0091).
+		stop = ErrFenced
 	}
+	if e.removeWaiter(runID, ch) {
+		return RunInfo{}, stop
+	}
+	// finish removed the waiter and owns its notification. Its send is
+	// buffered and happens immediately after releasing waitMu.
+	return <-ch, nil
 }
 
 // removeWaiter removes exactly ch. It is false when finish already claimed

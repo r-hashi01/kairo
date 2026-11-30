@@ -295,6 +295,12 @@ func (d *Daemon) start(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	if _, err := d.E.Submit(ctx, engine.SubmitRequest{Plan: name, RunID: x.ID, Tenant: x.WorkflowID, Input: in}); err != nil {
+		if errors.Is(err, engine.ErrUnconfirmed) || errors.Is(err, engine.ErrFenced) {
+			// It may have started (ADR 0091): do not record it as failed.
+			// The same execution id asks again.
+			fail(w, 503, "unconfirmed", err.Error())
+			return
+		}
 		tx, terr := d.Views.Begin(r.Context())
 		if terr == nil {
 			d.Views.Finish(r.Context(), tx, x.ID, "failed", d.now().UTC())

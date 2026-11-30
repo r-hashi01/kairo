@@ -75,6 +75,11 @@ func reply(w http.ResponseWriter, code int, v any) {
 }
 
 func fail(w http.ResponseWriter, code int, err error) {
+	if errors.Is(err, engine.ErrFenced) {
+		// Another kairod took over the storage (ADR 0091): the outcome is
+		// unknown here, not a failure of the request. Ask the new owner.
+		code = http.StatusServiceUnavailable
+	}
 	reply(w, code, map[string]string{"error": err.Error()})
 }
 
@@ -677,6 +682,10 @@ func (a *API) signal(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, errors.New("signal payload must be JSON"))
 		return
 	}
+	if err := a.E.Fenced(); err != nil {
+		fail(w, 503, err)
+		return
+	}
 	if act := r.PathValue("act"); act != "" {
 		n, err := strconv.ParseUint(act, 10, 32)
 		if err != nil {
@@ -716,6 +725,10 @@ func (a *API) resolve(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := readJSON(r, &req); err != nil {
 		failRequest(w, err)
+		return
+	}
+	if err := a.E.Fenced(); err != nil {
+		fail(w, 503, err)
 		return
 	}
 	a.E.Resolve(r.PathValue("id"), req.Act, req.Output, req.Error)

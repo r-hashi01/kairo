@@ -52,6 +52,12 @@ type Retirer interface {
 // log fails.
 var ErrTransient = errors.New("wal: transient failure, nothing written")
 
+// ErrFenced: the storage was taken over by a newer owner (ADR 0020, ADR
+// 0091). Nothing can be changed through this handle any more. A store
+// shared with the log (snapshots, blobs) reports it too. An engine that
+// sees it stops and does not take the storage back.
+var ErrFenced = errors.New("storage taken over by a newer owner")
+
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
 // Frame appends one framed record: uvarint length, crc32c, payload.

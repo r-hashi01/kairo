@@ -60,6 +60,8 @@ func (e *Engine) DriveCandidates(ctx context.Context) ([]DriveCandidate, error) 
 			out = append(out, rows...)
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-e.fenced:
+			return nil, ErrFenced
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -95,6 +97,8 @@ func (e *Engine) ClaimWorkflow(ctx context.Context, runID, owner string, lease t
 		return DriveClaim{Run: ri, Token: token, Until: r.until}, true, nil
 	case <-ctx.Done():
 		return DriveClaim{}, false, ctx.Err()
+	case <-e.fenced:
+		return DriveClaim{}, false, ErrFenced
 	}
 }
 
@@ -108,6 +112,8 @@ func (e *Engine) RenewWorkflow(ctx context.Context, runID, owner, token string, 
 		return r.until, r.ok, nil
 	case <-ctx.Done():
 		return 0, false, ctx.Err()
+	case <-e.fenced:
+		return 0, false, ErrFenced
 	}
 }
 
@@ -120,6 +126,8 @@ func (e *Engine) ReleaseWorkflow(ctx context.Context, runID, owner, token string
 		return r.ok, nil
 	case <-ctx.Done():
 		return false, ctx.Err()
+	case <-e.fenced:
+		return false, ErrFenced
 	}
 }
 
@@ -147,5 +155,7 @@ func (e *Engine) WaitQuiescent(ctx context.Context, runID string) (RunInfo, erro
 	case <-ctx.Done():
 		s.inbox.Push(msg{kind: mCancelQuiescent, runID: runID, quietID: id})
 		return RunInfo{}, ctx.Err()
+	case <-e.fenced:
+		return RunInfo{}, ErrFenced
 	}
 }
