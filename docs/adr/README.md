@@ -94,5 +94,7 @@
 | [0087](0087-replicate-through-the-database.md) | kairod の複製は、自前で作らず、SQL の保存先のデータベースの複製に任せる | 承認 |
 | [0088](0088-show-run-progress-from-recorded-events.md) | コードで書くワークフローの経過は、記録されたイベントだけから読み取り専用で公開し、手元のビューアで見せる | 承認 |
 | [0089](0089-uncaught-cancellation-cancels-the-workflow.md) | 関数が呼び出しの取り消しを捕まえずに終わったら、ワークフローは失敗でなく取り消しとして終える | 承認 |
+| [0091](0091-sql-ownership-covers-all-durable-mutations.md) | SQL 保存先の所有権を、復旧と後片付けを含むすべての永続データの変更に適用する | 提案 |
+| [0092](0092-identify-run-incarnations-across-tiers.md) | 再利用される実行 ID の各世代を識別し、独立したログの順序から世代を推定しない | 提案 |
 
 0001〜0015 は v0 の実装時に下した判断を後からまとめて起票したもので、2026-10-01 に承認されました。
