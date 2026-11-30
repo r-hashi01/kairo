@@ -83,6 +83,8 @@ func (e *Engine) ApplySignal(ctx context.Context, runID string, req SignalReques
 		return SignalResult{}, ctx.Err()
 	case <-e.fenced:
 		return SignalResult{}, ErrFenced
+	case <-e.stopped:
+		return SignalResult{}, e.closedErr()
 	}
 	select {
 	case err := <-errReply:
@@ -93,6 +95,8 @@ func (e *Engine) ApplySignal(ctx context.Context, runID string, req SignalReques
 		return SignalResult{}, ctx.Err()
 	case <-e.fenced:
 		return SignalResult{}, ErrFenced
+	case <-e.stopped:
+		return SignalResult{}, e.closedErr()
 	}
 	if decision.applied {
 		return SignalResult{Applied: true, Duplicate: decision.duplicate, Early: decision.early}, nil
