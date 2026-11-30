@@ -194,3 +194,90 @@ func TestStartAfterTakeover(t *testing.T) {
 	e.Signal("any", "go", nil) // dropped, not queued for a stopped shard
 	e.Close()
 }
+
+// retireTakenSink appends as usual but refuses to retire once taken over:
+// a retire is the first change the storage refuses.
+type retireTakenSink struct {
+	*wal.MemSink
+	taken *atomic.Bool
+}
+
+func (s retireTakenSink) Retire(lsn uint64) error {
+	if s.taken.Load() {
+		return fmt.Errorf("retire: %w", wal.ErrFenced)
+	}
+	return s.MemSink.Retire(lsn)
+}
+
+// A retire refused as taken over stops the engine, even while appends
+// still go through: the log is not used again (ADR 0091).
+func TestRefusedRetireStopsEngine(t *testing.T) {
+	var taken atomic.Bool
+	e := newEngine(t, Config{Shards: 2, CompactEvery: 4, Sinks: func(tier Tier, shard int) (wal.Sink, error) {
+		if tier != TierMemory {
+			return nil, nil
+		}
+		if shard == 0 {
+			return retireTakenSink{&wal.MemSink{}, &taken}, nil
+		}
+		return &wal.MemSink{}, nil
+	}})
+	defer e.Close()
+	mustPlan(t, e, fiveNodes)
+	mustPlan(t, e, `{"name":"gate","root":{"kind":"wait","id":"w","signal":"go"}}`)
+	e.RegisterExecutor([]string{"llm"}, 4, echoExec())
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	idOn := func(shard, from int) (string, int) {
+		for i := from; ; i++ {
+			id := fmt.Sprintf("run-%d", i)
+			if e.shardFor(id) == e.shards[shard] {
+				return id, i + 1
+			}
+		}
+	}
+	mt := TierMemory
+	// The waiting run is on the other shard: it does not pin shard 0's log.
+	waiting, next := idOn(1, 0)
+	if _, err := submit(e, SubmitRequest{Plan: "gate", Tenant: "t", Tier: &mt, RunID: waiting}); err != nil {
+		t.Fatal(err)
+	}
+	waited := make(chan error, 1)
+	go func() {
+		_, err := e.Wait(context.Background(), waiting)
+		waited <- err
+	}()
+	taken.Store(true)
+	// Runs that finish on shard 0 grow its log until it is compacted.
+	for i := 0; e.Fenced() == nil; i++ {
+		if i == 1000 {
+			t.Fatal("the engine did not stop although its retires were refused")
+		}
+		var id string
+		id, next = idOn(0, next)
+		if _, err := submit(e, SubmitRequest{Plan: "five", Input: json.RawMessage(`{"q":"x"}`), Tenant: "t", Tier: &mt, RunID: id}); err != nil {
+			if errors.Is(err, ErrFenced) {
+				break
+			}
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, err := e.Wait(ctx, id)
+		cancel()
+		if err != nil && !errors.Is(err, ErrFenced) {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case err := <-waited:
+		if !errors.Is(err, ErrFenced) {
+			t.Fatalf("Wait: %v, want ErrFenced", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Wait was left waiting after a refused retire")
+	}
+	if _, err := e.Submit(context.Background(), SubmitRequest{Plan: "gate", Tenant: "t", Tier: &mt}); !errors.Is(err, ErrFenced) {
+		t.Fatalf("Submit after a refused retire: %v, want ErrFenced", err)
+	}
+}

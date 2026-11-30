@@ -217,7 +217,9 @@ type batch struct {
 }
 
 // NewCommitter starts a committer. ack is called from the committer's
-// goroutine after each durable write.
+// goroutine after each durable write. It is also called with lsn 0 and
+// ErrFenced when a retire was refused because the storage was taken over:
+// the log has failed then, as after a refused append.
 func NewCommitter(sink Sink, ack func(lsn uint64, err error)) *Committer {
 	c := &Committer{sink: sink, q: mpsc.New[batch](), ack: ack, done: make(chan struct{}), close: make(chan struct{})}
 	go c.loop()
@@ -286,6 +288,12 @@ func (c *Committer) process(bufs []batch, joined *[]byte) {
 	if r, ok := c.sink.(Retirer); ok && retire != 0 && c.failed == nil {
 		if err := r.Retire(retire); err != nil {
 			log.Printf("kairo: wal retire below %d: %v", retire, err)
+			if errors.Is(err, ErrFenced) {
+				// Taken over (ADR 0091): nothing can be written any more.
+				// The owner learns it now, not at its next write.
+				c.failed = err
+				c.ack(0, err)
+			}
 		}
 	}
 }

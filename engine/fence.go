@@ -41,6 +41,12 @@ func (e *Engine) fence(err error) {
 
 func (e *Engine) closeDispatcher() { e.dispOnce.Do(e.disp.Close) }
 
+// StorageError tells the engine of an error from a write to its storage
+// made outside it, such as kairod's plan catalog (ADR 0087). If the
+// storage was taken over, the engine stops as if it had seen it itself
+// (ADR 0091). Other errors are left to the caller.
+func (e *Engine) StorageError(err error) { e.checkFenced(err) }
+
 // Fenced is ErrFenced once the engine stopped because its storage was
 // taken over, nil otherwise. Requests that return nothing (Signal,
 // Resolve, ...) are dropped from then on; a caller that answers someone
