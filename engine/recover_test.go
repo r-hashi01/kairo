@@ -10,29 +10,35 @@ import (
 	"time"
 
 	"github.com/r-hashi01/kairo/blob"
+	"github.com/r-hashi01/kairo/task"
 )
 
 const (
 	approvePlan = `{"name":"approve","root":{"kind":"seq","nodes":[{"kind":"wait","id":"w","signal":"go"},{"kind":"step","id":"a","action":"llm","input":{"by":"w.payload"}}]}}`
 	onePlan     = `{"name":"one","root":{"kind":"step","id":"s","action":"llm","input":{"q":"$input.q"}}}`
+	holdPlan    = `{"name":"approve-hold","root":{"kind":"seq","nodes":[{"kind":"wait","id":"w","signal":"go"},{"kind":"step","id":"a","action":"hold","input":{"by":"w.payload"}}]}}`
 )
 
 // retiredStartEngine starts an engine in dir with a waiting run whose start
 // record has been retired (ADR 0016): the run lives on in its snapshot and
 // checkpoint record alone. The run has a blob in its group. It returns the
-// running engine, the run's id and its blob key.
-func retiredStartEngine(t *testing.T, cfg func() Config) (*Engine, string, string) {
+// running engine, the run's id and its blob key. The waiting run follows
+// plan; setup, if not nil, registers what else that plan needs.
+func retiredStartEngine(t *testing.T, cfg func() Config, plan string, setup func(*Engine)) (*Engine, string, string) {
 	t.Helper()
 	dir := cfg().DataDir
 	e := newEngine(t, cfg())
 	mustPlan(t, e, approvePlan)
 	mustPlan(t, e, onePlan)
 	e.RegisterExecutor([]string{"llm"}, 4, echoExec())
+	if setup != nil {
+		setup(e)
+	}
 	if err := e.Start(); err != nil {
 		t.Fatal(err)
 	}
 	ft := TierFile
-	id, err := submit(e, SubmitRequest{Plan: "approve", Tenant: "t", Tier: &ft})
+	id, err := submit(e, SubmitRequest{Plan: plan, Tenant: "t", Tier: &ft})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +86,7 @@ func TestMissingSnapshotRefusesToStart(t *testing.T) {
 		t.Run(damage, func(t *testing.T) {
 			dir := t.TempDir()
 			cfg := compactingConfig(dir, 0)
-			e1, id, key := retiredStartEngine(t, cfg)
+			e1, id, key := retiredStartEngine(t, cfg, "approve", nil)
 			e1.Close()
 
 			snaps, err := blob.NewDir(filepath.Join(dir, "snapshots"), true)
@@ -148,7 +154,7 @@ func TestFinishedRunWithRetiredStartRecovers(t *testing.T) {
 		t.Run(map[bool]string{true: "markers", false: "no markers"}[ttl >= 0], func(t *testing.T) {
 			dir := t.TempDir()
 			cfg := compactingConfig(dir, ttl)
-			e1, id, key := retiredStartEngine(t, cfg)
+			e1, id, key := retiredStartEngine(t, cfg, "approve", nil)
 			segs := walSegments(t, dir)
 			e1.Signal(id, "go", json.RawMessage(`"bob"`))
 			if ri := wait(t, e1, id); ri.Status != "completed" {
@@ -183,5 +189,54 @@ func TestFinishedRunWithRetiredStartRecovers(t *testing.T) {
 				t.Fatalf("the finished run's blob: %v, want it deleted", err)
 			}
 		})
+	}
+}
+
+// A run that took a signal after its last checkpoint record and is still
+// running also has records after that checkpoint, and none of them says it
+// finished. With its snapshot gone, recovery must refuse to start, not take
+// the run for finished.
+func TestMissingSnapshotOfRunningRunRefusesToStart(t *testing.T) {
+	dir := t.TempDir()
+	cfg := compactingConfig(dir, 0)
+	started := make(chan struct{}, 1)
+	e1, id, key := retiredStartEngine(t, cfg, "approve-hold", func(e *Engine) {
+		mustPlan(t, e, holdPlan)
+		e.RegisterExecutor([]string{"hold"}, 1, ExecutorFunc(func(ctx context.Context, _ *task.Task, _ func([]byte)) task.Result {
+			started <- struct{}{}
+			<-ctx.Done()
+			return task.Result{Err: ctx.Err().Error()}
+		}))
+	})
+	e1.Signal(id, "go", json.RawMessage(`"bob"`))
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the step after the signal did not start")
+	}
+	e1.Close()
+
+	snaps, err := blob.NewDir(filepath.Join(dir, "snapshots"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snaps.Delete("snap/" + id); err != nil {
+		t.Fatalf("the running run's snapshot: %v", err)
+	}
+	e2 := newEngine(t, cfg())
+	mustPlan(t, e2, approvePlan)
+	mustPlan(t, e2, onePlan)
+	mustPlan(t, e2, holdPlan)
+	err = e2.Start()
+	e2.Close()
+	if !errors.Is(err, errRunHistoryMissing) || !strings.Contains(err.Error(), id) {
+		t.Fatalf("Start without the running run's snapshot: %v, want %v naming run %s", err, errRunHistoryMissing, id)
+	}
+	blobs, err := blob.NewDir(filepath.Join(dir, "blobs"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := blobs.Get(key); err != nil {
+		t.Fatalf("the run's blob after the refused start: %v", err)
 	}
 }
