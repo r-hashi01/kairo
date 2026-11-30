@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +20,17 @@ const callbackPath = "/v1/action-results/"
 var (
 	ErrCapability        = errors.New("callback capability")
 	ErrCapabilityExpired = errors.New("callback capability expired")
+	// ErrCapabilityUnverified: a valid capability issued before run
+	// generations (ADR 0092). It names no generation, so which run with
+	// its id it was issued for cannot be proven: it is refused.
+	ErrCapabilityUnverified = errors.New("callback capability predates run generations; its run cannot be verified")
 )
+
+// legacyGen is the generation claim of a capability issued for a run that
+// predates generations (zero generation): only one such run of an id can
+// exist from the first version with generations on, so the claim still
+// names it. A capability without the claim is older than that.
+const legacyGen = "-"
 
 // CallbackClaims are the attempt and deadline authenticated by a daemon-owned
 // callback URL (ADR 0070). Action and StepID let the engine preserve the usual
@@ -31,10 +42,24 @@ type CallbackClaims struct {
 	Until   int64  `json:"u"`
 	Action  string `json:"x"`
 	StepID  string `json:"s"`
+	// Gen is the generation of the run the attempt belongs to (ADR 0092):
+	// hex, or legacyGen for a run without one.
+	Gen string `json:"g,omitempty"`
 }
 
 func (c CallbackClaims) Task() *task.Task {
-	return &task.Task{RunID: c.RunID, Act: c.Act, Attempt: c.Attempt, Action: c.Action, StepID: c.StepID}
+	t := &task.Task{RunID: c.RunID, Act: c.Act, Attempt: c.Attempt, Action: c.Action, StepID: c.StepID}
+	if c.Gen != legacyGen {
+		_, _ = hex.Decode(t.Gen[:], []byte(c.Gen)) // checked by Verify
+	}
+	return t
+}
+
+func genClaim(g [16]byte) string {
+	if g == ([16]byte{}) {
+		return legacyGen
+	}
+	return hex.EncodeToString(g[:])
 }
 
 // CallbackCapabilities issues and verifies stateless, attempt-scoped bearer
@@ -78,7 +103,7 @@ func capabilityMAC(key, payload []byte) []byte {
 
 // Issue makes the callback carried by one worker task.
 func (c *CallbackCapabilities) Issue(t *task.Task, until int64) *task.Callback {
-	claims := CallbackClaims{RunID: t.RunID, Act: t.Act, Attempt: t.Attempt, Until: until, Action: t.Action, StepID: t.StepID}
+	claims := CallbackClaims{RunID: t.RunID, Act: t.Act, Attempt: t.Attempt, Until: until, Action: t.Action, StepID: t.StepID, Gen: genClaim(t.Gen)}
 	payload, _ := json.Marshal(claims)
 	token := base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(capabilityMAC(c.keys[0], payload))
 	return &task.Callback{URL: c.base + callbackPath + token, Until: until}
@@ -111,6 +136,18 @@ func (c *CallbackCapabilities) Verify(token string) (CallbackClaims, error) {
 	}
 	if c.now().UnixMilli() >= claims.Until {
 		return CallbackClaims{}, ErrCapabilityExpired
+	}
+	switch g := claims.Gen; {
+	case g == "":
+		return CallbackClaims{}, ErrCapabilityUnverified
+	case g != legacyGen:
+		var b [16]byte
+		if len(g) != 2*len(b) {
+			return CallbackClaims{}, ErrCapability
+		}
+		if _, err := hex.Decode(b[:], []byte(g)); err != nil || b == ([16]byte{}) {
+			return CallbackClaims{}, ErrCapability
+		}
 	}
 	return claims, nil
 }

@@ -42,6 +42,10 @@ type Task struct {
 	// Deadline is the step timeout used inside the runtime. It is not sent
 	// directly; a callback capability carries its own Until (ADR 0070).
 	Deadline int64 `json:"-"`
+	// Gen is the generation of the run the task was sent for (ADR 0092).
+	// It stays in the process (the worker protocol does not carry it): a
+	// result is matched with the task that was sent, and so with its run.
+	Gen [16]byte `json:"-"`
 	// Callback is present only after the worker and daemon negotiated async
 	// HTTP action handoff for this action (ADR 0070).
 	Callback *Callback `json:"callback,omitempty"`

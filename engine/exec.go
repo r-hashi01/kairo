@@ -124,7 +124,7 @@ func (e *Engine) Complete(t *task.Task, res task.Result) {
 		// (ADR 0035). It is never run again blindly.
 		ev = core.Event{Kind: core.EvStepErr, Act: t.Act, Attempt: t.Attempt, Err: "storing output: " + err.Error(), Retryable: true, Unknown: true}
 	}
-	e.shardFor(t.RunID).inbox.Push(msg{kind: mEvent, runID: t.RunID, ev: ev})
+	e.shardFor(t.RunID).inbox.Push(msg{kind: mEvent, runID: t.RunID, ev: ev, fromTask: true, gen: runGen(t.Gen)})
 }
 
 // Callback applies an authenticated async HTTP action outcome and answers
@@ -136,7 +136,7 @@ func (e *Engine) Callback(ctx context.Context, t *task.Task, res task.Result) er
 		return err
 	}
 	reply := make(chan error, 1)
-	e.shardFor(t.RunID).inbox.Push(msg{kind: mCallback, runID: t.RunID, ev: ev, errReply: reply})
+	e.shardFor(t.RunID).inbox.Push(msg{kind: mCallback, runID: t.RunID, ev: ev, errReply: reply, fromTask: true, gen: runGen(t.Gen)})
 	select {
 	case err := <-reply:
 		return err
@@ -153,7 +153,7 @@ func (e *Engine) resultEvent(t *task.Task, res task.Result, callback bool) (core
 	ev := core.Event{Act: t.Act, Attempt: t.Attempt, Meta: res.Meta}
 	if len(ev.Meta) > e.cfg.BlobThreshold {
 		// Like a large output: the log keeps only a reference (ADR 0034).
-		if key, err := blob.PutRunContent(e.blobs, t.RunID, ev.Meta); err == nil {
+		if key, err := e.putRunContent(t, ev.Meta); err == nil {
 			ev.Meta, _ = json.Marshal(map[string]any{"$blob": key, "size": len(res.Meta)})
 		} else {
 			log.Printf("kairo: run %s: storing step metadata: %v (dropped)", t.RunID, err)
@@ -203,12 +203,12 @@ func (e *Engine) resultEvent(t *task.Task, res task.Result, callback bool) (core
 // deleteBlobs drops a finished run's blobs (ADR 0024). Stores that cannot
 // delete groups keep them. A failure must reach the caller: file-tier logs
 // stay pinned until deletion is durable (ADR 0016).
-func (e *Engine) deleteBlobs(runID string) error {
+func (e *Engine) deleteBlobs(runID string, gen runGen) error {
 	g, ok := e.blobs.(blob.Grouper)
 	if !ok {
 		return nil
 	}
-	if err := g.DeleteGroup(blob.RunGroup(runID)); err != nil {
+	if err := g.DeleteGroup(runGroup(runID, gen)); err != nil {
 		if errors.Is(err, blob.ErrNoGroups) {
 			return nil
 		}
@@ -220,7 +220,7 @@ func (e *Engine) deleteBlobs(runID string) error {
 // externalize stores out as a blob and returns the envelope that replaces
 // it in the state: the reference plus the node's declared typed fields.
 func (e *Engine) externalize(t *task.Task, out json.RawMessage) (json.RawMessage, error) {
-	key, err := blob.PutRunContent(e.blobs, t.RunID, out)
+	key, err := e.putRunContent(t, out)
 	if err != nil {
 		return nil, err
 	}
