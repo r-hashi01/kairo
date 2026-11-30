@@ -20,7 +20,7 @@
 | [0013](0013-branch-only-on-typed-fields.md) | 条件分岐は bool / int / number / enum の型付きフィールドに限る | 承認 |
 | [0014](0014-stdlib-only.md) | ランタイムは標準ライブラリだけで作る | 承認 |
 | [0015](0015-shape-values-with-protected-steps.md) | 値の整形は保護ステップ（pass / append）で行い、IR の構成要素を増やさない | 承認 |
-| [0016](0016-log-compaction.md) | ログはチェックポイントとセグメント単位の退役で圧縮する | 承認 |
+| [0016](0016-log-compaction.md) | ログはチェックポイントとセグメント単位の退役で圧縮する | 承認（リカバリの一部を 0090 で置き換え） |
 | [0017](0017-approve-adr-before-implementation.md) | ADR は実装に入る前に承認を得る | 承認 |
 | [0018](0018-optional-sqlite-backend.md) | 保存先の既定はファイル形式とし、SQLite は別モジュールの任意の実装として試す | 承認 |
 | [0019](0019-no-atomic-storage-interface.md) | 保存先インターフェースは変えない（SQLite の第 2 段階は行わない） | 承認 |
@@ -94,6 +94,7 @@
 | [0087](0087-replicate-through-the-database.md) | kairod の複製は、自前で作らず、SQL の保存先のデータベースの複製に任せる | 承認 |
 | [0088](0088-show-run-progress-from-recorded-events.md) | コードで書くワークフローの経過は、記録されたイベントだけから読み取り専用で公開し、手元のビューアで見せる | 承認 |
 | [0089](0089-uncaught-cancellation-cancels-the-workflow.md) | 関数が呼び出しの取り消しを捕まえずに終わったら、ワークフローは失敗でなく取り消しとして終える | 承認 |
+| [0090](0090-record-when-a-runs-state-is-no-longer-needed.md) | 実行の状態がもう要らなくなったことを実行のログに記録し、開始記録が退役した実行の後片付けはその記録で決める | 承認 |
 | [0091](0091-sql-ownership-covers-all-durable-mutations.md) | SQL 保存先の所有権を、復旧と後片付けを含むすべての永続データの変更に適用する | 承認 |
 | [0092](0092-identify-run-incarnations-across-tiers.md) | 再利用される実行 ID の各世代を識別し、独立したログの順序から世代を推定しない | 承認 |
 
