@@ -146,9 +146,15 @@ class DrivingTest(unittest.TestCase):
     def path(self, name: str) -> str:
         return os.path.join(self.dir, name)
 
-    async def open(self, path: str, *, lease_ms: int = 30_000, store: Any = None, **kw: Any) -> Kairo:
-        """A process on the database at path (or on store)."""
-        b = await EmbeddedBackend.open(store if store is not None else SQLiteStore(path), wasm=self.wasm, lease_ms=lease_ms)
+    async def open(
+        self, path: str, *, lease_ms: int = 30_000, store: Any = None, now: Any = None, manual_timers: bool = False, **kw: Any
+    ) -> Kairo:
+        """A process on the database at path (or on store), on the clock now
+        if given. manual_timers: its timers fire only from tick."""
+        clock = {} if now is None else {"now": now}
+        b = await EmbeddedBackend.open(
+            store if store is not None else SQLiteStore(path), wasm=self.wasm, lease_ms=lease_ms, manual_timers=manual_timers, **clock
+        )
         return Kairo(backend=b, **kw)
 
     def status(self, path: str, id: str) -> str:
@@ -1471,12 +1477,18 @@ class DrivingTest(unittest.TestCase):
 
     def test_settings_change_under_a_call(self) -> None:
         """An action's settings change while a call of it waits to retry: the
-        call goes on under the new ones (it used to stop for good)."""
+        call goes on under the new ones (it used to stop for good).
+
+        The retry fires only from tick, once the test has moved its clock
+        past the backoff: a timer armed in the process would fire after the
+        backoff in real time, on a slow machine while run is still returning,
+        and run would then finish instead of suspending (issue 89)."""
         path = self.path("settings.db")
         attempts = [0]
+        clock = {"now": int(time.time() * 1000)}
 
         async def start(timeout: str | None = None) -> Kairo:
-            k = await self.open(path, mode="suspend")
+            k = await self.open(path, mode="suspend", now=lambda: clock["now"], manual_timers=True)
 
             @k.workflow("w")
             async def w(ctx, _):
@@ -1497,6 +1509,7 @@ class DrivingTest(unittest.TestCase):
             with self.assertRaises(Suspended):
                 await k.run("w", None, id="set-1")
             await k.close()
+            clock["now"] += 1_000  # the retry is due
             k = await start("1m")  # a deploy changed its settings
             for _ in range(400):
                 await k.tick()
