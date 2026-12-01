@@ -86,6 +86,44 @@ func (s *shard) stopLane(t Tier, l *shardLog) {
 	}
 	clear(l.held[len(kept):])
 	l.held = kept
+	// Starts waiting for an earlier run of their id to be cleaned up
+	// (ADR 0090) recorded nothing. Those whose wait does not end now (that
+	// cleanup is on this lane) or that were to go to this lane are
+	// withdrawn: not accepted. The order does not matter: each is answered
+	// on its own.
+	for _, p := range s.pins {
+		stuck := s.cleanupStops(p)
+		waiting := p.starts[:0]
+		for _, sr := range p.starts {
+			if stuck || sr.tier == t {
+				s.refuseStart(sr)
+			} else {
+				waiting = append(waiting, sr)
+			}
+		}
+		clear(p.starts[len(waiting):])
+		p.starts = waiting
+	}
+}
+
+// cleanupStops: a generation of an id that waits for its cleanup, p or
+// one queued behind it, is on a stopped lane, so the id's cleanup does not
+// end (ADR 0093).
+func (s *shard) cleanupStops(p *run) bool {
+	for ; p != nil; p = p.queued {
+		if s.laneRefuses(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// refuseStart answers a start that recorded nothing as not accepted, and
+// gives its start ticket and shared admission slot back.
+func (s *shard) refuseStart(sr *startReq) {
+	s.e.starts.Drop(sr.startTicket)
+	s.e.adm.Release(sr.tenant)
+	sr.reply <- startReply{err: errLaneRefused}
 }
 
 // laneRefuses: r's lane stopped, so nothing more is applied to r or
@@ -148,6 +186,9 @@ func (s *shard) laneStart(m *msg) {
 	r := s.runs[m.runID]
 	switch {
 	case r == nil && s.logs[m.tier] != nil && s.logs[m.tier].stopped.Load():
+		m.startReply <- startReply{err: errLaneRefused}
+	case r == nil && s.pins[m.runID] != nil && s.cleanupStops(s.pins[m.runID]):
+		// It would wait for an earlier run's cleanup that does not end.
 		m.startReply <- startReply{err: errLaneRefused}
 	case r != nil && !s.laneRefuses(r) && r.started && (m.child == "" || m.child == r.parent):
 		m.startReply <- startReply{existing: true} // its lane goes on

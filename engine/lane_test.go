@@ -290,3 +290,128 @@ func TestLargeCallbackStoredAfterTheLaneStoppedIsUnknown(t *testing.T) {
 		t.Fatal("the callback was left waiting on the stopped lane")
 	}
 }
+
+// cleanupThenFailSink holds the first append that carries the cleanup
+// record of run id, then fails it and every later append: a log that goes
+// bad for good while a finished run's cleanup is being logged.
+type cleanupThenFailSink struct {
+	*wal.MemSink
+	id      string
+	failed  *atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s cleanupThenFailSink) Append(b []byte) error {
+	if s.failed.Load() {
+		return errors.New("disk on fire")
+	}
+	var batch wal.MemSink
+	if err := batch.Append(b); err != nil {
+		return err
+	}
+	has := false
+	if err := batch.ReadAll(func(_ uint64, rec []byte) error {
+		if r, err := decodeRecord(rec); err == nil && r.kind == recCleanup && r.runID == s.id {
+			has = true
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !has {
+		return s.MemSink.Append(b)
+	}
+	close(s.entered)
+	<-s.release
+	s.failed.Store(true)
+	return errors.New("disk on fire")
+}
+
+// A start of an id whose earlier run is being cleaned up waits behind that
+// cleanup. When the cleanup's lane stops, the cleanup never ends: the start
+// is withdrawn and refused as not recorded, its shared admission slot given
+// back, and a later start of the id is refused at once instead of joining
+// it (ADR 0093, ADR 0090).
+func TestStartWaitingForACleanupOnAStoppedLaneIsWithdrawn(t *testing.T) {
+	sink := cleanupThenFailSink{&wal.MemSink{}, "x", new(atomic.Bool), make(chan struct{}), make(chan struct{})}
+	var skew atomic.Int64
+	e := newEngine(t, Config{Shards: 1, Admission: sched.AdmissionConfig{MaxActive: 1, MaxQueued: 4}, RecentRuns: 1,
+		Now: func() time.Time { return time.Now().Add(time.Duration(skew.Load())) },
+		Sinks: func(tier Tier, _ int) (wal.Sink, error) {
+			switch tier {
+			case TierFile:
+				return sink, nil
+			case TierReplicated:
+				return &wal.MemSink{}, nil
+			}
+			return nil, nil
+		}})
+	released := false
+	defer func() {
+		if !released {
+			close(sink.release)
+		}
+		e.Close()
+	}()
+	mustPlan(t, e, oneStep)
+	mustPlan(t, e, `{"name":"gate","root":{"kind":"wait","id":"w","signal":"go"}}`)
+	e.RegisterExecutor([]string{"llm"}, 1, echoExec())
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ft, rt := TierFile, TierReplicated
+	id, err := submit(e, SubmitRequest{Plan: "one", Tenant: "t", Tier: &ft, RunID: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Wait(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	<-sink.entered // its cleanup record is being logged
+	// The id may be used again: past IdempotencyTTL, and pushed out of the
+	// recently finished runs by another.
+	skew.Store(int64(25 * time.Hour))
+	other, err := submit(e, SubmitRequest{Plan: "one", Tenant: "t", Tier: &rt, RunID: "other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Wait(context.Background(), other); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		r   SubmitResult
+		err error
+	}
+	again := make(chan result, 1)
+	go func() {
+		r, err := e.Submit(context.Background(), SubmitRequest{Plan: "gate", Tenant: "t", Tier: &ft, RunID: "x"})
+		again <- result{r, err}
+	}()
+	waitFor(t, func() bool { return e.Stats().Active == 1 }) // admitted, waiting for the cleanup
+	released = true
+	close(sink.release) // the cleanup record fails: the lane stops
+	select {
+	case r := <-again:
+		if !errors.Is(r.err, ErrNotAccepted) || !errors.Is(r.err, ErrLaneFailed) {
+			t.Fatalf("the start waiting for the cleanup: %+v %v, want ErrNotAccepted and ErrLaneFailed", r.r, r.err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the start waiting for the cleanup on the stopped lane was left waiting")
+	}
+	// Its slot is back: the healthy lane accepts with MaxActive 1.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := e.Submit(ctx, SubmitRequest{Plan: "gate", Tenant: "t", Tier: &rt, RunID: "y"}); err != nil {
+		t.Fatalf("a start on the healthy lane: %v", err)
+	}
+	// The id again, now to the healthy lane: refused at once, not queued
+	// behind a cleanup that will not end.
+	_, err = e.Submit(ctx, SubmitRequest{Plan: "gate", Tenant: "t", Tier: &rt, RunID: "x"})
+	if !errors.Is(err, ErrNotAccepted) || !errors.Is(err, ErrLaneFailed) {
+		t.Fatalf("the id submitted again after the lane stopped: %v, want ErrNotAccepted and ErrLaneFailed", err)
+	}
+	if st := e.Stats(); st.Active != 1 || st.AdmissionQueued != 0 {
+		t.Fatalf("admission: %d active, %d queued; want only the healthy run", st.Active, st.AdmissionQueued)
+	}
+}

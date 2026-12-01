@@ -949,6 +949,10 @@ func (s *shard) startRun(sr *startReq) {
 			return
 		}
 	}
+	if l := s.logs[sr.tier]; l != nil && l.stopped.Load() {
+		s.refuseStart(sr) // its lane stopped: nothing would be recorded (ADR 0093)
+		return
+	}
 	if old := s.pins[sr.runID]; old != nil {
 		if sr.generated {
 			s.e.starts.Drop(sr.startTicket)
@@ -956,14 +960,11 @@ func (s *shard) startRun(sr *startReq) {
 			sr.reply <- startReply{collision: true}
 			return
 		}
+		if s.cleanupStops(old) {
+			s.refuseStart(sr) // the cleanup it would wait for does not end
+			return
+		}
 		old.starts = append(old.starts, sr)
-		return
-	}
-	if l := s.logs[sr.tier]; l != nil && l.stopped.Load() {
-		// Its lane stopped: nothing would be recorded (ADR 0093).
-		s.e.starts.Drop(sr.startTicket)
-		s.e.adm.Release(sr.tenant)
-		sr.reply <- startReply{err: errLaneRefused}
 		return
 	}
 	r := &run{id: sr.runID, gen: sr.gen, parent: sr.parent, workflow: sr.workflow, meta: sr.meta, creationOrder: sr.creationOrder, plan: sr.plan, tenant: sr.tenant, tier: sr.tier, keep: sr.keep, startTicket: sr.startTicket,
