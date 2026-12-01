@@ -141,9 +141,8 @@ func TestMarkerWrittenOnRecovery(t *testing.T) {
 	if r, _ := e2.Submit(context.Background(), SubmitRequest{Plan: "w", Tenant: "t", Tier: &ft, RunID: "x"}); !r.Existing {
 		t.Fatal("finished run started again")
 	}
-	if _, err := e2.snaps.Get(key); err == nil {
-		t.Fatal("snapshot left behind")
-	}
+	// Deleted once its cleanup record is durable (ADR 0090).
+	waitFor(t, func() bool { _, err := e2.snaps.Get(key); return err != nil })
 }
 
 type failingSink struct{ *wal.MemSink }

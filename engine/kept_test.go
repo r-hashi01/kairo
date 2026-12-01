@@ -307,15 +307,23 @@ func TestMarkerVersion1(t *testing.T) {
 
 // Optional metadata rides after flags in the tier byte; workflowless records
 // remain byte-for-byte compatible with records written before ADR 0067/0068.
+// Checkpoint records are written in the form of ADR 0090 now; one written
+// before still reads, as from a version without cleanup records.
 func TestStartMetaKeep(t *testing.T) {
 	old := &startMeta{RunID: "r", Plan: "p", PlanHash: "h", Tenant: "t", Tier: TierFile}
 	wantStart := []byte{recStart, 1, 'r', 1, 'p', 1, 'h', 1, 't', byte(TierFile)}
-	wantCheckpoint := append(append([]byte(nil), []byte{recCheckpoint, 1, 'r', 1, 'p', 1, 'h', 1, 't', byte(TierFile)}...), 42)
+	oldCheckpoint := append(append([]byte(nil), []byte{recCheckpoint, 1, 'r', 1, 'p', 1, 'h', 1, 't', byte(TierFile)}...), 42)
 	if got := encodeStart(nil, old); !reflect.DeepEqual(got, wantStart) {
 		t.Fatalf("old start changed: %v", got)
 	}
-	if got := encodeCheckpoint(nil, old, 42); !reflect.DeepEqual(got, wantCheckpoint) {
-		t.Fatalf("old checkpoint changed: %v", got)
+	if rec, err := decodeRecord(oldCheckpoint); err != nil || rec.kind != recCheckpoint || rec.cleanups || rec.snapLSN != 42 || !reflect.DeepEqual(*rec.meta, *old) {
+		t.Fatalf("an old checkpoint record: %+v %v", rec, err)
+	}
+	if got := encodeCheckpoint(nil, old, 42); got[0] != recCheckpointV3 {
+		t.Fatalf("checkpoint record of kind %d, want %d (ADR 0090)", got[0], recCheckpointV3)
+	}
+	if rec, err := decodeRecord(encodeCheckpoint(nil, old, 42)); err != nil || rec.kind != recCheckpoint || !rec.cleanups || rec.snapLSN != 42 || !reflect.DeepEqual(*rec.meta, *old) {
+		t.Fatalf("a checkpoint record of ADR 0090: %+v %v", rec, err)
 	}
 	for _, keep := range []bool{false, true} {
 		m := &startMeta{RunID: "r", Parent: "parent", Plan: "p", PlanHash: "h", Tenant: "t", Workflow: "orders",
