@@ -99,6 +99,7 @@ const (
 	hStarted    // the start is durable: answer Submit
 	hCallback   // a callback decision is durable: answer its HTTP request
 	hAdmitted   // an admitted real step's intent is durable: hand it over (ADR 0085)
+	hCleanup    // a run's cleanup record is durable: delete its snapshot and blobs (ADR 0090)
 )
 
 type held struct {
@@ -108,6 +109,7 @@ type held struct {
 	task    *task.Task
 	snapLSN uint64 // hCheckpoint
 	reply   chan error
+	after   func() // hCleanup: deletes the run's snapshot and blobs (I/O)
 }
 
 type run struct {
@@ -236,6 +238,7 @@ const (
 	mQueryChildren
 	mQueryGen     // a run's generation (ADR 0092)
 	mStored       // a result's large parts are stored (storeResult)
+	mCleanup      // a finished run's cleanup may start: log its cleanup record (ADR 0090)
 	mQueryStoring // how many results of a run are being stored (tests)
 	mGuardedEvent
 	mList
@@ -664,6 +667,8 @@ func (s *shard) handle(m *msg) {
 		s.loaded(m.run, m.data, m.err)
 	case mStored:
 		s.stored(m)
+	case mCleanup:
+		s.cleanupRun(m.run, m.after)
 	case mSnapStored:
 		r := m.run
 		r.writing = false
@@ -1252,6 +1257,8 @@ func (s *shard) release(h held) {
 		r.startWait = nil
 	case hCallback:
 		h.reply <- nil
+	case hCleanup:
+		s.e.doIO(h.after)
 	case hCheckpoint:
 		r, snap := h.run, h.snapLSN
 		if r.done || snap < r.cpLSN {
@@ -1459,6 +1466,11 @@ func (s *shard) finish(r *run) {
 		s.e.doIO(job)
 		return
 	}
+	// Its snapshot and blobs go only after its cleanup record is durable
+	// (ADR 0090): wherever job is started from below, it first asks the
+	// loop to log that record.
+	del := job
+	job = func() { s.inbox.Push(msg{kind: mCleanup, run: r, after: del}) }
 	// Keep the run's records until its snapshot and blobs are gone, so a
 	// crash in between cannot resurrect it (ADR 0016).
 	s.pins[r.id] = r

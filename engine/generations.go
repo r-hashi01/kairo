@@ -15,6 +15,11 @@ import (
 // (ADR 0092). Their records, snapshots and blobs are left as they are.
 var errGenerationAmbiguous = errors.New("engine: the run's generation cannot be told")
 
+// errRunStateLost: recovery found a run whose start record is retired,
+// whose snapshot is missing or unreadable, and that no cleanup record says
+// is done with (ADR 0090). Its records and blobs are left in place.
+var errRunStateLost = errors.New("engine: a run's state is lost")
+
 type genState uint8
 
 const (
@@ -91,6 +96,9 @@ func (s *shard) resolveGenerations(id string, xs []*recovered) ([]*recovered, er
 // durableState replays x without effects: its snapshot (its own
 // generation's) and the events after it say whether it finished.
 func (s *shard) durableState(id string, x *recovered) (genState, error) {
+	if x.cleanedUp() {
+		return genFinished, nil // cleaned up: its state is no longer needed (ADR 0090)
+	}
 	p, err := s.e.loadPlan(x.meta.Plan, x.meta.PlanHash)
 	if err != nil {
 		return 0, fmt.Errorf("run %s: load plan %s@%s: %w", id, x.meta.Plan, x.meta.PlanHash, err)

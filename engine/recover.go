@@ -24,7 +24,16 @@ type recovered struct {
 	cpLSN    uint64 // snapshot LSN of the latest checkpoint record
 	cpRec    uint64 // LSN of that record
 	events   []lsnEvent
+	// cleanups: its latest checkpoint record was written by a version that
+	// writes cleanup records (ADR 0090). cleanup: LSN of its cleanup
+	// record, 0 if none.
+	cleanups bool
+	cleanup  uint64
 }
+
+// cleanedUp: a cleanup record of the run follows its latest checkpoint
+// record (or its start record): its state is no longer needed (ADR 0090).
+func (x *recovered) cleanedUp() bool { return x.cleanup != 0 && x.cleanup > x.cpRec }
 
 // recover rebuilds the shard's runs from its logs and snapshots, then
 // applies EvRecover to each unfinished run so in-flight work is re-issued
@@ -86,7 +95,11 @@ func (s *shard) recover() error {
 			case recCheckpoint:
 				x := get(r.meta)
 				if r.snapLSN >= x.cpLSN {
-					x.meta, x.cpLSN, x.cpRec = r.meta, r.snapLSN, lsn
+					x.meta, x.cpLSN, x.cpRec, x.cleanups = r.meta, r.snapLSN, lsn, r.cleanups
+				}
+			case recCleanup:
+				if x := cur[r.runID]; x != nil && x.meta.Gen == r.gen {
+					x.cleanup = lsn
 				}
 			case recEvent, recEventV2:
 				if x := cur[r.runID]; x != nil {
@@ -117,7 +130,6 @@ func (s *shard) recover() error {
 	}
 	// Runs found finished. Their snapshots and blobs are deleted only after
 	// any missing marker is durable (ADR 0027).
-	var finished []*recovered
 	var unmarked []marker
 	// Traces the feed's subscriptions have not acknowledged are produced
 	// again from the events (ADR 0034).
@@ -134,6 +146,21 @@ func (s *shard) recover() error {
 	// earlier than all of them); never one the marker does not name while
 	// it names another (ADR 0092).
 	one := func(id string, x *recovered, markers bool) error {
+		if x.cleanedUp() {
+			// Its state is no longer needed (ADR 0090): not restored. What
+			// its cleanup had not deleted yet goes now.
+			if x.tier >= TierFile {
+				if data, err := s.e.snaps.Get(snapKey(id, x.meta.Gen)); err == nil {
+					if _, _, err := decodeSnapshot(data); err != nil {
+						log.Printf("kairo: shard %d: run %s was cleaned up; its leftover snapshot was unreadable: %v", s.id, id, err)
+					}
+				}
+			}
+			if err := errors.Join(s.e.snaps.Delete(snapKey(id, x.meta.Gen)), s.e.deleteBlobs(id, x.meta.Gen)); err != nil {
+				return fmt.Errorf("run %s: deleting what its cleanup left: %w", id, err)
+			}
+			return nil
+		}
 		p, err := s.e.loadPlan(x.meta.Plan, x.meta.PlanHash)
 		if err != nil {
 			return fmt.Errorf("run %s: load plan %s@%s: %w", id, x.meta.Plan, x.meta.PlanHash, err)
@@ -144,10 +171,13 @@ func (s *shard) recover() error {
 		st := core.NewState(id)
 		var from uint64
 		haveSnap := false
+		var unreadable error // a snapshot that is there but cannot be read
 		if x.tier >= TierFile {
 			if data, err := s.e.snaps.Get(snapKey(id, x.meta.Gen)); err == nil {
 				if lsn, snap, err := decodeSnapshot(data); err == nil {
 					st, from, haveSnap = snap, lsn, true
+				} else {
+					unreadable = err
 				}
 			} else if err != blob.ErrNotFound {
 				return err
@@ -160,11 +190,21 @@ func (s *shard) recover() error {
 			return fmt.Errorf("run %s: snapshot covers LSN %d but the log checkpointed LSN %d: %w", id, from, x.cpLSN, seal.ErrTampered)
 		}
 		if x.startLSN == 0 && !haveSnap {
-			// Its history is gone: it finished and its records were retired.
-			log.Printf("kairo: shard %d: run %s has no start record and no snapshot; treating it as finished", s.id, id)
-			if err := s.e.deleteBlobs(id, x.meta.Gen); err != nil {
-				return fmt.Errorf("run %s: deleting leftover blobs: %w", id, err)
+			// Its start record is retired, and no cleanup record says its
+			// state is no longer needed (ADR 0090).
+			switch {
+			case unreadable != nil:
+				// A snapshot is written whole and deleted whole: one that
+				// cannot be read is damage, whatever wrote the log.
+				return fmt.Errorf("run %s: %w: its snapshot cannot be read (%v); its records and blobs are kept", id, errRunStateLost, unreadable)
+			case x.cleanups:
+				return fmt.Errorf("run %s: %w: no snapshot and no cleanup record; its records and blobs are kept", id, errRunStateLost)
 			}
+			// Its checkpoint predates cleanup records: a run cleaned up and
+			// one that lost its snapshot look the same. It is not restored,
+			// as before, but its blobs are kept: a cleaned-up run has none
+			// left (ADR 0090, decision 3).
+			log.Printf("kairo: shard %d: run %s has no start record and no snapshot, and its checkpoint predates cleanup records: not restored; whether it was cleaned up cannot be verified; its blobs are kept", s.id, id)
 			return nil
 		}
 		last := from
@@ -241,35 +281,35 @@ func (s *shard) recover() error {
 					}
 				}
 			}
-			if s.e.feed != nil && s.feedBound[x.tier] != math.MaxUint64 && feedLast > s.feedBound[x.tier] {
-				// The feed has not acknowledged its traces: keep its
-				// snapshot and records (pinned) until it has (ADR 0034).
-				r := &run{id: id, gen: x.meta.Gen, tier: x.tier, done: true, lastLSN: last, startLSN: x.startLSN, feedLSN: feedLast,
-					cpLSN: x.cpLSN, cpRec: x.cpRec}
-				if x.cpRec > 0 {
-					for _, le := range x.events {
-						if le.lsn > x.cpLSN {
-							r.postSnap = le.lsn
-							break
-						}
+			// Its snapshot and blobs go once its cleanup record is durable
+			// (ADR 0090), after the feed has acknowledged its traces (ADR
+			// 0034); its records stay (pinned) until they are gone.
+			r := &run{id: id, gen: x.meta.Gen, tier: x.tier, done: true, lastLSN: last, startLSN: x.startLSN, feedLSN: feedLast,
+				cpLSN: x.cpLSN, cpRec: x.cpRec}
+			if x.cpRec > 0 {
+				for _, le := range x.events {
+					if le.lsn > x.cpLSN {
+						r.postSnap = le.lsn
+						break
 					}
 				}
-				if s.pins[id] != nil {
-					// Two generations of this id would wait for the feed:
-					// one started before the other's traces were
-					// acknowledged, which the engine does not do (ADR 0092).
-					return fmt.Errorf("run %s: %w: more than one generation still needs the feed", id, errGenerationAmbiguous)
-				}
-				s.pins[id] = r
-				s.waitFeed(r, func() {
-					s.e.doIO(func() {
-						err := errors.Join(s.e.snaps.Delete(snapKey(id, x.meta.Gen)), s.e.deleteBlobs(id, x.meta.Gen))
-						s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
-					})
-				})
+			}
+			if s.pins[id] != nil {
+				// Two generations of this id would wait for their cleanup:
+				// one started before the other was cleaned up, which the
+				// engine does not do (ADR 0092).
+				return fmt.Errorf("run %s: %w: more than one generation still needs its cleanup", id, errGenerationAmbiguous)
+			}
+			s.pins[id] = r
+			del := func() {
+				err := errors.Join(s.e.snaps.Delete(snapKey(id, x.meta.Gen)), s.e.deleteBlobs(id, x.meta.Gen))
+				s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
+			}
+			if s.e.feed != nil && s.feedBound[x.tier] != math.MaxUint64 && feedLast > s.feedBound[x.tier] {
+				s.waitFeed(r, func() { s.cleanupRun(r, del) })
 				return nil
 			}
-			finished = append(finished, x)
+			s.cleanupRun(r, del)
 			return nil
 		}
 		r := &run{id: id, gen: x.meta.Gen, parent: x.meta.Parent, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder, created: startAt, updated: lastAt,
@@ -341,12 +381,6 @@ func (s *shard) recover() error {
 	if len(unmarked) > 0 {
 		if err := s.writeMarkers(unmarked); err != nil {
 			return fmt.Errorf("done log: %w", err)
-		}
-	}
-	for _, x := range finished {
-		id := x.meta.RunID
-		if err := errors.Join(s.e.snaps.Delete(snapKey(id, x.meta.Gen)), s.e.deleteBlobs(id, x.meta.Gen)); err != nil {
-			return fmt.Errorf("run %s: deleting snapshot and blobs: %w", id, err)
 		}
 	}
 	if d := s.doneLog; d != nil && d.expired > 0 {
