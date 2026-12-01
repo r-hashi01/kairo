@@ -146,9 +146,11 @@ class DrivingTest(unittest.TestCase):
     def path(self, name: str) -> str:
         return os.path.join(self.dir, name)
 
-    async def open(self, path: str, *, lease_ms: int = 30_000, store: Any = None, **kw: Any) -> Kairo:
-        """A process on the database at path (or on store)."""
-        b = await EmbeddedBackend.open(store if store is not None else SQLiteStore(path), wasm=self.wasm, lease_ms=lease_ms)
+    async def open(self, path: str, *, lease_ms: int = 30_000, store: Any = None, now: Any = None, **kw: Any) -> Kairo:
+        """A process on the database at path (or on store), on the clock now
+        if given."""
+        clock = {} if now is None else {"now": now}
+        b = await EmbeddedBackend.open(store if store is not None else SQLiteStore(path), wasm=self.wasm, lease_ms=lease_ms, **clock)
         return Kairo(backend=b, **kw)
 
     def status(self, path: str, id: str) -> str:
@@ -1471,18 +1473,24 @@ class DrivingTest(unittest.TestCase):
 
     def test_settings_change_under_a_call(self) -> None:
         """An action's settings change while a call of it waits to retry: the
-        call goes on under the new ones (it used to stop for good)."""
+        call goes on under the new ones (it used to stop for good).
+
+        The retry is due when the test moves its clock past the backoff, not
+        after a wall-clock gap: a backoff short enough to pass in real time
+        fires while run is still returning on a slow machine, and run then
+        finishes instead of suspending (issue 89)."""
         path = self.path("settings.db")
         attempts = [0]
+        clock = {"now": int(time.time() * 1000)}
 
         async def start(timeout: str | None = None) -> Kairo:
-            k = await self.open(path, mode="suspend")
+            k = await self.open(path, mode="suspend", now=lambda: clock["now"])
 
             @k.workflow("w")
             async def w(ctx, _):
                 return await ctx.call("a")
 
-            @k.action("a", effect="unprotected", backoff="50ms", timeout=timeout)
+            @k.action("a", effect="unprotected", backoff="1m", timeout=timeout)
             def a(_, ctx):
                 attempts[0] += 1
                 if attempts[0] == 1:
@@ -1497,6 +1505,7 @@ class DrivingTest(unittest.TestCase):
             with self.assertRaises(Suspended):
                 await k.run("w", None, id="set-1")
             await k.close()
+            clock["now"] += 61_000  # the retry is due
             k = await start("1m")  # a deploy changed its settings
             for _ in range(400):
                 await k.tick()
