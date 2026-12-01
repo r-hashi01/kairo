@@ -294,22 +294,24 @@ func (s *shard) recover() error {
 					}
 				}
 			}
-			if s.pins[id] != nil {
-				// Two generations of this id would wait for their cleanup:
-				// one started before the other was cleaned up, which the
-				// engine does not do (ADR 0092).
-				return fmt.Errorf("run %s: %w: more than one generation still needs its cleanup", id, errGenerationAmbiguous)
-			}
-			s.pins[id] = r
+			s.pin(r)
 			del := func() {
 				err := errors.Join(s.e.snaps.Delete(snapKey(id, x.meta.Gen)), s.e.deleteBlobs(id, x.meta.Gen))
 				s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
 			}
-			if s.e.feed != nil && s.feedBound[x.tier] != math.MaxUint64 && feedLast > s.feedBound[x.tier] {
-				s.waitFeed(r, func() { s.cleanupRun(r, del) })
-				return nil
+			var start func()
+			start = func() {
+				if s.pins[id] != r {
+					r.afterPin = start // after another generation of this id (pin)
+					return
+				}
+				if !s.feedOK(r) {
+					s.waitFeed(r, start)
+					return
+				}
+				s.cleanupRun(r, del)
 			}
-			s.cleanupRun(r, del)
+			start()
 			return nil
 		}
 		r := &run{id: id, gen: x.meta.Gen, parent: x.meta.Parent, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder, created: startAt, updated: lastAt,

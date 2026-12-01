@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/r-hashi01/kairo/blob"
+	"github.com/r-hashi01/kairo/core"
 	"github.com/r-hashi01/kairo/task"
 	"github.com/r-hashi01/kairo/wal"
 )
@@ -316,4 +317,136 @@ func TestPreCleanupCheckpointWithoutSnapshot(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Two finished generations of an id, in two tiers, neither with a cleanup
+// record (from before ADR 0090, or a crash before it was logged): both are
+// cleaned up, one after the other, and the engine starts.
+func TestTwoFinishedGenerationsWithoutCleanupRecords(t *testing.T) {
+	st := newSharedStorage()
+	e := newEngine(t, st.config())
+	defer e.Close()
+	p := mustPlan(t, e, `{"name":"gate","root":{"kind":"wait","id":"w","signal":"go"}}`)
+	at := time.Now().UnixMilli()
+	gens := map[Tier]runGen{TierFile: {}, TierReplicated: {7}}
+	for tier, g := range gens {
+		m := &startMeta{RunID: "twice", Plan: "gate", PlanHash: p.Hash, Tenant: "t", Tier: tier, Gen: g}
+		var b []byte
+		b = wal.Frame(b, encodeStart(nil, m))
+		b = wal.Frame(b, encodeEvent(nil, "twice", &core.Event{Kind: core.EvStart, At: at, Data: json.RawMessage(`{}`)}))
+		b = wal.Frame(b, encodeEvent(nil, "twice", &core.Event{Kind: core.EvSignal, At: at, Name: "go"}))
+		if err := st.sink(fmt.Sprintf("%s-0", tier)).Append(b); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.snaps.Put(snapKey("twice", g), []byte("left behind")); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.blobs.Put(runGroup("twice", g)+"/b", []byte("left behind")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	for _, g := range gens {
+		waitFor(t, func() bool {
+			_, snapErr := st.snaps.Get(snapKey("twice", g))
+			_, blobErr := st.blobs.Get(runGroup("twice", g) + "/b")
+			return errors.Is(snapErr, blob.ErrNotFound) && errors.Is(blobErr, blob.ErrNotFound)
+		})
+	}
+	// Each generation logged its cleanup record before its deletion.
+	for tier, g := range gens {
+		found := false
+		err := st.sink(fmt.Sprintf("%s-0", tier)).ReadAll(func(_ uint64, rec []byte) error {
+			if r, err := decodeRecord(rec); err == nil && r.kind == recCleanup && r.runID == "twice" && r.gen == g {
+				found = true
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !found {
+			t.Fatalf("%s: no cleanup record for generation %s", tier, g)
+		}
+	}
+}
+
+// cleanupGate holds an append that carries a cleanup record until release.
+type cleanupGate struct {
+	*wal.MemSink
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s cleanupGate) Append(b []byte) error {
+	var batch wal.MemSink
+	if err := batch.Append(b); err != nil {
+		return err
+	}
+	has := false
+	if err := batch.ReadAll(func(_ uint64, rec []byte) error {
+		if r, err := decodeRecord(rec); err == nil && r.kind == recCleanup {
+			has = true
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if has {
+		close(s.entered)
+		<-s.release
+	}
+	return s.MemSink.Append(b)
+}
+
+// Waiters are woken with the inlined output of a finished run before its
+// cleanup record is durable: only the deletion waits for that record
+// (ADR 0090).
+func TestFinishedRunIsAnsweredBeforeItsCleanupRecord(t *testing.T) {
+	gate := cleanupGate{&wal.MemSink{}, make(chan struct{}), make(chan struct{})}
+	snaps, blobs := blob.NewMem(), blob.NewMem()
+	e := newEngine(t, Config{Shards: 1, BlobThreshold: 32, Snapshots: snaps, Blobs: blobs,
+		Sinks: func(tier Tier, _ int) (wal.Sink, error) {
+			if tier != TierFile {
+				return nil, nil
+			}
+			return gate, nil
+		}})
+	released := false
+	defer func() {
+		if !released {
+			close(gate.release)
+		}
+		e.Close()
+	}()
+	mustPlan(t, e, oneStep)
+	e.RegisterExecutor([]string{"llm"}, 1, keptBigExec())
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	tier := TierFile
+	id, err := submit(e, SubmitRequest{Plan: "one", Tenant: "t", Tier: &tier})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The deadline only keeps a regression from hanging the test, as
+	// waitFor's does.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ri, err := e.Wait(ctx, id)
+	if err != nil {
+		t.Fatalf("Wait while its cleanup record is not durable: %v", err)
+	}
+	if strings.Contains(string(ri.Output), `"$blob"`) || !strings.Contains(string(ri.Output), strings.Repeat("x", 300)) {
+		t.Fatalf("output %s, want it inlined", ri.Output)
+	}
+	<-gate.entered // its cleanup record is logged, not yet durable
+	if blobs.Len() == 0 {
+		t.Fatal("blobs deleted before the cleanup record is durable")
+	}
+	released = true
+	close(gate.release)
+	waitFor(t, func() bool { return blobs.Len() == 0 })
 }

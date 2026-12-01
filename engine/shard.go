@@ -145,6 +145,8 @@ type run struct {
 	pendSnap    uint64 // LSN of a snapshot being written, not yet checkpointed
 	pendFirst   uint64 // first own record after pendSnap
 	finishJob   func() // finished while a snapshot write or result blobs were in flight: run after them
+	queued      *run   // another finished generation of this id, pinned behind this one (pin)
+	afterPin    func() // its cleanup, waiting for the generation ahead of it
 	storing     int    // results whose large parts are being stored (storeResult)
 	afterFeed   func() // waits for the feed's acknowledgements (ADR 0034)
 	feedLSN     uint64 // LSN of the run's last event that produced traces
@@ -706,6 +708,18 @@ func (s *shard) handle(m *msg) {
 			return
 		}
 		if s.pins[r.id] == r {
+			if q := r.queued; q != nil {
+				// The next generation's cleanup may go now, and new runs
+				// with this id wait for it too.
+				s.pins[r.id] = q
+				q.starts = append(q.starts, r.starts...)
+				r.starts = nil
+				if f := q.afterPin; f != nil {
+					q.afterPin = nil
+					f()
+				}
+				return
+			}
 			delete(s.pins, r.id)
 		}
 		// A new run reusing this id waited for the old snapshot to go, so
@@ -1281,6 +1295,23 @@ func (s *shard) release(h held) {
 const compactStale = 4
 
 // pin is the lowest LSN r still needs (ADR 0016).
+// pin keeps the records of finished run r until its snapshot and blobs are
+// gone. Two generations of an id are cleaned up one after the other: after
+// a restart, one may still wait for its cleanup when another finishes (both
+// were left without a cleanup record, ADR 0090). The later one stays pinned
+// behind the first, and its cleanup starts once the first is done.
+func (s *shard) pin(r *run) {
+	p := s.pins[r.id]
+	if p == nil {
+		s.pins[r.id] = r
+		return
+	}
+	for p.queued != nil {
+		p = p.queued
+	}
+	p.queued = r
+}
+
 func (r *run) pin() uint64 {
 	if r.cpRec == 0 {
 		return r.startLSN
@@ -1356,8 +1387,10 @@ func (s *shard) maybeCompact(l *shardLog) {
 	// Finished runs whose snapshot is still being deleted keep their
 	// records, so a crash before the delete cannot resurrect them.
 	for _, r := range s.pins {
-		if r.tier == l.tier {
-			bound = min(bound, r.pin())
+		for ; r != nil; r = r.queued {
+			if r.tier == l.tier {
+				bound = min(bound, r.pin())
+			}
 		}
 	}
 	if bound > l.retired {
@@ -1430,33 +1463,32 @@ func (s *shard) finish(r *run) {
 		s.e.finish(ri)
 	}
 	id, gen, tier := r.id, r.gen, r.tier
-	job := func() {
+	// notify inlines an output that refers to blobs and wakes the waiters.
+	notify := func() error {
+		if !inline {
+			return nil
+		}
 		var err error
-		if inline {
-			if out, resolveErr := s.e.ResolveInput(ri.Output); resolveErr == nil {
-				ri.Output = out
-			} else {
-				err = fmt.Errorf("inlining output: %w", resolveErr)
-			}
-			// Waiters are woken either way (issue #96). If inlining
-			// failed, they get the reference: its blobs are not deleted.
-			s.e.finish(ri)
+		if out, resolveErr := s.e.ResolveInput(ri.Output); resolveErr == nil {
+			ri.Output = out
+		} else {
+			err = fmt.Errorf("inlining output: %w", resolveErr)
 		}
-		if err == nil {
-			err = s.e.deleteBlobs(id, gen)
-			if tier >= TierFile {
-				err = errors.Join(err, s.e.snaps.Delete(snapKey(id, gen)))
+		// Waiters are woken either way (issue #96). If inlining
+		// failed, they get the reference: its blobs are not deleted.
+		s.e.finish(ri)
+		return err
+	}
+	if tier < TierFile {
+		job := func() {
+			err := notify()
+			if err == nil {
+				err = s.e.deleteBlobs(id, gen)
 			}
-		}
-		if tier < TierFile {
 			if err != nil {
 				log.Printf("kairo: run %s: deleting blobs: %v", id, err)
 			}
-			return
 		}
-		s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
-	}
-	if tier < TierFile {
 		if r.storing > 0 {
 			r.finishJob = job // after the results being stored (storeResult)
 			s.e.cleanupStarts(id, true)
@@ -1467,15 +1499,28 @@ func (s *shard) finish(r *run) {
 		return
 	}
 	// Its snapshot and blobs go only after its cleanup record is durable
-	// (ADR 0090): wherever job is started from below, it first asks the
-	// loop to log that record.
-	del := job
-	job = func() { s.inbox.Push(msg{kind: mCleanup, run: r, after: del}) }
+	// (ADR 0090). Waiters do not wait for that record: the output is
+	// inlined, and they are woken, before it is logged.
+	del := func() {
+		err := errors.Join(s.e.deleteBlobs(id, gen), s.e.snaps.Delete(snapKey(id, gen)))
+		s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
+	}
+	job := func() {
+		if err := notify(); err != nil {
+			s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
+			return
+		}
+		s.inbox.Push(msg{kind: mCleanup, run: r, after: del})
+	}
 	// Keep the run's records until its snapshot and blobs are gone, so a
 	// crash in between cannot resurrect it (ADR 0016).
-	s.pins[r.id] = r
+	s.pin(r)
 	var start func()
 	start = func() {
+		if s.pins[r.id] != r {
+			r.afterPin = start // after the generation ahead of it (pin)
+			return
+		}
 		if !s.feedOK(r) {
 			// The records must stay until the feed has its traces (ADR 0034).
 			s.waitFeed(r, start)
@@ -1483,6 +1528,10 @@ func (s *shard) finish(r *run) {
 		}
 		if r.writing || r.storing > 0 {
 			r.finishJob = job // after the in-flight snapshot write and results being stored
+			return
+		}
+		if !inline {
+			s.cleanupRun(r, del) // nothing to inline: log the cleanup record now
 			return
 		}
 		s.e.doIO(job)
