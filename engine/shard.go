@@ -152,6 +152,9 @@ type run struct {
 	finishJob   func() // finished while a snapshot write or result blobs were in flight: run after them
 	queued      *run   // another finished generation of this id, pinned behind this one (pin)
 	afterPin    func() // its cleanup, waiting for the generation ahead of it
+	afterNotify func() // its cleanup, waiting for its output to be inlined (issue 159)
+	notifying   bool   // its output, which refers to blobs, is being inlined for its waiters
+	notifyErr   bool   // inlining it failed: its blobs are kept
 	storing     int    // results whose large parts are being stored (storeResult)
 	afterFeed   func() // waits for the feed's acknowledgements (ADR 0034)
 	feedLSN     uint64 // LSN of the run's last event that produced traces
@@ -248,6 +251,7 @@ const (
 	mQueryGen     // a run's generation (ADR 0092)
 	mStored       // a result's large parts are stored (storeResult)
 	mCleanup      // a finished run's cleanup may start: log its cleanup record (ADR 0090)
+	mNotified     // a finished run's output was inlined and its waiters woken (issue 159)
 	mQueryStoring // how many results of a run are being stored (tests)
 	mLaneStart    // a start on a stopped lane (ADR 0093)
 	mGuardedEvent
@@ -709,6 +713,17 @@ func (s *shard) handle(m *msg) {
 		s.stored(m)
 	case mCleanup:
 		s.cleanupRun(m.run, m.after)
+	case mNotified:
+		r := m.run
+		r.notifying = false
+		if m.err != nil {
+			r.notifyErr = true
+			log.Printf("kairo: shard %d: run %s: %v (its blobs and records are kept)", s.id, r.id, m.err)
+		}
+		if f := r.afterNotify; f != nil {
+			r.afterNotify = nil
+			f()
+		}
 	case mSnapStored:
 		r := m.run
 		r.writing = false
@@ -1540,10 +1555,12 @@ func (s *shard) finish(r *run) {
 	}
 	id, gen, tier := r.id, r.gen, r.tier
 	// notify inlines an output that refers to blobs and wakes the waiters.
+	// It inlines into its own copy: the loop goes on reading ri.
 	notify := func() error {
 		if !inline {
 			return nil
 		}
+		ri := ri
 		var err error
 		if out, resolveErr := s.e.ResolveInput(ri.Output); resolveErr == nil {
 			ri.Output = out
@@ -1574,20 +1591,24 @@ func (s *shard) finish(r *run) {
 		s.e.doIO(job)
 		return
 	}
+	// Its end is durable: waiters are woken now, as they are above for an
+	// output that refers to no blob. They do not wait for what the cleanup
+	// waits for: the marker, the kept output, the feed and the cleanup
+	// record (issue 159). The cleanup waits for the inlining instead, so
+	// the blobs it reads are still there.
+	if inline {
+		r.notifying = true
+		s.e.doIO(func() {
+			s.inbox.Push(msg{kind: mNotified, run: r, err: notify()})
+		})
+	}
 	// Its snapshot and blobs go only after its cleanup record is durable
-	// (ADR 0090). Waiters do not wait for that record: the output is
-	// inlined, and they are woken, before it is logged.
+	// (ADR 0090).
 	del := func() {
 		err := errors.Join(s.e.deleteBlobs(id, gen), s.e.snaps.Delete(snapKey(id, gen)))
 		s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
 	}
-	job := func() {
-		if err := notify(); err != nil {
-			s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
-			return
-		}
-		s.inbox.Push(msg{kind: mCleanup, run: r, after: del})
-	}
+	job := func() { s.inbox.Push(msg{kind: mCleanup, run: r, after: del}) }
 	// Keep the run's records until its snapshot and blobs are gone, so a
 	// crash in between cannot resurrect it (ADR 0016).
 	s.pin(r)
@@ -1602,15 +1623,18 @@ func (s *shard) finish(r *run) {
 			s.waitFeed(r, start)
 			return
 		}
+		if r.notifying {
+			r.afterNotify = start // after its output is inlined
+			return
+		}
+		if r.notifyErr {
+			return // its waiters hold references to its blobs: they stay, and so do its records
+		}
 		if r.writing || r.storing > 0 {
 			r.finishJob = job // after the in-flight snapshot write and results being stored
 			return
 		}
-		if !inline {
-			s.cleanupRun(r, del) // nothing to inline: log the cleanup record now
-			return
-		}
-		s.e.doIO(job)
+		s.cleanupRun(r, del)
 	}
 	if s.doneLog == nil {
 		start()
