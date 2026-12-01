@@ -261,6 +261,8 @@ type RunInfo struct {
 	// creationOrder is store-local durable metadata used by Children and
 	// List (ADR 0083). It is deliberately not part of the public JSON API.
 	creationOrder int64
+	// gen is the run's generation (ADR 0092); not part of the API.
+	gen runGen
 	// Input is the run's input, as it was submitted: given by GetInput
 	// only (for a run not finished), not by Get.
 	Input json.RawMessage `json:"input,omitempty"`

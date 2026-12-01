@@ -55,17 +55,27 @@ func (s *shard) resolveGenerations(id string, xs []*recovered) ([]*recovered, er
 		return nil, fmt.Errorf("run %s: %w: found in several tiers without generations (%s)", id, errGenerationAmbiguous, found)
 	}
 	var running []*recovered
+	unknown := 0
 	for _, x := range xs {
 		st, err := s.durableState(id, x)
 		if err != nil {
 			return nil, err
 		}
-		if st == genRunning {
+		switch st {
+		case genRunning:
 			running = append(running, x)
+		case genUnknown:
+			unknown++
 		}
 	}
 	switch len(running) {
 	case 0:
+		if unknown > 0 {
+			// Not known to be unfinished is not known to be finished: with
+			// no state left, one of them may be the current run that lost
+			// its snapshot. Nothing is deleted (ADR 0092).
+			return nil, fmt.Errorf("run %s: %w: a generation has neither its start record nor a snapshot (%s)", id, errGenerationAmbiguous, found)
+		}
 		return xs, nil
 	case 1:
 		u := running[0]

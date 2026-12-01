@@ -186,11 +186,9 @@ func TestLateResultOfEarlierGenerationIsDropped(t *testing.T) {
 	if err != nil || ri.Status != "running" {
 		t.Fatalf("the later run after the earlier run's result: %+v %v", ri, err)
 	}
-	if !blobs.has(runGroup("id", runGen(earlier.t.Gen))+"/", "earlier") {
-		t.Error("the earlier result was not stored in the earlier run's group")
-	}
-	if blobs.has(runGroup("id", runGen(later.t.Gen))+"/", "earlier") {
-		t.Error("the earlier result was stored in the later run's group")
+	// Not stored at all: its run is gone, so nothing would delete it.
+	if blobs.has("run/", "earlier") {
+		t.Error("the earlier run's result was stored")
 	}
 	later.answer <- task.Result{Output: json.RawMessage(`{"who":"later"}`)}
 	if ri := wait(t, e, "id"); ri.Status != "completed" || !strings.Contains(string(ri.Output), "later") {
@@ -368,4 +366,200 @@ func TestLegacyKeptKeyIsNoEarlierKey(t *testing.T) {
 			}
 		}
 	}
+}
+
+// recordsOf counts the records of id in a log.
+func recordsOf(t *testing.T, l wal.Sink, id string) int {
+	t.Helper()
+	n := 0
+	if err := l.ReadAll(func(_ uint64, rec []byte) error {
+		if r, err := decodeRecord(rec); err == nil && r.runID == id {
+			n++
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// The later run's records are retired from its log (its log grew), the
+// earlier run's are not (its log did not): recovery finds only the earlier
+// run, finished. It must leave the later run's marker alone: being the only
+// run left in the logs does not make the marker its own (ADR 0092).
+func TestEarlierGenerationLeavesTheLaterMarkerWhenTheLaterRecordsAreRetired(t *testing.T) {
+	st := newSharedStorage()
+	start := func() *Engine {
+		c := st.config()
+		c.CompactEvery = 8
+		e := newEngine(t, c)
+		mustPlan(t, e, fiveNodes)
+		e.RegisterExecutor([]string{"llm"}, 4, echoExec())
+		if err := e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	rt, ft := TierReplicated, TierFile
+	e1 := start()
+	if _, err := submit(e1, SubmitRequest{Plan: "five", Input: json.RawMessage(`{"q":"x"}`), Tenant: "t", Tier: &rt, RunID: "reused"}); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, e1, "reused")
+	e1.Close()
+	st.skew.Store(int64(25 * time.Hour)) // past the earlier run's TTL
+	e1 = start()
+	if r, err := e1.Submit(context.Background(), SubmitRequest{Plan: "five", Input: json.RawMessage(`{"q":"y"}`), Tenant: "t", Tier: &ft, RunID: "reused"}); err != nil || r.Existing {
+		t.Fatalf("reusing the id: %+v %v", r, err)
+	}
+	wait(t, e1, "reused")
+	// Other runs in the file tier grow its log until the later run's
+	// records are retired.
+	for i := 0; recordsOf(t, st.sink("file-0"), "reused") > 0; i++ {
+		if i == 500 {
+			t.Fatal("the later run's records were not retired")
+		}
+		id, err := submit(e1, SubmitRequest{Plan: "five", Input: json.RawMessage(`{"q":"z"}`), Tenant: "t", Tier: &ft})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wait(t, e1, id)
+	}
+	if recordsOf(t, st.sink("replicated-0"), "reused") == 0 {
+		t.Fatal("the earlier run's records were retired too: the case is not made")
+	}
+	e1.Close()
+
+	e2 := start()
+	defer e2.Close()
+	if ri, err := e2.Get(context.Background(), "reused"); err != nil || ri.Status != "completed" {
+		t.Fatalf("the later run after a restart: %+v %v", ri, err)
+	}
+	if r, err := e2.Submit(context.Background(), SubmitRequest{Plan: "five", Tenant: "t", Tier: &ft, RunID: "reused"}); err != nil || !r.Existing {
+		t.Fatalf("within the later run's TTL the id is not taken: %+v %v", r, err)
+	}
+}
+
+// Two generations of an id in two tiers, each with only a checkpoint record
+// left (start retired, no snapshot): neither's state is known, so neither
+// is known to have finished. Recovery stops before deleting anything
+// (ADR 0092).
+func TestGenerationsWithNoStateLeftStopRecovery(t *testing.T) {
+	st := newSharedStorage()
+	e := newEngine(t, st.config())
+	defer e.Close()
+	p := mustPlan(t, e, `{"name":"gate","root":{"kind":"wait","id":"w","signal":"go"}}`)
+	gens := []runGen{{1}, {2}}
+	for i, tier := range []Tier{TierReplicated, TierFile} {
+		m := &startMeta{RunID: "x", Plan: "gate", PlanHash: p.Hash, Tenant: "t", Tier: tier, Gen: gens[i]}
+		if err := st.sink(fmt.Sprintf("%s-0", tier)).Append(wal.Frame(nil, encodeCheckpoint(nil, m, 1))); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.blobs.Put(runGroup("x", gens[i])+"/b", []byte("kept")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Start(); !errors.Is(err, errGenerationAmbiguous) {
+		t.Fatalf("Start: %v, want errGenerationAmbiguous", err)
+	}
+	for _, g := range gens {
+		if _, err := st.blobs.Get(runGroup("x", g) + "/b"); err != nil {
+			t.Fatalf("a blob of generation %s was deleted: %v", g, err)
+		}
+	}
+}
+
+// A callback after its run finished is a retry when it is the run's own
+// (accepted again), and not this run's when it is another generation's
+// (404): whether the engine remembers the run in its recent runs or only by
+// its marker (ADR 0070, ADR 0092).
+func TestCallbackAfterTheRunFinishedMatchesItsGeneration(t *testing.T) {
+	st := newSharedStorage()
+	c := st.config()
+	c.RecentRuns = 1
+	e := newEngine(t, c)
+	defer e.Close()
+	mustPlan(t, e, oneStep)
+	sent := make(chan task.Task, 2)
+	e.RegisterExecutor([]string{"llm"}, 2, ExecutorFunc(func(_ context.Context, tk *task.Task, _ func([]byte)) task.Result {
+		sent <- *tk
+		return task.Result{Output: json.RawMessage(`{}`)}
+	}))
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ft := TierFile
+	if _, err := submit(e, SubmitRequest{Plan: "one", Tenant: "t", Tier: &ft, RunID: "cb"}); err != nil {
+		t.Fatal(err)
+	}
+	own := <-sent
+	wait(t, e, "cb")
+	other := own
+	other.Gen[0] ^= 1
+	check := func(where string) {
+		t.Helper()
+		ctx := context.Background()
+		res := task.Result{Output: json.RawMessage(`{"late":true}`)}
+		if err := e.Callback(ctx, &other, res); !errors.Is(err, ErrUnknownRun) {
+			t.Fatalf("%s: another generation's callback: %v, want ErrUnknownRun", where, err)
+		}
+		if err := e.Callback(ctx, &own, res); err != nil {
+			t.Fatalf("%s: the run's own callback, again: %v", where, err)
+		}
+	}
+	check("recent runs")
+	// Another run pushes it out of the recent runs: only its marker is left.
+	if _, err := submit(e, SubmitRequest{Plan: "one", Tenant: "t", Tier: &ft, RunID: "filler"}); err != nil {
+		t.Fatal(err)
+	}
+	<-sent
+	wait(t, e, "filler")
+	waitFor(t, func() bool { en, ok := e.marker("cb"); return ok && en.known })
+	check("marker")
+}
+
+// gatedPuts holds Puts under a prefix until released.
+type gatedPuts struct {
+	blob.Store
+	prefix  string
+	reached chan string
+	release chan struct{}
+}
+
+func (g *gatedPuts) Put(k string, b []byte) error {
+	if strings.HasPrefix(k, g.prefix) {
+		select {
+		case g.reached <- k:
+		default:
+		}
+		<-g.release
+	}
+	return g.Store.Put(k, b)
+}
+
+// A result's blob being stored while its run finishes is still deleted
+// with the run's blobs: the run's cleanup waits for it (ADR 0092, ADR
+// 0024).
+func TestResultBlobStoredWhileTheRunFinishesIsDeletedWithIt(t *testing.T) {
+	blobs := &gatedPuts{Store: blob.NewMem(), prefix: "run/race#", reached: make(chan string, 1), release: make(chan struct{})}
+	e := newEngine(t, Config{Shards: 1, BlobThreshold: 32, Blobs: blobs})
+	defer e.Close()
+	mustPlan(t, e, oneStep)
+	e.RegisterExecutor([]string{"llm"}, 1, ExecutorFunc(func(context.Context, *task.Task, func([]byte)) task.Result {
+		return task.Result{Output: json.RawMessage(`{"pad":"` + strings.Repeat("x", 64) + `"}`)}
+	}))
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	mt := TierMemory
+	if _, err := submit(e, SubmitRequest{Plan: "one", Tenant: "t", Tier: &mt, RunID: "race"}); err != nil {
+		t.Fatal(err)
+	}
+	key := <-blobs.reached // the result's blob is being stored
+	e.Cancel("race", "stop")
+	if ri := wait(t, e, "race"); ri.Status != "cancelled" {
+		t.Fatalf("%+v", ri)
+	}
+	close(blobs.release)
+	waitFor(t, func() bool { _, err := blobs.Store.Get(key); return errors.Is(err, blob.ErrNotFound) })
 }

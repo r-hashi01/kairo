@@ -200,10 +200,13 @@ func (s *shard) recover() error {
 				return nil
 			}
 			if d := s.doneLog; d != nil && markers {
-				// Its marker is the one that names its generation. A marker
-				// written before generations names none: it is not taken as
-				// this run's (ADR 0092), and this run gets one of its own.
-				if en, ok := d.idx.m[id]; !ok || !en.known || en.run != x.meta.Gen {
+				// Its marker is the one that names its generation: then there
+				// is nothing to do. A marker naming another generation is that
+				// run's, which may be the only one left in the logs: it is not
+				// touched (ADR 0092). A marker written before generations names
+				// none: it is not taken as this run's, and this run gets one of
+				// its own.
+				if en, ok := d.idx.m[id]; !ok || !en.known {
 					at := lastAt
 					if at == 0 {
 						at = s.now

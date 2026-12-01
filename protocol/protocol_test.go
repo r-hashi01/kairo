@@ -447,9 +447,9 @@ func TestAsyncCallbackCapabilityCompletesPendingTask(t *testing.T) {
 	if err != nil || string(ri.Output) != `{"ok":true}` {
 		t.Fatalf("wait = %+v, %v", ri, err)
 	}
-	// A callback retry after an ambiguous response is accepted and does not
-	// alter the already-settled run.
-	if err := e.Callback(context.Background(), tk, task.Result{Output: json.RawMessage(`{"ok":false}`)}); err != nil {
+	// A callback retry after an ambiguous response (the same capability) is
+	// accepted and does not alter the already-settled run.
+	if err := e.Callback(context.Background(), claims.Task(), task.Result{Output: json.RawMessage(`{"ok":false}`)}); err != nil {
 		t.Fatal(err)
 	}
 }

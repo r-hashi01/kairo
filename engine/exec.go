@@ -115,28 +115,20 @@ func (e *Engine) Complete(t *task.Task, res task.Result) {
 	}
 	e.disp.Finish(t, sched.Outcome{Tokens: res.Tokens, Weight: weight, RateLimited: res.RateLimited,
 		TimedOut: timedOut(res), RetryAfter: retryAfter})
-	ev, err := e.resultEvent(t, res, false)
-	if err != nil {
-		// The action ran and answered, but its answer cannot be kept: to
-		// the run, its outcome is unknown. Steps that may run again
-		// (unprotected, or real and declared idempotent) are retried; a
-		// real one stops for review, or fails with on_unknown: fail
-		// (ADR 0035). It is never run again blindly.
-		ev = core.Event{Kind: core.EvStepErr, Act: t.Act, Attempt: t.Attempt, Err: "storing output: " + err.Error(), Retryable: true, Unknown: true}
-	}
-	e.shardFor(t.RunID).inbox.Push(msg{kind: mEvent, runID: t.RunID, ev: ev, fromTask: true, gen: runGen(t.Gen)})
+	// Large parts are stored as blobs by the shard, once it knows the
+	// result is for the run it has (storeResult): never into the group of
+	// a run that is gone (ADR 0092).
+	ev := e.resultEvent(t, res, false)
+	e.shardFor(t.RunID).inbox.Push(msg{kind: mEvent, runID: t.RunID, ev: ev, fromTask: true, gen: runGen(t.Gen), task: t})
 }
 
 // Callback applies an authenticated async HTTP action outcome and answers
 // only after the resulting decision is durable for the run's tier (ADR 0070).
 // A retry after an ambiguous HTTP response is idempotent.
 func (e *Engine) Callback(ctx context.Context, t *task.Task, res task.Result) error {
-	ev, err := e.resultEvent(t, res, true)
-	if err != nil {
-		return err
-	}
+	ev := e.resultEvent(t, res, true)
 	reply := make(chan error, 1)
-	e.shardFor(t.RunID).inbox.Push(msg{kind: mCallback, runID: t.RunID, ev: ev, errReply: reply, fromTask: true, gen: runGen(t.Gen)})
+	e.shardFor(t.RunID).inbox.Push(msg{kind: mCallback, runID: t.RunID, ev: ev, errReply: reply, fromTask: true, gen: runGen(t.Gen), task: t})
 	select {
 	case err := <-reply:
 		return err
@@ -149,23 +141,16 @@ func (e *Engine) Callback(ctx context.Context, t *task.Task, res task.Result) er
 	}
 }
 
-func (e *Engine) resultEvent(t *task.Task, res task.Result, callback bool) (core.Event, error) {
+// resultEvent is the event of a task's result, its large parts not yet
+// stored (see storeBlobs).
+func (e *Engine) resultEvent(t *task.Task, res task.Result, callback bool) core.Event {
 	ev := core.Event{Act: t.Act, Attempt: t.Attempt, Meta: res.Meta}
-	if len(ev.Meta) > e.cfg.BlobThreshold {
-		// Like a large output: the log keeps only a reference (ADR 0034).
-		if key, err := e.putRunContent(t, ev.Meta); err == nil {
-			ev.Meta, _ = json.Marshal(map[string]any{"$blob": key, "size": len(res.Meta)})
-		} else {
-			log.Printf("kairo: run %s: storing step metadata: %v (dropped)", t.RunID, err)
-			ev.Meta = nil
-		}
-	}
 	if res.Pending {
 		if t.Callback == nil || t.Callback.Until <= 0 {
-			return core.Event{Kind: core.EvStepErr, Act: t.Act, Attempt: t.Attempt, Err: "async action did not receive a daemon callback", Retryable: true, Unknown: true, ErrType: "unsupported"}, nil
+			return core.Event{Kind: core.EvStepErr, Act: t.Act, Attempt: t.Attempt, Err: "async action did not receive a daemon callback", Retryable: true, Unknown: true, ErrType: "unsupported"}
 		}
 		ev.Kind, ev.Deadline = core.EvStepPending, t.Callback.Until
-		return ev, nil
+		return ev
 	}
 	okKind, errKind, waitKind := core.EvStepOK, core.EvStepErr, core.EvStepWait
 	if callback {
@@ -188,14 +173,43 @@ func (e *Engine) resultEvent(t *task.Task, res task.Result, callback bool) (core
 			// Wait until the deadline, then end with this output (ADR 0045).
 			ev.Kind, ev.Deadline, ev.Data = waitKind, res.Wait.Until, res.Wait.Output
 		}
-		if len(ev.Data) > e.cfg.BlobThreshold {
-			env, err := e.externalize(t, ev.Data)
-			if err != nil {
-				return core.Event{}, err
-			} else {
-				ev.Data = env
-			}
+	}
+	return ev
+}
+
+// hasLargeParts: ev carries metadata or an output to store as a blob.
+func (e *Engine) hasLargeParts(ev core.Event) bool {
+	return len(ev.Meta) > e.cfg.BlobThreshold || (len(ev.Data) > e.cfg.BlobThreshold && carriesOutput(ev.Kind))
+}
+
+func carriesOutput(k core.EventKind) bool {
+	switch k {
+	case core.EvStepOK, core.EvStepWait, core.EvCallbackOK, core.EvCallbackWait:
+		return true
+	}
+	return false
+}
+
+// storeBlobs stores ev's large parts in the group of the run t was sent
+// for, leaving references in ev (ADR 0024, ADR 0034). An output that
+// cannot be stored is an error; metadata that cannot be is dropped. I/O:
+// not from the shard loop.
+func (e *Engine) storeBlobs(t *task.Task, ev core.Event) (core.Event, error) {
+	if len(ev.Meta) > e.cfg.BlobThreshold {
+		// Like a large output: the log keeps only a reference (ADR 0034).
+		if key, err := e.putRunContent(t, ev.Meta); err == nil {
+			ev.Meta, _ = json.Marshal(map[string]any{"$blob": key, "size": len(ev.Meta)})
+		} else {
+			log.Printf("kairo: run %s: storing step metadata: %v (dropped)", t.RunID, err)
+			ev.Meta = nil
 		}
+	}
+	if len(ev.Data) > e.cfg.BlobThreshold && carriesOutput(ev.Kind) {
+		env, err := e.externalize(t, ev.Data)
+		if err != nil {
+			return ev, err
+		}
+		ev.Data = env
 	}
 	return ev, nil
 }

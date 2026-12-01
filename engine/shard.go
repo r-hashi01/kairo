@@ -141,7 +141,8 @@ type run struct {
 	postSnap    uint64 // first own record after cpLSN, 0 if none yet
 	pendSnap    uint64 // LSN of a snapshot being written, not yet checkpointed
 	pendFirst   uint64 // first own record after pendSnap
-	finishJob   func() // finished while a snapshot write was in flight: run after it
+	finishJob   func() // finished while a snapshot write or result blobs were in flight: run after them
+	storing     int    // results whose large parts are being stored (storeResult)
 	afterFeed   func() // waits for the feed's acknowledgements (ADR 0034)
 	feedLSN     uint64 // LSN of the run's last event that produced traces
 	started     bool   // the start is durable (Submit answered)
@@ -233,6 +234,7 @@ const (
 	mChildDone
 	mQueryChildren
 	mQueryGen // a run's generation (ADR 0092)
+	mStored   // a result's large parts are stored (storeResult)
 	mGuardedEvent
 	mList
 	mQueryQuiescent
@@ -577,6 +579,10 @@ func (s *shard) handle(m *msg) {
 			log.Printf("kairo: run %s: dropping a result for generation %s (the run is %s)", r.id, m.gen, r.gen)
 			return
 		}
+		if m.fromTask && s.e.hasLargeParts(m.ev) {
+			s.storeResult(r, m.task, m.ev, nil)
+			return
+		}
 		s.event(r, m.ev)
 	case mCallback:
 		r := s.runs[m.runID]
@@ -586,13 +592,13 @@ func (s *shard) handle(m *msg) {
 			return
 		}
 		if r == nil {
-			if s.e.Finished(m.runID) {
-				m.errReply <- nil
-			} else if _, ok := s.e.marker(m.runID); ok {
-				m.errReply <- nil
-			} else {
-				m.errReply <- ErrUnknownRun
-			}
+			// Finished: a retry of this run's callback is accepted again,
+			// another run's is not (ADR 0070, ADR 0092).
+			m.errReply <- s.e.finishedAs(m.runID, m.gen)
+			return
+		}
+		if s.e.hasLargeParts(m.ev) {
+			s.storeResult(r, m.task, m.ev, m.errReply)
 			return
 		}
 		s.eventReply(r, m.ev, m.errReply, nil, true)
@@ -645,12 +651,14 @@ func (s *shard) handle(m *msg) {
 		m.feedReply <- at
 	case mLoaded:
 		s.loaded(m.run, m.data, m.err)
+	case mStored:
+		s.stored(m)
 	case mSnapStored:
 		r := m.run
 		r.writing = false
 		if r.done {
 			// Deleting only now orders the delete after the write.
-			if r.finishJob != nil {
+			if r.finishJob != nil && r.storing == 0 {
 				s.e.doIO(r.finishJob)
 				r.finishJob = nil
 			}
@@ -737,7 +745,7 @@ func (s *shard) answerInputs(r *run) {
 
 func (s *shard) info(r *run) RunInfo {
 	ri := RunInfo{RunID: r.id, Parent: r.parent, Workflow: r.workflow, Meta: r.meta, Plan: r.plan.Name, Tenant: r.tenant, Tier: r.tier,
-		Status: r.status.String(), Evicted: r.st == nil, Reviews: r.reviews, Waits: r.waits, creationOrder: r.creationOrder}
+		Status: r.status.String(), Evicted: r.st == nil, Reviews: r.reviews, Waits: r.waits, creationOrder: r.creationOrder, gen: r.gen}
 	ri.CreatedAt, ri.UpdatedAt = r.created, r.updated
 	if st := r.st; st != nil {
 		ri.Output, ri.Error, ri.Exceptions = st.Output, st.Error, int(st.Exceptions)
@@ -1431,6 +1439,10 @@ func (s *shard) finish(r *run) {
 		s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
 	}
 	if tier < TierFile {
+		if r.storing > 0 {
+			r.finishJob = job // after the results being stored (storeResult)
+			return
+		}
 		s.e.doIO(job)
 		return
 	}
@@ -1444,8 +1456,8 @@ func (s *shard) finish(r *run) {
 			s.waitFeed(r, start)
 			return
 		}
-		if r.writing {
-			r.finishJob = job // after the in-flight snapshot write
+		if r.writing || r.storing > 0 {
+			r.finishJob = job // after the in-flight snapshot write and results being stored
 			return
 		}
 		s.e.doIO(job)
