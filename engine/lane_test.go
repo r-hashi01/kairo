@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/r-hashi01/kairo/task"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -215,5 +217,76 @@ func TestClaimOfAStoppedLanesWorkflowFails(t *testing.T) {
 	}
 	if _, ok, err := e.ClaimWorkflow(context.Background(), wf, "driver", time.Minute); ok || !errors.Is(err, ErrLaneFailed) {
 		t.Fatalf("claiming the stopped lane's workflow: ok=%v %v, want ErrLaneFailed", ok, err)
+	}
+}
+
+// holdThenFailSink holds appends while held, then fails them all once
+// failing: a log that stalls, then goes bad for good.
+type holdThenFailSink struct {
+	*wal.MemSink
+	held, failing *atomic.Bool
+	release       chan struct{}
+}
+
+func (s holdThenFailSink) Append(b []byte) error {
+	if s.held.Load() {
+		<-s.release
+	}
+	if s.failing.Load() {
+		return errors.New("disk on fire")
+	}
+	return s.MemSink.Append(b)
+}
+
+// A large callback to a run that ended, its end not yet durable, whose
+// blobs finish storing after the lane stopped: answered at once as
+// unknown, not held on a lane that releases nothing (ADR 0093).
+func TestLargeCallbackStoredAfterTheLaneStoppedIsUnknown(t *testing.T) {
+	var held, failing atomic.Bool
+	release := make(chan struct{})
+	blobs := newGatedPuts("run/cb#")
+	e := newEngine(t, Config{Shards: 1, BlobThreshold: 32, Blobs: blobs, Sinks: func(tier Tier, _ int) (wal.Sink, error) {
+		if tier != TierMemory {
+			return nil, nil
+		}
+		return holdThenFailSink{&wal.MemSink{}, &held, &failing, release}, nil
+	}})
+	defer e.Close()
+	defer blobs.open()
+	mustPlan(t, e, oneStep)
+	sent := make(chan *task.Task, 1)
+	stepHeld := make(chan struct{})
+	defer close(stepHeld)
+	e.RegisterExecutor([]string{"llm"}, 1, ExecutorFunc(func(_ context.Context, tk *task.Task, _ func([]byte)) task.Result {
+		sent <- tk
+		<-stepHeld
+		return task.Result{Err: "late"}
+	}))
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	mt := TierMemory
+	if _, err := submit(e, SubmitRequest{Plan: "one", Tenant: "t", Tier: &mt, RunID: "cb"}); err != nil {
+		t.Fatal(err)
+	}
+	tk := <-sent
+	held.Store(true) // the run's end will wait for its log
+	e.Cancel("cb", "stop")
+	ev := e.resultEvent(tk, task.Result{Output: json.RawMessage(`{"pad":"` + strings.Repeat("x", 64) + `"}`)}, true)
+	reply := make(chan error, 1)
+	e.shardFor("cb").inbox.Push(msg{kind: mCallback, runID: "cb", ev: ev, errReply: reply, fromTask: true, gen: runGen(tk.Gen), task: tk})
+	<-blobs.reached // its blob is being stored
+	failing.Store(true)
+	held.Store(false)
+	close(release) // the held append fails: the lane stops
+	waitFor(t, func() bool { return len(e.Stats().FailedLanes) == 1 })
+	blobs.open()
+	select {
+	case err := <-reply:
+		if !errors.Is(err, ErrUnconfirmed) || !errors.Is(err, ErrLaneFailed) {
+			t.Fatalf("the callback: %v, want ErrUnconfirmed and ErrLaneFailed", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the callback was left waiting on the stopped lane")
 	}
 }

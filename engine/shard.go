@@ -1096,6 +1096,12 @@ func (s *shard) ackEvent(r *run, reply chan error) {
 	if reply == nil {
 		return
 	}
+	if s.laneRefuses(r) {
+		// Its lane stopped: whether its end is durable will not be known
+		// before a restart (ADR 0093). Not held where nothing is released.
+		reply <- errLaneUnknown
+		return
+	}
 	if l := s.logFor(r); l != nil {
 		s.holdAt(l, held{lsn: r.lastLSN, kind: hCallback, run: r, reply: reply})
 		return
