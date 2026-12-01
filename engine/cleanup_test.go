@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -373,11 +374,18 @@ func TestTwoFinishedGenerationsWithoutCleanupRecords(t *testing.T) {
 	}
 }
 
-// cleanupGate holds an append that carries a cleanup record until release.
+// cleanupGate holds the first append that carries a cleanup record (of run
+// id, or of any run if id is empty) until release.
 type cleanupGate struct {
 	*wal.MemSink
+	id      string
+	once    *sync.Once
 	entered chan struct{}
 	release chan struct{}
+}
+
+func newCleanupGate(s *wal.MemSink, id string) cleanupGate {
+	return cleanupGate{s, id, &sync.Once{}, make(chan struct{}), make(chan struct{})}
 }
 
 func (s cleanupGate) Append(b []byte) error {
@@ -387,7 +395,7 @@ func (s cleanupGate) Append(b []byte) error {
 	}
 	has := false
 	if err := batch.ReadAll(func(_ uint64, rec []byte) error {
-		if r, err := decodeRecord(rec); err == nil && r.kind == recCleanup {
+		if r, err := decodeRecord(rec); err == nil && r.kind == recCleanup && (s.id == "" || r.runID == s.id) {
 			has = true
 		}
 		return nil
@@ -395,8 +403,10 @@ func (s cleanupGate) Append(b []byte) error {
 		return err
 	}
 	if has {
-		close(s.entered)
-		<-s.release
+		s.once.Do(func() {
+			close(s.entered)
+			<-s.release
+		})
 	}
 	return s.MemSink.Append(b)
 }
@@ -405,7 +415,7 @@ func (s cleanupGate) Append(b []byte) error {
 // cleanup record is durable: only the deletion waits for that record
 // (ADR 0090).
 func TestFinishedRunIsAnsweredBeforeItsCleanupRecord(t *testing.T) {
-	gate := cleanupGate{&wal.MemSink{}, make(chan struct{}), make(chan struct{})}
+	gate := newCleanupGate(&wal.MemSink{}, "")
 	snaps, blobs := blob.NewMem(), blob.NewMem()
 	e := newEngine(t, Config{Shards: 1, BlobThreshold: 32, Snapshots: snaps, Blobs: blobs,
 		Sinks: func(tier Tier, _ int) (wal.Sink, error) {
@@ -449,4 +459,126 @@ func TestFinishedRunIsAnsweredBeforeItsCleanupRecord(t *testing.T) {
 	released = true
 	close(gate.release)
 	waitFor(t, func() bool { return blobs.Len() == 0 })
+}
+
+// The generation waiting behind another for its cleanup keeps its records
+// while it waits (ADR 0016), and a new run with the id starts only once
+// both generations are gone.
+func TestQueuedGenerationKeepsRecordsAndHoldsNewRuns(t *testing.T) {
+	st := newSharedStorage()
+	cfg := st.config()
+	cfg.CompactEvery = 2
+	cfg.IdempotencyTTL = -1 // no markers: the id may be submitted again at once
+	gates := map[Tier]cleanupGate{TierFile: newCleanupGate(st.sink("file-0"), "twice"), TierReplicated: newCleanupGate(st.sink("replicated-0"), "twice")}
+	cfg.Sinks = func(tier Tier, shard int) (wal.Sink, error) {
+		if g, ok := gates[tier]; ok && shard == 0 {
+			return g, nil
+		}
+		return nil, nil
+	}
+	e := newEngine(t, cfg)
+	released := map[Tier]bool{}
+	defer func() {
+		for tier, g := range gates {
+			if !released[tier] {
+				close(g.release)
+			}
+		}
+		e.Close()
+	}()
+	release := func(tier Tier) {
+		released[tier] = true
+		close(gates[tier].release)
+	}
+	p := mustPlan(t, e, `{"name":"gate","root":{"kind":"wait","id":"w","signal":"go"}}`)
+	mustPlan(t, e, oneStep)
+	e.RegisterExecutor([]string{"llm"}, 4, echoExec())
+	at := time.Now().UnixMilli()
+	finished := func(id string, tier Tier, g runGen) []byte {
+		m := &startMeta{RunID: id, Plan: "gate", PlanHash: p.Hash, Tenant: "t", Tier: tier, Gen: g}
+		b := wal.Frame(nil, encodeStart(nil, m))
+		b = wal.Frame(b, encodeEvent(nil, id, &core.Event{Kind: core.EvStart, At: at, Data: json.RawMessage(`{}`)}))
+		return wal.Frame(b, encodeEvent(nil, id, &core.Event{Kind: core.EvSignal, At: at, Name: "go"}))
+	}
+	// Records that may retire come first: a run cleaned up already.
+	for tier := range gates {
+		if err := st.sink(fmt.Sprintf("%s-0", tier)).Append(wal.Frame(finished("early", tier, runGen{9}), encodeCleanup(nil, "early", runGen{9}))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gens := map[Tier]runGen{TierFile: {}, TierReplicated: {7}}
+	for tier, g := range gens {
+		if err := st.sink(fmt.Sprintf("%s-0", tier)).Append(finished("twice", tier, g)); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.snaps.Put(snapKey("twice", g), []byte("left behind")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	var head, queued Tier
+	select {
+	case <-gates[TierFile].entered:
+		head, queued = TierFile, TierReplicated
+	case <-gates[TierReplicated].entered:
+		head, queued = TierReplicated, TierFile
+	}
+	hasStart := func(tier Tier, id string) bool {
+		found := false
+		if err := st.sink(fmt.Sprintf("%s-0", tier)).ReadAll(func(_ uint64, rec []byte) error {
+			if r, err := decodeRecord(rec); err == nil && r.meta != nil && r.meta.RunID == id {
+				found = true
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	// Grow the queued generation's log until its compaction retires the
+	// records before that generation's own.
+	for i := 0; hasStart(queued, "early"); i++ {
+		if i == 50 {
+			t.Fatal("the queued generation's log never retired anything")
+		}
+		id, err := submit(e, SubmitRequest{Plan: "one", Tenant: "t", Tier: &queued})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Wait(context.Background(), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !hasStart(queued, "twice") {
+		t.Fatal("the queued generation's records retired while it waits for its cleanup")
+	}
+	runs := func() int { st := e.Stats(); return st.InMemory + st.Evicted }
+	if n := runs(); n != 0 {
+		t.Fatalf("%d runs before the resubmission", n)
+	}
+	submitted := make(chan error, 1)
+	go func() {
+		_, err := submit(e, SubmitRequest{Plan: "gate", Tenant: "t", Tier: &head, RunID: "twice"})
+		submitted <- err
+	}()
+	waitFor(t, func() bool { return e.Stats().Active == 1 }) // admitted, waiting for the cleanups
+	release(head)
+	<-gates[queued].entered // the queued generation's cleanup started after the head's
+	if _, err := st.snaps.Get(snapKey("twice", gens[head])); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("the head's snapshot: %v, want it deleted", err)
+	}
+	if runs() != 0 {
+		t.Fatal("the new run started before the queued generation was cleaned up")
+	}
+	release(queued)
+	if err := <-submitted; err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	for _, g := range gens {
+		if _, err := st.snaps.Get(snapKey("twice", g)); !errors.Is(err, blob.ErrNotFound) {
+			t.Fatalf("generation %s's snapshot: %v, want it deleted before the new run", g, err)
+		}
+	}
 }

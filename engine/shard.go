@@ -709,18 +709,16 @@ func (s *shard) handle(m *msg) {
 		}
 		if s.pins[r.id] == r {
 			if q := r.queued; q != nil {
-				// The next generation's cleanup may go now, and new runs
-				// with this id wait for it too.
+				// The next generation's cleanup may go now. New runs with
+				// this id wait for it in turn (startRun sees its pin).
 				s.pins[r.id] = q
-				q.starts = append(q.starts, r.starts...)
-				r.starts = nil
 				if f := q.afterPin; f != nil {
 					q.afterPin = nil
 					f()
 				}
-				return
+			} else {
+				delete(s.pins, r.id)
 			}
-			delete(s.pins, r.id)
 		}
 		// A new run reusing this id waited for the old snapshot to go, so
 		// that delete cannot remove the new run's snapshot.
