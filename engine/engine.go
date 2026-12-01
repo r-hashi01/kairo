@@ -929,6 +929,16 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		sr.creationOrder = order
 	}
 	sh := e.shardFor(id)
+	if e.laneStopped(sh, tier) {
+		// Its lane stopped (ADR 0093): answered at once, holding no slot
+		// and no place in a queue. A new id is refused; an id given may name
+		// a run the lane holds, which the shard answers for.
+		res, err := e.answerOnStoppedLane(ctx, sh, id, req.Parent, generated)
+		if err != nil && attached && !errors.Is(err, ErrUnconfirmed) {
+			e.detach(req.Parent, id)
+		}
+		return res, err
+	}
 	active := make(chan struct{}, 1)
 	ticket, err := e.adm.Admit(req.Tenant, func() { active <- struct{}{} })
 	if err != nil {
@@ -977,6 +987,10 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 	select {
 	case r := <-reply:
 		if r.err != nil {
+			if errors.Is(r.err, ErrUnconfirmed) {
+				// Its start may be durable (ADR 0093): the same id says.
+				return SubmitResult{RunID: id}, r.err
+			}
 			if attached {
 				e.detach(req.Parent, id)
 			}
@@ -1587,6 +1601,10 @@ type Stats struct {
 	// outcome. Their real commands and completions are held: those runs
 	// cannot make progress until the engine is restarted.
 	FailedLogs int
+	// FailedLanes are the lanes (a shard's log of one tier) stopped since
+	// their log failed, and how many runs each held then (ADR 0093). They
+	// resume when the engine restarts.
+	FailedLanes []LaneStat `json:",omitempty"`
 	// Dests is each destination's concurrency (ADR 0039).
 	Dests []sched.DestStat `json:",omitempty"`
 	// Starts is durable-start admission by shard and tier (ADR 0074).
@@ -1612,6 +1630,7 @@ func (e *Engine) Stats() Stats {
 	for _, s := range e.shards {
 		st.FailedLogs += int(s.failedLogs.Load())
 	}
+	st.FailedLanes = e.failedLanes()
 	return st
 }
 

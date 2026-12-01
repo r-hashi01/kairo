@@ -37,6 +37,9 @@ const (
 	WorkerDisconnect      = "kairo_worker_disconnect_total"
 	WorkerDisconnectTasks = "kairo_worker_disconnect_tasks"
 	RunBlocked            = "kairo_run_blocked_total"
+	// LaneStopped is the runs a stopped lane held when its log failed
+	// (ADR 0093), by shard and tier.
+	LaneStopped = "kairo_lane_stopped_runs"
 )
 
 // Labels contains only the finite dimensions reserved by ADR 0076. Shard is

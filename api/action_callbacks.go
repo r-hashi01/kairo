@@ -65,7 +65,7 @@ func (a *ActionCallbacks) post(w http.ResponseWriter, r *http.Request, maxBody i
 		switch {
 		case errors.Is(err, engine.ErrUnknownRun):
 			answer(http.StatusNotFound, map[string]string{"error": "callback target not found"})
-		case errors.Is(err, engine.ErrFenced) || errors.Is(err, engine.ErrClosed):
+		case errors.Is(err, engine.ErrFenced) || errors.Is(err, engine.ErrClosed) || errors.Is(err, engine.ErrLaneFailed):
 			// Taken over (ADR 0091): it may have been recorded. A retry is
 			// idempotent (ADR 0070); the new owner answers it.
 			answer(http.StatusServiceUnavailable, map[string]string{"error": "callback durability unknown: the storage was taken over"})

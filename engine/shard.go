@@ -87,6 +87,10 @@ type shardLog struct {
 	retired   uint64 // last Retire boundary handed to the committer
 	checkedAt uint64 // external growth (durable - own) at the last compaction check
 	own       uint64 // checkpoint records written by compaction itself
+	// stopped: the log failed and the lane stopped (ADR 0093); frozen is
+	// how many runs it held then. Read by Submit and Stats.
+	stopped atomic.Bool
+	frozen  atomic.Int64
 }
 
 type heldKind uint8
@@ -148,6 +152,7 @@ type run struct {
 	compactCP   bool        // the snapshot in flight was requested by compaction
 	starts      []*startReq // runs reusing this id, started once the snapshot is deleted
 	holds       int
+	admReleased bool // its shared admission slot was given back (releaseAdmission)
 	done        bool
 	status      core.RunStatus
 	reviews     []Review    // steps needing review (kept outside the state so an evicted run can report them)
@@ -230,6 +235,7 @@ const (
 	mDetach
 	mChildDone
 	mQueryChildren
+	mLaneStart // a start on a stopped lane (ADR 0093)
 	mGuardedEvent
 	mList
 	mQueryQuiescent
@@ -264,6 +270,7 @@ type msg struct {
 	child         string
 	attachReply   chan attachReply
 	childrenReply chan []string
+	startReply    chan startReply
 	errReply      chan error
 	appliedReply  chan signalDecision
 	listFilter    ListFilter
@@ -407,6 +414,11 @@ func (s *shard) handle(m *msg) {
 			m.attachReply <- attachReply{err: ErrParentUnavailable}
 			return
 		}
+		if s.laneRefuses(r) {
+			// Its lane stopped: no new work on its behalf (ADR 0093).
+			m.attachReply <- attachReply{err: errLaneRefused}
+			return
+		}
 		cs := s.children[m.runID]
 		if cs == nil {
 			cs = map[string]bool{}
@@ -431,6 +443,8 @@ func (s *shard) handle(m *msg) {
 			}
 		}
 		s.driveReady(m.runID)
+	case mLaneStart:
+		s.laneStart(m)
 	case mQueryChildren:
 		var ids []string
 		for id := range s.children[m.runID] {
@@ -442,6 +456,10 @@ func (s *shard) handle(m *msg) {
 		r := s.runs[m.runID]
 		if r == nil || r.done {
 			m.errReply <- ErrUnknownRun
+			return
+		}
+		if s.laneRefuses(r) {
+			m.errReply <- errLaneRefused
 			return
 		}
 		for _, done := range s.children[m.runID] {
@@ -506,7 +524,7 @@ func (s *shard) handle(m *msg) {
 		out := make([]DriveCandidate, 0, len(s.drives))
 		for id, d := range s.drives {
 			r := s.runs[id]
-			if r == nil || r.done || r.unreached {
+			if r == nil || r.done || r.unreached || s.laneRefuses(r) {
 				continue
 			}
 			if d.token != "" && d.until <= s.now {
@@ -523,7 +541,7 @@ func (s *shard) handle(m *msg) {
 			d.token, d.owner, d.until = "", "", 0
 			d.ready++
 		}
-		if r == nil || r.done || r.unreached || d == nil || d.token != "" || d.ready <= d.seen {
+		if r == nil || r.done || r.unreached || d == nil || d.token != "" || d.ready <= d.seen || s.laneRefuses(r) {
 			m.driveReply <- driveReply{}
 			return
 		}
@@ -560,6 +578,12 @@ func (s *shard) handle(m *msg) {
 		s.event(r, m.ev)
 	case mCallback:
 		r := s.runs[m.runID]
+		if r != nil && s.laneRefuses(r) {
+			// A callback may repeat one recorded before the failure (ADR
+			// 0070): not "not accepted" (ADR 0093).
+			m.errReply <- errLaneUnknown
+			return
+		}
 		if r == nil {
 			if s.e.Finished(m.runID) {
 				m.errReply <- nil
@@ -573,6 +597,13 @@ func (s *shard) handle(m *msg) {
 		s.eventReply(r, m.ev, m.errReply, nil, true)
 	case mApplySignal:
 		r := s.runs[m.runID]
+		if r != nil && s.laneRefuses(r) {
+			// A signal carries its id: it may repeat one recorded before
+			// the failure, so not "not accepted" (ADR 0093, ADR 0071).
+			m.appliedReply <- signalDecision{}
+			m.errReply <- errLaneUnknown
+			return
+		}
 		if r == nil {
 			m.appliedReply <- signalDecision{}
 			m.errReply <- nil
@@ -821,6 +852,12 @@ func (s *shard) startRun(sr *startReq) {
 		}
 		// The id is an idempotency key: answer for the existing run.
 		s.e.adm.Release(sr.tenant)
+		if !r.started && s.laneRefuses(r) {
+			// Its start may or may not be durable, and nobody will tell any
+			// more: its lane stopped (ADR 0093).
+			sr.reply <- startReply{err: errLaneUnknown}
+			return
+		}
 		if r.unreached {
 			r.unreached = false
 			s.event(r, core.Event{Kind: core.EvRecover})
@@ -852,6 +889,13 @@ func (s *shard) startRun(sr *startReq) {
 			return
 		}
 		old.starts = append(old.starts, sr)
+		return
+	}
+	if l := s.logs[sr.tier]; l != nil && l.stopped.Load() {
+		// Its lane stopped: nothing would be recorded (ADR 0093).
+		s.e.starts.Drop(sr.startTicket)
+		s.e.adm.Release(sr.tenant)
+		sr.reply <- startReply{err: errLaneRefused}
 		return
 	}
 	r := &run{id: sr.runID, parent: sr.parent, workflow: sr.workflow, meta: sr.meta, creationOrder: sr.creationOrder, plan: sr.plan, tenant: sr.tenant, tier: sr.tier, keep: sr.keep, startTicket: sr.startTicket,
@@ -918,6 +962,16 @@ func (s *shard) event(r *run, ev core.Event) {
 }
 
 func (s *shard) eventReply(r *run, ev core.Event, reply chan error, applied chan signalDecision, record bool) {
+	if s.laneRefuses(r) {
+		// Its lane stopped: nothing more is applied or recorded (ADR 0093).
+		if applied != nil {
+			applied <- signalDecision{}
+		}
+		if reply != nil {
+			reply <- errLaneRefused
+		}
+		return
+	}
 	if r.done {
 		if applied != nil {
 			applied <- signalDecision{}
@@ -1120,11 +1174,17 @@ func (s *shard) ack(t Tier, lsn uint64, err error) {
 		if l.failed == nil {
 			s.failedLogs.Add(1)
 		}
+		first := l.failed == nil
 		l.failed = err
 		s.e.checkFenced(err)
 		s.e.starts.FailRound(sched.StartKey{Shard: s.id, Tier: int(t)}, lsn)
 		log.Printf("kairo: shard %d: %s log write failed: %v", s.id, t, err)
 		s.dropAdmitted(l)
+		if first && !errors.Is(err, wal.ErrFenced) {
+			// Taken over: the whole engine stops instead (ADR 0091).
+			s.stopLane(t, l)
+			log.Printf("kairo: shard %d: the %s lane stopped with %d runs; it resumes when the engine restarts (ADR 0093)", s.id, t, l.frozen.Load())
+		}
 		return
 	}
 	if l.failed != nil {
@@ -1367,7 +1427,7 @@ func (s *shard) finish(r *run) {
 	}
 	s.inMemory.Add(-1)
 	s.e.obs.Emit(obs.Record{At: s.now, Type: "run.done", RunID: r.id, Tenant: r.tenant, Data: r.st.Output, Err: r.st.Error})
-	s.e.adm.Release(r.tenant)
+	s.releaseAdmission(r)
 
 	// The run's blobs are deleted now (ADR 0024). If its output refers to
 	// blobs, it is inlined first, and waiters are told only after that, so
