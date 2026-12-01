@@ -20,8 +20,11 @@ import (
 
 // Marker version 2 adds kept (ADR 0050), version 3 adds parent (ADR 0067),
 // version 4 adds code-workflow listing metadata (ADR 0068), and version 5
-// adds the store-local creation ordinal (ADR 0083).
-const markerVersion = 5
+// adds the store-local creation ordinal (ADR 0083), and version 6 the run's
+// generation (ADR 0092). This version writes only version 6: binaries
+// predating generations reject it, and a marker of an earlier version is
+// known to come from before them.
+const markerVersion = 6
 
 type marker struct {
 	runID         string
@@ -34,28 +37,45 @@ type marker struct {
 	created       int64
 	updated       int64
 	// kept: the run's output is in the blob store under keptKey(runID,
-	// gen), written before this marker (ADR 0050).
+	// run, known, gen), written before this marker (ADR 0050).
 	kept bool
-	gen  uint64
+	gen  uint64 // the log position of the event that finished the run
+	// run is the generation of the run (ADR 0092), zero for a legacy run.
+	// known: the marker records it (version 6). A marker written before
+	// generations cannot say which run its kept output belongs to.
+	run   runGen
+	known bool
 }
 
 // keptKey is where a finished run's kept output is (ADR 0050). Not under
-// the run's blob group, which is deleted when it finishes (ADR 0024). gen
-// is the log position of the event that finished that run: each run with
-// the same id has its own key, so deleting an earlier run's output can
-// never delete a later one's, whatever order the I/O workers take.
-func keptKey(runID string, gen uint64) string { return fmt.Sprintf("kept/%s/%d", runID, gen) }
+// the run's blob group, which is deleted when it finishes (ADR 0024).
+//
+// A marker written before generations (!known) named it by the log
+// position of the event that finished the run: unique within one log, not
+// across the tiers' logs, so such an output is kept where it is and never
+// read or deleted as a run's (ADR 0092). Since generations it is named by
+// the run's generation; a legacy run that finishes now gets a key no
+// earlier marker uses.
+func keptKey(runID string, run runGen, known bool, gen uint64) string {
+	switch {
+	case !known:
+		return fmt.Sprintf("kept/%s/%d", runID, gen)
+	case run.legacy():
+		// "#", not "/", before the number: the last part of a key written
+		// before generations is the number alone, so no run's earlier key
+		// is this one, whatever its id.
+		return fmt.Sprintf("kept/%s#legacy#%d", runID, gen)
+	}
+	return "kept/" + runID + "#" + run.String()
+}
 
 var errBadMarker = errors.New("engine: malformed done-log record")
 
-func encodeMarker(b []byte, m marker) []byte {
-	version := byte(3)
-	if m.workflow != "" {
-		version = 4
-	}
-	if m.creationOrder > 0 {
-		version = markerVersion
-	}
+func encodeMarker(b []byte, m marker) []byte { return encodeMarkerVersion(b, m, markerVersion) }
+
+// encodeMarkerVersion writes m as version writes it; only tests write a
+// version other than markerVersion (to read markers of earlier versions).
+func encodeMarkerVersion(b []byte, m marker, version byte) []byte {
 	b = append(b, version)
 	b = binary.AppendVarint(b, m.at)
 	b = binary.AppendUvarint(b, uint64(len(m.runID)))
@@ -77,6 +97,14 @@ func encodeMarker(b []byte, m marker) []byte {
 	}
 	if version >= 5 {
 		b = binary.AppendVarint(b, m.creationOrder)
+	}
+	if version >= 6 {
+		if m.run.legacy() {
+			b = append(b, 0)
+		} else {
+			b = append(b, 1)
+			b = append(b, m.run[:]...)
+		}
 	}
 	return b
 }
@@ -141,10 +169,26 @@ func decodeMarker(rec []byte) (marker, error) {
 	}
 	if version >= 5 && ok1 && ok2 {
 		order, n := binary.Varint(rec)
-		if n <= 0 || order <= 0 || order > maxCreationOrder {
+		// Version 6 is written for every marker: no ordinal is 0.
+		if n <= 0 || order < 0 || (order == 0 && version < 6) || order > maxCreationOrder {
 			return m, errBadMarker
 		}
 		m.creationOrder, rec = order, rec[n:]
+	}
+	if version >= 6 && ok1 && ok2 {
+		m.known = true
+		switch {
+		case len(rec) > 0 && rec[0] == 0:
+			rec = rec[1:]
+		case len(rec) > len(m.run) && rec[0] == 1:
+			copy(m.run[:], rec[1:])
+			rec = rec[1+len(m.run):]
+			if m.run.legacy() {
+				return m, errBadMarker
+			}
+		default:
+			return m, errBadMarker
+		}
 	}
 	if !ok1 || !ok2 || len(rec) != 0 {
 		return m, errBadMarker
@@ -163,7 +207,9 @@ type doneEntry struct {
 	created       int64
 	updated       int64
 	kept          bool   // the output is kept (ADR 0050)
-	gen           uint64 // its keptKey generation
+	gen           uint64 // see marker
+	run           runGen // see marker
+	known         bool   // see marker
 }
 
 // doneIndex is written by the shard loop and read by Submit, Get and Wait.
@@ -221,6 +267,8 @@ type doneLog struct {
 type keptRef struct {
 	id       string
 	gen, lsn uint64
+	run      runGen
+	known    bool
 }
 
 // markerRetireEvery: the done log is retired once this many markers expired, so
@@ -254,7 +302,7 @@ func (e *Engine) marker(id string) (doneEntry, bool) {
 
 func doneFromMarker(m marker, lsn uint64) doneEntry {
 	return doneEntry{at: m.at, lsn: lsn, status: m.status, parent: m.parent, workflow: m.workflow, meta: m.meta,
-		creationOrder: m.creationOrder, created: m.created, updated: m.updated, kept: m.kept, gen: m.gen}
+		creationOrder: m.creationOrder, created: m.created, updated: m.updated, kept: m.kept, gen: m.gen, run: m.run, known: m.known}
 }
 
 // addMarker logs a marker for a finished run; after runs once it is
@@ -262,7 +310,7 @@ func doneFromMarker(m marker, lsn uint64) doneEntry {
 func (s *shard) addMarker(r *run, status string, kept bool, gen uint64, after func()) {
 	d := s.doneLog
 	m := marker{runID: r.id, parent: r.parent, workflow: r.workflow, meta: r.meta, creationOrder: r.creationOrder, created: r.created, updated: r.updated,
-		at: s.now, status: status, kept: kept, gen: gen}
+		at: s.now, status: status, kept: kept, gen: gen, run: r.gen, known: true}
 	d.buf = wal.Frame(d.buf, encodeMarker(nil, m))
 	d.lsn++
 	d.idx.mu.Lock()
@@ -289,7 +337,7 @@ func (s *shard) forgetMarker(id string) {
 	if ok && en.kept {
 		// The earlier run's output, under its own generation: the new
 		// run's will have another key.
-		s.deleteKept([]keptRef{{id: id, gen: en.gen, lsn: en.lsn}})
+		s.deleteKept([]keptRef{{id: id, gen: en.gen, lsn: en.lsn, run: en.run, known: en.known}})
 	}
 	if ok && en.parent != "" {
 		s.e.detach(en.parent, id)
@@ -307,7 +355,7 @@ func (s *shard) deleteKept(refs []keptRef) {
 	}
 	s.e.doIO(func() {
 		for _, r := range refs {
-			if s.e.deleteKept(r.id, r.gen) == nil {
+			if s.e.deleteKept(r) == nil {
 				s.inbox.Push(msg{kind: mKeptDeleted, lsn: r.lsn})
 			}
 		}
@@ -377,7 +425,7 @@ func (s *shard) expireMarkers() {
 					s.e.detach(en.parent, ref.id)
 				}
 				if en.kept {
-					kept = append(kept, keptRef{id: ref.id, gen: en.gen, lsn: ref.lsn})
+					kept = append(kept, keptRef{id: ref.id, gen: en.gen, lsn: ref.lsn, run: en.run, known: en.known})
 				}
 			}
 			d.order[d.head] = doneRef{}
@@ -432,13 +480,13 @@ func (s *shard) recoverMarkers() error {
 			if m.kept {
 				// Expired while the engine was down, or its delete did
 				// not happen: delete its output now (ADR 0050).
-				d.expiredKept = append(d.expiredKept, keptRef{id: m.runID, gen: m.gen, lsn: lsn})
+				d.expiredKept = append(d.expiredKept, keptRef{id: m.runID, gen: m.gen, lsn: lsn, run: m.run, known: m.known})
 			}
 			return nil
 		}
 		if old, ok := d.idx.m[m.runID]; ok && old.kept {
 			// A later run with this id: the earlier output is not needed.
-			d.expiredKept = append(d.expiredKept, keptRef{id: m.runID, gen: old.gen, lsn: old.lsn})
+			d.expiredKept = append(d.expiredKept, keptRef{id: m.runID, gen: old.gen, lsn: old.lsn, run: old.run, known: old.known})
 		}
 		d.idx.m[m.runID] = doneFromMarker(m, lsn)
 		if m.parent != "" {
@@ -456,7 +504,7 @@ func (s *shard) recoverMarkers() error {
 	// Before the loop starts: deleted here, in order. One that fails keeps
 	// its marker in the log for the next start.
 	for _, r := range d.expiredKept {
-		if s.e.deleteKept(r.id, r.gen) != nil {
+		if s.e.deleteKept(r) != nil {
 			d.deleting[r.lsn] = struct{}{}
 		}
 	}
@@ -478,7 +526,8 @@ func (s *shard) writeMarkers(ms []marker) error {
 	}
 	for _, m := range ms {
 		d.lsn++
-		if old, ok := d.idx.m[m.runID]; ok && old.kept && old.gen != m.gen && s.e.deleteKept(m.runID, old.gen) != nil {
+		if old, ok := d.idx.m[m.runID]; ok && old.kept && keptKey(m.runID, old.run, old.known, old.gen) != keptKey(m.runID, m.run, m.known, m.gen) &&
+			s.e.deleteKept(keptRef{id: m.runID, gen: old.gen, run: old.run, known: old.known}) != nil {
 			// An earlier run's output, replaced (before the loop starts).
 			d.deleting[old.lsn] = struct{}{}
 		}

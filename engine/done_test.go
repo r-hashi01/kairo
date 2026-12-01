@@ -121,11 +121,13 @@ func TestMarkerWrittenOnRecovery(t *testing.T) {
 	if _, err := submit(e1, SubmitRequest{Plan: "w", Tenant: "t", Tier: &ft, RunID: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { _, err := e1.snaps.Get("snap/x"); return err == nil })
+	g, _ := e1.runGenOf("x")
+	key := snapKey("x", g)
+	waitFor(t, func() bool { _, err := e1.snaps.Get(key); return err == nil })
 	e1.Signal("x", "go", nil)
 	wait(t, e1, "x")
 	waitFor(t, func() bool { return e1.Stats().FailedLogs == 1 })
-	if _, err := e1.snaps.Get("snap/x"); err != nil {
+	if _, err := e1.snaps.Get(key); err != nil {
 		t.Fatalf("snapshot deleted before the marker was durable: %v", err)
 	}
 	e1.Close()
@@ -139,7 +141,7 @@ func TestMarkerWrittenOnRecovery(t *testing.T) {
 	if r, _ := e2.Submit(context.Background(), SubmitRequest{Plan: "w", Tenant: "t", Tier: &ft, RunID: "x"}); !r.Existing {
 		t.Fatal("finished run started again")
 	}
-	if _, err := e2.snaps.Get("snap/x"); err == nil {
+	if _, err := e2.snaps.Get(key); err == nil {
 		t.Fatal("snapshot left behind")
 	}
 }

@@ -86,7 +86,10 @@ func groups(t *testing.T, s blob.Store, g blob.Grouper) {
 		}
 	}
 	victims := []string{"run/a/sha256:1", "run/a/sha256:2"}
-	survivors := []string{"run/a0/sha256:1", "run/ab/sha256:1", "run/A/sha256:1", "snap/a", "run/b/sha256:1"}
+	// "run/a#<generation>" is a later run with id "a" (ADR 0092): deleting
+	// the group of the run without a generation must not reach it.
+	survivors := []string{"run/a0/sha256:1", "run/ab/sha256:1", "run/A/sha256:1", "snap/a", "run/b/sha256:1",
+		"run/a#0123456789abcdef0123456789abcdef/sha256:1", "snap/a#0123456789abcdef0123456789abcdef"}
 	for _, k := range append(append([]string{}, victims...), survivors...) {
 		put(k)
 	}

@@ -36,23 +36,35 @@ type recovered struct {
 // every live run (and for finished runs until their snapshot is deleted).
 // A run found without a start record and without a snapshot finished, and
 // is skipped.
+//
+// The records of one log are in the order they were written, so a later
+// start (or a checkpoint of another generation) of an id in it is a later
+// run, and an event belongs to the run of its id last found in its log.
+// The logs of the tiers are independent: nothing orders a run in one
+// before a run in another (ADR 0092). An id found in several tiers is
+// settled by resolveGenerations.
 func (s *shard) recover() error {
-	runs := map[string]*recovered{}
 	var order []string
+	seen := map[string]bool{}
+	cands := map[string][]*recovered{}
 	var first [tierCount]uint64 // first retained LSN per tier log
-	get := func(t Tier, m *startMeta) *recovered {
-		s.e.observeCreationOrder(m.CreationOrder)
-		x := runs[m.RunID]
-		if x == nil {
-			x = &recovered{meta: m, tier: t}
-			runs[m.RunID] = x
-			order = append(order, m.RunID)
-		}
-		return x
-	}
 	for t, l := range s.logs {
 		if l == nil {
 			continue
+		}
+		cur := map[string]*recovered{}
+		get := func(m *startMeta) *recovered {
+			s.e.observeCreationOrder(m.CreationOrder)
+			x := cur[m.RunID]
+			if x == nil || x.meta.Gen != m.Gen {
+				x = &recovered{meta: m, tier: Tier(t)}
+				cur[m.RunID] = x
+				if !seen[m.RunID] {
+					seen[m.RunID] = true
+					order = append(order, m.RunID)
+				}
+			}
+			return x
 		}
 		err := l.sink.ReadAll(func(lsn uint64, rec []byte) error {
 			if first[t] == 0 {
@@ -66,18 +78,18 @@ func (s *shard) recover() error {
 			case recStart, recInitialStart:
 				// A start record begins a new run even if an earlier run
 				// used the same id: forget that run's records.
-				x := get(Tier(t), r.meta)
+				x := get(r.meta)
 				*x = recovered{meta: r.meta, tier: Tier(t), startLSN: lsn}
 				for _, ev := range r.events {
 					x.events = append(x.events, lsnEvent{lsn: lsn, ev: ev})
 				}
 			case recCheckpoint:
-				x := get(Tier(t), r.meta)
+				x := get(r.meta)
 				if r.snapLSN >= x.cpLSN {
 					x.meta, x.cpLSN, x.cpRec = r.meta, r.snapLSN, lsn
 				}
 			case recEvent, recEventV2:
-				if x := runs[r.runID]; x != nil {
+				if x := cur[r.runID]; x != nil {
 					x.events = append(x.events, lsnEvent{lsn: lsn, ev: r.ev})
 				}
 			}
@@ -85,6 +97,11 @@ func (s *shard) recover() error {
 		})
 		if err != nil {
 			return err
+		}
+		for _, id := range order {
+			if x := cur[id]; x != nil {
+				cands[id] = append(cands[id], x)
+			}
 		}
 		next := l.sink.Next()
 		if first[t] == 0 {
@@ -100,7 +117,7 @@ func (s *shard) recover() error {
 	}
 	// Runs found finished. Their snapshots and blobs are deleted only after
 	// any missing marker is durable (ADR 0027).
-	var finished []string
+	var finished []*recovered
 	var unmarked []marker
 	// Traces the feed's subscriptions have not acknowledged are produced
 	// again from the events (ADR 0034).
@@ -111,8 +128,12 @@ func (s *shard) recover() error {
 			regen[t] = h.regenerateFrom(s.id, Tier(t))
 		}
 	}
-	for _, id := range order {
-		x := runs[id]
+	// markers: x may write or drop its id's marker. With several
+	// generations of an id, only the one the marker names may, or, if it
+	// names none of them, those with a generation (a run without one is
+	// earlier than all of them); never one the marker does not name while
+	// it names another (ADR 0092).
+	one := func(id string, x *recovered, markers bool) error {
 		p, err := s.e.loadPlan(x.meta.Plan, x.meta.PlanHash)
 		if err != nil {
 			return fmt.Errorf("run %s: load plan %s@%s: %w", id, x.meta.Plan, x.meta.PlanHash, err)
@@ -124,7 +145,7 @@ func (s *shard) recover() error {
 		var from uint64
 		haveSnap := false
 		if x.tier >= TierFile {
-			if data, err := s.e.snaps.Get("snap/" + id); err == nil {
+			if data, err := s.e.snaps.Get(snapKey(id, x.meta.Gen)); err == nil {
 				if lsn, snap, err := decodeSnapshot(data); err == nil {
 					st, from, haveSnap = snap, lsn, true
 				}
@@ -141,10 +162,10 @@ func (s *shard) recover() error {
 		if x.startLSN == 0 && !haveSnap {
 			// Its history is gone: it finished and its records were retired.
 			log.Printf("kairo: shard %d: run %s has no start record and no snapshot; treating it as finished", s.id, id)
-			if err := s.e.deleteBlobs(id); err != nil {
+			if err := s.e.deleteBlobs(id, x.meta.Gen); err != nil {
 				return fmt.Errorf("run %s: deleting leftover blobs: %w", id, err)
 			}
-			continue
+			return nil
 		}
 		last := from
 		var feedLast uint64 // last event that produced traces again
@@ -173,15 +194,19 @@ func (s *shard) recover() error {
 				s.e.addRecoveredChild(x.meta.Parent, id, true)
 			}
 			if x.tier < TierFile {
-				if err := s.e.deleteBlobs(id); err != nil {
+				if err := s.e.deleteBlobs(id, x.meta.Gen); err != nil {
 					return fmt.Errorf("run %s: deleting blobs: %w", id, err)
 				}
-				continue
+				return nil
 			}
-			if d := s.doneLog; d != nil {
-				// A marker older than this run's start belongs to an
-				// earlier run with the same id.
-				if en, ok := d.idx.m[id]; !ok || en.at < startAt {
+			if d := s.doneLog; d != nil && markers {
+				// Its marker is the one that names its generation: then there
+				// is nothing to do. A marker naming another generation is that
+				// run's, which may be the only one left in the logs: it is not
+				// touched (ADR 0092). A marker written before generations names
+				// none: it is not taken as this run's, and this run gets one of
+				// its own.
+				if en, ok := d.idx.m[id]; !ok || !en.known {
 					at := lastAt
 					if at == 0 {
 						at = s.now
@@ -191,17 +216,26 @@ func (s *shard) recover() error {
 					// is not written at all.
 					if at >= s.markerCut() {
 						m := marker{runID: id, parent: x.meta.Parent, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder,
-							created: startAt, updated: lastAt, at: at, status: st.Status.String()}
+							created: startAt, updated: lastAt, at: at, status: st.Status.String(), run: x.meta.Gen, known: true}
+						write := true
 						if x.meta.Keep {
 							// Its output before its marker, as when it
-							// finished (ADR 0050). Its blobs are still here.
-							if err := s.e.keepOutput(id, last, st.Output); err != nil {
+							// finished (ADR 0050). Its blobs are here unless
+							// a marker was written: they go after it.
+							if err := s.e.keepOutput(id, x.meta.Gen, last, st.Output); err != nil {
 								log.Printf("kairo: run %s: keeping its output: %v", id, err)
+								// Kept under a marker from before generations
+								// and not kept again: that marker stays, so the
+								// output is refused as unverified rather than
+								// answered as trimmed (ADR 0092).
+								write = !(ok && !en.known && en.kept)
 							} else {
 								m.kept, m.gen = true, last
 							}
 						}
-						unmarked = append(unmarked, m)
+						if write {
+							unmarked = append(unmarked, m)
+						}
 					} else if ok {
 						delete(d.idx.m, id)
 					}
@@ -210,7 +244,7 @@ func (s *shard) recover() error {
 			if s.e.feed != nil && s.feedBound[x.tier] != math.MaxUint64 && feedLast > s.feedBound[x.tier] {
 				// The feed has not acknowledged its traces: keep its
 				// snapshot and records (pinned) until it has (ADR 0034).
-				r := &run{id: id, tier: x.tier, done: true, lastLSN: last, startLSN: x.startLSN, feedLSN: feedLast,
+				r := &run{id: id, gen: x.meta.Gen, tier: x.tier, done: true, lastLSN: last, startLSN: x.startLSN, feedLSN: feedLast,
 					cpLSN: x.cpLSN, cpRec: x.cpRec}
 				if x.cpRec > 0 {
 					for _, le := range x.events {
@@ -220,19 +254,25 @@ func (s *shard) recover() error {
 						}
 					}
 				}
+				if s.pins[id] != nil {
+					// Two generations of this id would wait for the feed:
+					// one started before the other's traces were
+					// acknowledged, which the engine does not do (ADR 0092).
+					return fmt.Errorf("run %s: %w: more than one generation still needs the feed", id, errGenerationAmbiguous)
+				}
 				s.pins[id] = r
 				s.waitFeed(r, func() {
 					s.e.doIO(func() {
-						err := errors.Join(s.e.snaps.Delete("snap/"+id), s.e.deleteBlobs(id))
+						err := errors.Join(s.e.snaps.Delete(snapKey(id, x.meta.Gen)), s.e.deleteBlobs(id, x.meta.Gen))
 						s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
 					})
 				})
-				continue
+				return nil
 			}
-			finished = append(finished, id)
-			continue
+			finished = append(finished, x)
+			return nil
 		}
-		r := &run{id: id, parent: x.meta.Parent, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder, created: startAt, updated: lastAt,
+		r := &run{id: id, gen: x.meta.Gen, parent: x.meta.Parent, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder, created: startAt, updated: lastAt,
 			plan: p, tenant: x.meta.Tenant, tier: x.tier, keep: x.meta.Keep, st: st, timers: map[uint32]timerwheel.Handle{},
 			lastLSN: last, startLSN: x.startLSN, status: st.Status, started: true, feedLSN: feedLast}
 		if r.parent != "" {
@@ -268,14 +308,44 @@ func (s *shard) recover() error {
 		if !r.unreached {
 			s.event(r, core.Event{Kind: core.EvRecover})
 		}
+		return nil
+	}
+	for _, id := range order {
+		xs, err := s.resolveGenerations(id, cands[id])
+		if err != nil {
+			return err
+		}
+		marked := len(unmarked)
+		owner := -1
+		if d := s.doneLog; d != nil && len(xs) > 1 {
+			if en, ok := d.idx.m[id]; ok && en.known {
+				for i, x := range xs {
+					if x.meta.Gen == en.run {
+						owner = i
+					}
+				}
+			}
+		}
+		for i, x := range xs {
+			markers := len(xs) == 1 || i == owner || (owner < 0 && !x.meta.Gen.legacy())
+			if err := one(id, x, markers); err != nil {
+				return err
+			}
+		}
+		if len(unmarked)-marked > 1 {
+			// Finished generations of one id, each unmarked: which marker
+			// answers for the id cannot be told (ADR 0092).
+			return fmt.Errorf("run %s: %w: several finished generations have no marker", id, errGenerationAmbiguous)
+		}
 	}
 	if len(unmarked) > 0 {
 		if err := s.writeMarkers(unmarked); err != nil {
 			return fmt.Errorf("done log: %w", err)
 		}
 	}
-	for _, id := range finished {
-		if err := errors.Join(s.e.snaps.Delete("snap/"+id), s.e.deleteBlobs(id)); err != nil {
+	for _, x := range finished {
+		id := x.meta.RunID
+		if err := errors.Join(s.e.snaps.Delete(snapKey(id, x.meta.Gen)), s.e.deleteBlobs(id, x.meta.Gen)); err != nil {
 			return fmt.Errorf("run %s: deleting snapshot and blobs: %w", id, err)
 		}
 	}

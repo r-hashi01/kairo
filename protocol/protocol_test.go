@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/r-hashi01/kairo/engine"
+	"github.com/r-hashi01/kairo/httpaction"
 	"github.com/r-hashi01/kairo/ir"
 	"github.com/r-hashi01/kairo/task"
 )
@@ -393,9 +394,15 @@ func TestServerShutdownHonorsContextAndCanBeWaitedAgain(t *testing.T) {
 }
 
 func TestAsyncCallbackCapabilityCompletesPendingTask(t *testing.T) {
+	// As kairod does (ADR 0070): the capability is issued from the task
+	// the server sent, so it carries the run's generation (ADR 0092).
+	caps, err := httpaction.NewCallbackCapabilities("https://callbacks.example", [][]byte{bytes.Repeat([]byte{7}, 32)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	e, sock := setupServer(t, func(s *Server) {
-		s.Callback = func(*task.Task) *task.Callback {
-			return &task.Callback{URL: "https://callbacks.example/v1/action-results/token", Until: time.Now().Add(time.Minute).UnixMilli()}
+		s.Callback = func(t *task.Task) *task.Callback {
+			return caps.Issue(t, time.Now().Add(time.Minute).UnixMilli())
 		}
 	})
 	plan(t, e, `{"name":"p","root":{"kind":"step","id":"call","action":"send"}}`)
@@ -426,7 +433,12 @@ func TestAsyncCallbackCapabilityCompletesPendingTask(t *testing.T) {
 	// daemon. The authenticated callback still settles the same real attempt,
 	// whether the shard sees it before or after the disconnect outcome.
 	cancel()
-	if err := e.Callback(context.Background(), tk, task.Result{Output: json.RawMessage(`{"ok":true}`)}); err != nil {
+	_, token, _ := strings.Cut(tk.Callback.URL, "/v1/action-results/")
+	claims, err := caps.Verify(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Callback(context.Background(), claims.Task(), task.Result{Output: json.RawMessage(`{"ok":true}`)}); err != nil {
 		t.Fatal(err)
 	}
 	wctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
@@ -435,9 +447,9 @@ func TestAsyncCallbackCapabilityCompletesPendingTask(t *testing.T) {
 	if err != nil || string(ri.Output) != `{"ok":true}` {
 		t.Fatalf("wait = %+v, %v", ri, err)
 	}
-	// A callback retry after an ambiguous response is accepted and does not
-	// alter the already-settled run.
-	if err := e.Callback(context.Background(), tk, task.Result{Output: json.RawMessage(`{"ok":false}`)}); err != nil {
+	// A callback retry after an ambiguous response (the same capability) is
+	// accepted and does not alter the already-settled run.
+	if err := e.Callback(context.Background(), claims.Task(), task.Result{Output: json.RawMessage(`{"ok":false}`)}); err != nil {
 		t.Fatal(err)
 	}
 }

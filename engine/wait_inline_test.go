@@ -33,7 +33,7 @@ func (g gatedBlobs) Get(key string) ([]byte, error) {
 // (issue #93). Get may still see the reference meanwhile: the blobs are
 // not gone yet.
 func TestWaitDoesNotReturnOutputBeingInlined(t *testing.T) {
-	blobs := gatedBlobs{Store: blob.NewMem(), group: blob.RunGroup("inl") + "/", open: make(chan struct{})}
+	blobs := gatedBlobs{Store: blob.NewMem(), group: blob.RunGroup("inl") + "#", open: make(chan struct{})} // its generation's group (ADR 0092)
 	e := newEngine(t, Config{Shards: 1, BlobThreshold: 64, Blobs: blobs})
 	defer e.Close()
 	mustPlan(t, e, oneStep)
@@ -83,7 +83,7 @@ func (f failingBlobs) Get(key string) ([]byte, error) {
 // #96). They get the reference, and its blobs are kept.
 func TestWaitReturnsWhenInliningFails(t *testing.T) {
 	mem := blob.NewMem()
-	group := blob.RunGroup("bad") + "/"
+	group := blob.RunGroup("bad") + "#" // its generation's group (ADR 0092)
 	e := newEngine(t, Config{Shards: 1, BlobThreshold: 64, Blobs: failingBlobs{Store: mem, group: group}})
 	defer e.Close()
 	mustPlan(t, e, oneStep)
