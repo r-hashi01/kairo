@@ -88,6 +88,11 @@ type shardLog struct {
 	retired   uint64 // last Retire boundary handed to the committer
 	checkedAt uint64 // external growth (durable - own) at the last compaction check
 	own       uint64 // checkpoint records written by compaction itself
+	// stopped: the log failed and the lane stopped (ADR 0093); frozen is
+	// how many runs it held then. Read by Submit and Stats.
+	stopped atomic.Bool
+	frozen  atomic.Int64
+	stopCh  chan struct{} // closed when the lane stops: wakes starts waiting for admission
 }
 
 type heldKind uint8
@@ -155,6 +160,7 @@ type run struct {
 	compactCP   bool        // the snapshot in flight was requested by compaction
 	starts      []*startReq // runs reusing this id, started once the snapshot is deleted
 	holds       int
+	admReleased bool // its shared admission slot was given back (releaseAdmission)
 	done        bool
 	status      core.RunStatus
 	reviews     []Review    // steps needing review (kept outside the state so an evicted run can report them)
@@ -210,6 +216,7 @@ type startReply struct {
 	existing  bool
 	collision bool
 	err       error
+	proceed   bool // mLaneStart: not the stopped lane's to answer; start as usual
 }
 
 type attachReply struct {
@@ -242,6 +249,7 @@ const (
 	mStored       // a result's large parts are stored (storeResult)
 	mCleanup      // a finished run's cleanup may start: log its cleanup record (ADR 0090)
 	mQueryStoring // how many results of a run are being stored (tests)
+	mLaneStart    // a start on a stopped lane (ADR 0093)
 	mGuardedEvent
 	mList
 	mQueryQuiescent
@@ -282,6 +290,7 @@ type msg struct {
 	childrenReply chan []string
 	genReply      chan runGen
 	intReply      chan int
+	startReply    chan startReply
 	errReply      chan error
 	appliedReply  chan signalDecision
 	listFilter    ListFilter
@@ -325,7 +334,7 @@ func newShard(e *Engine, id int, sinks [tierCount]wal.Sink, done wal.Sink) *shar
 			continue
 		}
 		t := t
-		l := &shardLog{tier: t, sink: sinks[t]}
+		l := &shardLog{tier: t, sink: sinks[t], stopCh: make(chan struct{})}
 		l.committer = wal.NewCommitter(sinks[t], func(lsn uint64, err error) {
 			s.inbox.Push(msg{kind: mAck, tier: t, lsn: lsn, err: err})
 		})
@@ -427,6 +436,11 @@ func (s *shard) handle(m *msg) {
 			m.attachReply <- attachReply{err: ErrParentUnavailable}
 			return
 		}
+		if s.laneRefuses(r) {
+			// Its lane stopped: no new work on its behalf (ADR 0093).
+			m.attachReply <- attachReply{err: errLaneRefused}
+			return
+		}
 		cs := s.children[m.runID]
 		if cs == nil {
 			cs = map[string]bool{}
@@ -451,6 +465,8 @@ func (s *shard) handle(m *msg) {
 			}
 		}
 		s.driveReady(m.runID)
+	case mLaneStart:
+		s.laneStart(m)
 	case mQueryStoring:
 		n := 0
 		if r := s.runs[m.runID]; r != nil {
@@ -474,6 +490,10 @@ func (s *shard) handle(m *msg) {
 		r := s.runs[m.runID]
 		if r == nil || r.done {
 			m.errReply <- ErrUnknownRun
+			return
+		}
+		if s.laneRefuses(r) {
+			m.errReply <- errLaneRefused
 			return
 		}
 		for _, done := range s.children[m.runID] {
@@ -538,7 +558,7 @@ func (s *shard) handle(m *msg) {
 		out := make([]DriveCandidate, 0, len(s.drives))
 		for id, d := range s.drives {
 			r := s.runs[id]
-			if r == nil || r.done || r.unreached {
+			if r == nil || r.done || r.unreached || s.laneRefuses(r) {
 				continue
 			}
 			if d.token != "" && d.until <= s.now {
@@ -554,6 +574,11 @@ func (s *shard) handle(m *msg) {
 		if d != nil && d.token != "" && d.until <= s.now {
 			d.token, d.owner, d.until = "", "", 0
 			d.ready++
+		}
+		if r != nil && !r.done && s.laneRefuses(r) {
+			// Asked for by its id: say why it cannot be claimed (ADR 0093).
+			m.driveReply <- driveReply{err: errLaneRefused}
+			return
 		}
 		if r == nil || r.done || r.unreached || d == nil || d.token != "" || d.ready <= d.seen {
 			m.driveReply <- driveReply{}
@@ -607,6 +632,12 @@ func (s *shard) handle(m *msg) {
 			m.errReply <- ErrUnknownRun
 			return
 		}
+		if r != nil && s.laneRefuses(r) {
+			// A callback may repeat one recorded before the failure (ADR
+			// 0070): not "not accepted" (ADR 0093).
+			m.errReply <- errLaneUnknown
+			return
+		}
 		if r == nil {
 			// Finished: a retry of this run's callback is accepted again,
 			// another run's is not (ADR 0070, ADR 0092).
@@ -620,6 +651,13 @@ func (s *shard) handle(m *msg) {
 		s.eventReply(r, m.ev, m.errReply, nil, true)
 	case mApplySignal:
 		r := s.runs[m.runID]
+		if r != nil && s.laneRefuses(r) {
+			// A signal carries its id: it may repeat one recorded before
+			// the failure, so not "not accepted" (ADR 0093, ADR 0071).
+			m.appliedReply <- signalDecision{}
+			m.errReply <- errLaneUnknown
+			return
+		}
 		if r == nil {
 			m.appliedReply <- signalDecision{}
 			m.errReply <- nil
@@ -882,6 +920,12 @@ func (s *shard) startRun(sr *startReq) {
 		}
 		// The id is an idempotency key: answer for the existing run.
 		s.e.adm.Release(sr.tenant)
+		if !r.started && s.laneRefuses(r) {
+			// Its start may or may not be durable, and nobody will tell any
+			// more: its lane stopped (ADR 0093).
+			sr.reply <- startReply{err: errLaneUnknown}
+			return
+		}
 		if r.unreached {
 			r.unreached = false
 			s.event(r, core.Event{Kind: core.EvRecover})
@@ -905,11 +949,19 @@ func (s *shard) startRun(sr *startReq) {
 			return
 		}
 	}
+	if l := s.logs[sr.tier]; l != nil && l.stopped.Load() {
+		s.refuseStart(sr) // its lane stopped: nothing would be recorded (ADR 0093)
+		return
+	}
 	if old := s.pins[sr.runID]; old != nil {
 		if sr.generated {
 			s.e.starts.Drop(sr.startTicket)
 			s.e.adm.Release(sr.tenant)
 			sr.reply <- startReply{collision: true}
+			return
+		}
+		if s.cleanupStops(old) {
+			s.refuseStart(sr) // the cleanup it would wait for does not end
 			return
 		}
 		old.starts = append(old.starts, sr)
@@ -979,6 +1031,18 @@ func (s *shard) event(r *run, ev core.Event) {
 }
 
 func (s *shard) eventReply(r *run, ev core.Event, reply chan error, applied chan signalDecision, record bool) {
+	if s.laneRefuses(r) {
+		// Its lane stopped: nothing more is applied or recorded (ADR 0093).
+		// Whoever waits for an answer sent a keyed request (a signal with
+		// its id, a callback), which may repeat a recorded one: unknown.
+		if applied != nil {
+			applied <- signalDecision{}
+		}
+		if reply != nil {
+			reply <- errLaneUnknown
+		}
+		return
+	}
 	if r.done {
 		if applied != nil {
 			applied <- signalDecision{}
@@ -1048,6 +1112,12 @@ func (s *shard) eventReply(r *run, ev core.Event, reply chan error, applied chan
 
 func (s *shard) ackEvent(r *run, reply chan error) {
 	if reply == nil {
+		return
+	}
+	if s.laneRefuses(r) {
+		// Its lane stopped: whether its end is durable will not be known
+		// before a restart (ADR 0093). Not held where nothing is released.
+		reply <- errLaneUnknown
 		return
 	}
 	if l := s.logFor(r); l != nil {
@@ -1181,11 +1251,17 @@ func (s *shard) ack(t Tier, lsn uint64, err error) {
 		if l.failed == nil {
 			s.failedLogs.Add(1)
 		}
+		first := l.failed == nil
 		l.failed = err
 		s.e.checkFenced(err)
 		s.e.starts.FailRound(sched.StartKey{Shard: s.id, Tier: int(t)}, lsn)
 		log.Printf("kairo: shard %d: %s log write failed: %v", s.id, t, err)
 		s.dropAdmitted(l)
+		if first && !errors.Is(err, wal.ErrFenced) {
+			// Taken over: the whole engine stops instead (ADR 0091).
+			s.stopLane(t, l)
+			log.Printf("kairo: shard %d: the %s lane stopped with %d runs; it resumes when the engine restarts (ADR 0093)", s.id, t, l.frozen.Load())
+		}
 		return
 	}
 	if l.failed != nil {
@@ -1451,7 +1527,7 @@ func (s *shard) finish(r *run) {
 	}
 	s.inMemory.Add(-1)
 	s.e.obs.Emit(obs.Record{At: s.now, Type: "run.done", RunID: r.id, Tenant: r.tenant, Data: r.st.Output, Err: r.st.Error})
-	s.e.adm.Release(r.tenant)
+	s.releaseAdmission(r)
 
 	// The run's blobs are deleted now (ADR 0024). If its output refers to
 	// blobs, it is inlined first, and waiters are told only after that, so

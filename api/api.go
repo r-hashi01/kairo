@@ -76,7 +76,7 @@ func reply(w http.ResponseWriter, code int, v any) {
 }
 
 func fail(w http.ResponseWriter, code int, err error) {
-	if errors.Is(err, engine.ErrFenced) || errors.Is(err, engine.ErrClosed) {
+	if errors.Is(err, engine.ErrFenced) || errors.Is(err, engine.ErrClosed) || errors.Is(err, engine.ErrLaneFailed) {
 		// Another kairod took over the storage (ADR 0091), or this one is
 		// stopping: the outcome is unknown here, not a failure of the
 		// request. Ask again (the new owner, or after the restart).

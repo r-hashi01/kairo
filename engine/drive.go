@@ -26,6 +26,7 @@ type DriveClaim struct {
 type driveReply struct {
 	ok    bool
 	until int64
+	err   error // the workflow's lane stopped (ADR 0093)
 }
 
 func (e *Engine) notifyDrive() {
@@ -89,6 +90,9 @@ func (e *Engine) ClaimWorkflow(ctx context.Context, runID, owner string, lease t
 	e.shardFor(runID).inbox.Push(msg{kind: mDriveClaim, runID: runID, driveToken: token, driveOwner: owner, driveUntil: until, driveReply: reply})
 	select {
 	case r := <-reply:
+		if r.err != nil {
+			return DriveClaim{}, false, r.err
+		}
 		if !r.ok {
 			return DriveClaim{}, false, nil
 		}
