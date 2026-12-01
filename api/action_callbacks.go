@@ -44,9 +44,15 @@ func (a *ActionCallbacks) post(w http.ResponseWriter, r *http.Request, maxBody i
 	}
 	claims, err := a.Capabilities.Verify(r.PathValue("capability"))
 	if err != nil {
-		if errors.Is(err, httpaction.ErrCapabilityExpired) {
+		switch {
+		case errors.Is(err, httpaction.ErrCapabilityExpired):
 			answer(http.StatusGone, map[string]string{"error": "callback expired"})
-		} else {
+		case errors.Is(err, httpaction.ErrCapabilityUnverified):
+			// Issued before run generations: the run it was for cannot be
+			// told (ADR 0092). Not this run's failure: the step's own
+			// deadline and unknown-outcome rules settle it.
+			answer(http.StatusNotFound, map[string]string{"error": "callback target generation cannot be verified"})
+		default:
 			answer(http.StatusUnauthorized, map[string]string{"error": "invalid callback capability"})
 		}
 		return

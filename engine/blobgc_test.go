@@ -61,10 +61,12 @@ func TestLeftoverBlobsDeletedOnRecovery(t *testing.T) {
 	id, _ := submit(e1, SubmitRequest{Plan: "big", Tenant: "t", Tier: &ft})
 	e1.Signal(id, "go", nil)
 	wait(t, e1, id)
+	en, _ := e1.marker(id)
 	e1.Close()
-	// Simulate the crash: the run's blob is still there.
+	// Simulate the crash: the run's blob is still there, in its
+	// generation's group (ADR 0092).
 	st, _ := blob.NewDir(dir+"/blobs", true)
-	leftover := blob.RunGroup(id) + "/sha256:leftover"
+	leftover := runGroup(id, en.run) + "/sha256:leftover"
 	st.Put(leftover, []byte("x"))
 
 	e2 := newEngine(t, Config{Shards: 1, DataDir: dir, NoSync: true})

@@ -261,6 +261,8 @@ type RunInfo struct {
 	// creationOrder is store-local durable metadata used by Children and
 	// List (ADR 0083). It is deliberately not part of the public JSON API.
 	creationOrder int64
+	// gen is the run's generation (ADR 0092); not part of the API.
+	gen runGen
 	// Input is the run's input, as it was submitted: given by GetInput
 	// only (for a run not finished), not by Get.
 	Input json.RawMessage `json:"input,omitempty"`
@@ -286,6 +288,12 @@ var (
 	// have been recorded: ask the new owner (submit again with the same
 	// RunID, read the run there). Never "not accepted", never a failure.
 	ErrFenced = wal.ErrFenced
+	// ErrKeptOutputUnverified: the run finished and its output was kept
+	// before run generations (ADR 0092). The output is still stored, but
+	// which run with this id it belongs to cannot be told, so it is not
+	// returned. An operator can look at it; the engine neither returns nor
+	// deletes it.
+	ErrKeptOutputUnverified = errors.New("engine: the kept output predates run generations; its run cannot be verified")
 )
 
 type Engine struct {
@@ -334,11 +342,15 @@ type Engine struct {
 	stopped   chan struct{}
 	closeOnce sync.Once
 	fenced    chan struct{} // closed when the storage was taken over (ADR 0091)
-	fenceOnce sync.Once
-	startMu   sync.Mutex // held by Start
-	dispOnce  sync.Once
-	wg        sync.WaitGroup // shard loops
-	ioWG      sync.WaitGroup
+	// Tests: told when a finished run's cleanup starts or waits for the
+	// results being stored, and when the shard loops have stopped.
+	testCleanup       func(runID string, waited bool)
+	testShardsStopped func()
+	fenceOnce         sync.Once
+	startMu           sync.Mutex // held by Start
+	dispOnce          sync.Once
+	wg                sync.WaitGroup // shard loops
+	ioWG              sync.WaitGroup
 
 	driveMu      sync.Mutex
 	driveChanged chan struct{}
@@ -611,6 +623,9 @@ func (e *Engine) closeEngine() {
 		s.inbox.Push(msg{kind: mStop})
 	}
 	e.wg.Wait()
+	if e.testShardsStopped != nil {
+		e.testShardsStopped()
+	}
 	if e.feed != nil {
 		close(e.feed.stop)
 		<-e.feed.done
@@ -619,6 +634,7 @@ func (e *Engine) closeEngine() {
 	close(e.ioStop) // the feeder drains what is queued, then closes e.io
 	e.ioWG.Wait()
 	for _, s := range e.shards {
+		s.finishAfterStop()
 		s.close()
 	}
 	e.live.CloseAll() // streams end: nothing is published any more
@@ -916,7 +932,16 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			lim.MaxDuration = l.MaxDuration
 		}
 	}
-	sr := &startReq{runID: id, generated: generated, parent: req.Parent, workflow: req.Workflow, meta: req.Meta, tenant: req.Tenant, plan: p, tier: tier, input: req.Input, entry: req.Entry, limits: lim, depth: req.Depth, vars: req.Vars, drive: req.Drive, initialSignal: req.InitialSignal,
+	gen, err := newRunGen()
+	if err != nil {
+		// No generation, no new run: its records could not be told from
+		// another run's with the same id (ADR 0092).
+		if attached {
+			e.detach(req.Parent, id)
+		}
+		return SubmitResult{}, fmt.Errorf("engine: drawing the run's generation: %w", err)
+	}
+	sr := &startReq{runID: id, gen: gen, generated: generated, parent: req.Parent, workflow: req.Workflow, meta: req.Meta, tenant: req.Tenant, plan: p, tier: tier, input: req.Input, entry: req.Entry, limits: lim, depth: req.Depth, vars: req.Vars, drive: req.Drive, initialSignal: req.InitialSignal,
 		keep: req.KeepOutput && tier >= TierFile, reply: reply}
 	if req.Parent != "" || req.Workflow != "" {
 		order, err := e.nextCreationOrder()
@@ -1183,7 +1208,9 @@ func (e *Engine) List(ctx context.Context, f ListFilter) ([]RunInfo, error) {
 	byID := make(map[string]RunInfo, len(items))
 	for _, item := range items {
 		if item.marker {
-			if ri, ok := e.trimmed(item.runID); ok {
+			// A listing shows the run, without its output: an unverified
+			// kept output is only refused to who asks for it.
+			if ri, ok, _ := e.trimmed(item.runID); ok {
 				byID[ri.RunID] = ri
 			}
 			continue
@@ -1320,8 +1347,8 @@ func (e *Engine) Get(ctx context.Context, runID string) (RunInfo, error) {
 			if ok {
 				return ri, nil
 			}
-			if ri, ok := e.trimmed(runID); ok {
-				return ri, nil
+			if ri, ok, err := e.trimmed(runID); ok {
+				return ri, err
 			}
 			return RunInfo{}, ErrUnknownRun
 		}
@@ -1374,9 +1401,9 @@ func (e *Engine) Wait(ctx context.Context, runID string) (RunInfo, error) {
 			e.waitMu.Unlock()
 			return ri, nil
 		}
-	} else if ri, ok := e.trimmed(runID); ok {
+	} else if ri, ok, err := e.trimmed(runID); ok {
 		e.waitMu.Unlock()
-		return ri, nil
+		return ri, err
 	}
 	e.waiters[runID] = append(e.waiters[runID], ch)
 	e.waitMu.Unlock()
@@ -1427,10 +1454,10 @@ func (e *Engine) removeWaiter(runID string, ch chan RunInfo) bool {
 // trimmed describes a run known only by its finished-run marker: with its
 // output if it was kept (ADR 0050; read here, in the caller's goroutine),
 // else as trimmed.
-func (e *Engine) trimmed(runID string) (RunInfo, bool) {
+func (e *Engine) trimmed(runID string) (RunInfo, bool, error) {
 	en, ok := e.marker(runID)
 	if !ok {
-		return RunInfo{}, false
+		return RunInfo{}, false, nil
 	}
 	ri := RunInfo{RunID: runID, Parent: en.parent, Workflow: en.workflow, Meta: en.meta, Status: en.status, Trimmed: true,
 		FinishedAt: time.UnixMilli(en.at), creationOrder: en.creationOrder}
@@ -1439,33 +1466,46 @@ func (e *Engine) trimmed(runID string) (RunInfo, bool) {
 	}
 	ri.CreatedAt, ri.UpdatedAt = en.created, en.updated
 	if en.kept {
-		if out, err := e.blobs.Get(keptKey(runID, en.gen)); err == nil {
+		if !en.known {
+			// Kept before generations: which run it belongs to cannot be
+			// told (ADR 0092). Say so; do not answer an empty success.
+			return ri, true, ErrKeptOutputUnverified
+		}
+		if out, err := e.blobs.Get(keptKey(runID, en.run, en.known, en.gen)); err == nil {
 			ri.Output, ri.Trimmed = out, false
 		} else if !errors.Is(err, blob.ErrNotFound) {
 			log.Printf("kairo: run %s: reading its kept output: %v", runID, err)
 		}
 	}
-	return ri, true
+	return ri, true, nil
 }
 
 // keepOutput durably puts a finished run's output (with its blob
 // references inlined) where trimmed finds it (ADR 0050). I/O: not from the
 // shard loop.
-func (e *Engine) keepOutput(runID string, gen uint64, out json.RawMessage) error {
+func (e *Engine) keepOutput(runID string, run runGen, gen uint64, out json.RawMessage) error {
 	if bytes.Contains(out, []byte(`"$blob"`)) {
 		var err error
 		if out, err = e.ResolveInput(out); err != nil {
 			return err
 		}
 	}
-	return e.blobs.Put(keptKey(runID, gen), out)
+	return e.blobs.Put(keptKey(runID, run, true, gen), out)
 }
 
 // deleteKept deletes a kept output (ADR 0050); one already gone is fine.
 // I/O: not from the shard loop.
-func (e *Engine) deleteKept(runID string, gen uint64) error {
-	if err := e.blobs.Delete(keptKey(runID, gen)); err != nil && !errors.Is(err, blob.ErrNotFound) {
-		log.Printf("kairo: run %s: deleting its kept output: %v", runID, err)
+//
+// One kept before generations is left where it is: which run it belongs
+// to cannot be told, so it is not deleted as a run's (ADR 0092). An
+// operator decides about it.
+func (e *Engine) deleteKept(r keptRef) error {
+	if !r.known {
+		log.Printf("kairo: run %s: an output kept before run generations is left in place (kept/%s/%d)", r.id, r.id, r.gen)
+		return nil
+	}
+	if err := e.blobs.Delete(keptKey(r.id, r.run, r.known, r.gen)); err != nil && !errors.Is(err, blob.ErrNotFound) {
+		log.Printf("kairo: run %s: deleting its kept output: %v", r.id, err)
 		return err
 	}
 	return nil

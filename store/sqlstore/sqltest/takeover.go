@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -101,8 +102,27 @@ type pausedDeletes struct {
 	once    sync.Once
 }
 
+// putSeen tells the first key written under a prefix.
+type putSeen struct {
+	blob.Store
+	prefix string
+	seen   chan string
+}
+
+func (p *putSeen) Put(key string, data []byte) error {
+	err := p.Store.Put(key, data)
+	if err == nil && strings.HasPrefix(key, p.prefix) {
+		select {
+		case p.seen <- key:
+		default:
+		}
+	}
+	return err
+}
+
 func (p *pausedDeletes) Delete(key string) error {
-	if key != p.key {
+	// The run's snapshot, whatever its generation (ADR 0092).
+	if !strings.HasPrefix(key, p.key) {
 		return p.Store.Delete(key)
 	}
 	p.once.Do(func() { close(p.reached) })
@@ -153,21 +173,30 @@ func engineTakeover(t *testing.T, db *sql.DB, d sqlstore.Dialect) {
 		t.Fatal(err)
 	}
 	later := func() time.Time { return time.Now().Add(48 * time.Hour) }
-	e2 := engineOn(t, b2, engine.Config{Shards: 1, Now: later, EvictAfter: 50 * time.Millisecond})
+	snaps2 := &putSeen{Store: b2.Store, prefix: "snap/" + id, seen: make(chan string, 1)}
+	e2 := engineOn(t, b2, engine.Config{Shards: 1, Now: later, EvictAfter: 50 * time.Millisecond, Snapshots: snaps2})
 	defer e2.Close()
 	r, err := e2.Submit(context.Background(), engine.SubmitRequest{Plan: "approve", Tenant: "t", Tier: &ft, RunID: id})
 	if err != nil || r.Existing {
 		t.Fatalf("reusing the id after its TTL: %+v %v", r, err)
 	}
 	// Evicted is reported as the snapshot write starts: wait for the write.
-	var before []byte
-	waitFor(t, func() bool { before, err = b2.Store.Get("snap/" + id); return err == nil })
+	var key string
+	select {
+	case key = <-snaps2.seen:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the new run's snapshot was never written")
+	}
+	before, err := b2.Store.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	close(snaps.release)
 	if err := <-snaps.done; !errors.Is(err, sqlstore.ErrFenced) {
 		t.Errorf("the old engine's delete after the takeover: %v, want ErrFenced", err)
 	}
-	after, err := b2.Store.Get("snap/" + id)
+	after, err := b2.Store.Get(key)
 	if err != nil || string(after) != string(before) {
 		t.Fatalf("new run's snapshot after the old engine's delete: %v (changed: %v)", err, string(after) != string(before))
 	}

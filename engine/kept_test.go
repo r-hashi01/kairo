@@ -101,13 +101,13 @@ func TestKeptOutputExpires(t *testing.T) {
 		}
 		wait(t, e, id)
 	}
-	keptGen := func(e *Engine, id string) uint64 {
-		var gen uint64
-		waitFor(t, func() bool { en, ok := e.marker(id); gen = en.gen; return ok && en.kept })
-		return gen
+	keptGen := func(e *Engine, id string) doneEntry {
+		var en doneEntry
+		waitFor(t, func() bool { var ok bool; en, ok = e.marker(id); return ok && en.kept })
+		return en
 	}
-	gone := func(e *Engine, id string, gen uint64) bool {
-		_, err := e.blobs.Get(keptKey(id, gen))
+	gone := func(e *Engine, id string, en doneEntry) bool {
+		_, err := e.blobs.Get(keptKey(id, en.run, en.known, en.gen))
 		return errors.Is(err, blob.ErrNotFound)
 	}
 
@@ -153,7 +153,7 @@ func TestKeptOutputOfARunAgain(t *testing.T) {
 		wait(t, e, "again")
 		var en doneEntry
 		waitFor(t, func() bool { var ok bool; en, ok = e.marker("again"); return ok && en.kept })
-		if _, err := e.blobs.Get(keptKey("again", en.gen)); err != nil {
+		if _, err := e.blobs.Get(keptKey("again", en.run, en.known, en.gen)); err != nil {
 			t.Fatalf("round %d: the marker says kept, the output is not there: %v", i, err)
 		}
 		skew.Add(int64(25 * time.Hour)) // expired: the id may run again
@@ -211,15 +211,16 @@ func TestKeptOutputDeleteRetried(t *testing.T) {
 	}
 	e1 := start()
 	run(e1, "k", true)
-	var gen uint64
-	waitFor(t, func() bool { en, ok := e1.marker("k"); gen = en.gen; return ok && en.kept })
+	var en doneEntry
+	waitFor(t, func() bool { var ok bool; en, ok = e1.marker("k"); return ok && en.kept })
+	key := keptKey("k", en.run, en.known, en.gen)
 	blobs.fail.Store(true)
 	skew.Store(int64(25 * time.Hour))
 	for i := 0; i < 40; i++ { // finishes expire markers, and retire the log behind them
 		run(e1, "other"+strconv.Itoa(i), false)
 	}
 	waitFor(t, func() bool { return blobs.failed.Load() > 0 })
-	if _, err := blobs.Get(keptKey("k", gen)); err != nil {
+	if _, err := blobs.Get(key); err != nil {
 		t.Fatalf("the delete was to fail: %v", err)
 	}
 	e1.Close()
@@ -227,7 +228,7 @@ func TestKeptOutputDeleteRetried(t *testing.T) {
 	blobs.fail.Store(false)
 	e2 := start()
 	defer e2.Close()
-	if _, err := blobs.Get(keptKey("k", gen)); !errors.Is(err, blob.ErrNotFound) {
+	if _, err := blobs.Get(key); !errors.Is(err, blob.ErrNotFound) {
 		t.Fatalf("the output whose delete failed was not deleted at the next start: %v", err)
 	}
 }
@@ -266,7 +267,7 @@ func TestKeptOutputWrittenOnRecovery(t *testing.T) {
 // Markers before ADR 0067 read without a parent.
 func TestMarkerVersion1(t *testing.T) {
 	m := marker{runID: "r", at: 42, status: "completed"}
-	v3 := encodeMarker(nil, m)
+	v3 := encodeMarkerVersion(nil, m, 3)
 	v1 := append([]byte{1}, v3[1:len(v3)-2]...) // no kept byte or parent
 	got, err := decodeMarker(v1)
 	if err != nil || !reflect.DeepEqual(got, m) {
@@ -277,16 +278,30 @@ func TestMarkerVersion1(t *testing.T) {
 		t.Fatalf("v2: %+v %v", got, err)
 	}
 	m.kept, m.parent = true, "parent"
-	if got, err := decodeMarker(encodeMarker(nil, m)); err != nil || !reflect.DeepEqual(got, m) {
+	if got, err := decodeMarker(encodeMarkerVersion(nil, m, 3)); err != nil || !reflect.DeepEqual(got, m) {
 		t.Fatalf("v3: %+v %v", got, err)
 	}
 	m.workflow, m.meta, m.created, m.updated = "orders", []byte(`{"user":"a"}`), 40, 42
-	if got, err := decodeMarker(encodeMarker(nil, m)); err != nil || !reflect.DeepEqual(got, m) {
+	if got, err := decodeMarker(encodeMarkerVersion(nil, m, 4)); err != nil || !reflect.DeepEqual(got, m) {
 		t.Fatalf("v4: %+v %v", got, err)
 	}
 	m.creationOrder = 7
-	if got, err := decodeMarker(encodeMarker(nil, m)); err != nil || !reflect.DeepEqual(got, m) {
+	if got, err := decodeMarker(encodeMarkerVersion(nil, m, 5)); err != nil || !reflect.DeepEqual(got, m) {
 		t.Fatalf("v5: %+v %v", got, err)
+	}
+	// Version 6 (ADR 0092): what this version writes, with the run's
+	// generation, or none for a legacy run; known either way.
+	m.known = true
+	if got, err := decodeMarker(encodeMarker(nil, m)); err != nil || !reflect.DeepEqual(got, m) {
+		t.Fatalf("v6, legacy run: %+v %v", got, err)
+	}
+	m.run = runGen{1, 2, 3}
+	if got, err := decodeMarker(encodeMarker(nil, m)); err != nil || !reflect.DeepEqual(got, m) {
+		t.Fatalf("v6: %+v %v", got, err)
+	}
+	m.creationOrder = 0 // version 6 is written for every marker
+	if got, err := decodeMarker(encodeMarker(nil, m)); err != nil || !reflect.DeepEqual(got, m) {
+		t.Fatalf("v6 without an ordinal: %+v %v", got, err)
 	}
 }
 

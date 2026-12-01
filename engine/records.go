@@ -22,6 +22,11 @@ const (
 	// recInitialStart keeps an SDK wait's start and initial signal in one WAL
 	// frame, so recovery cannot expose an empty early wait (ADR 0071).
 	recInitialStart byte = 5
+	// recStartV2 and recCheckpointV2 carry the run's generation (ADR 0092):
+	// binaries predating it reject them rather than read a run without it.
+	// A legacy run (no generation) keeps recStart and recCheckpoint.
+	recStartV2      byte = 6
+	recCheckpointV2 byte = 7
 )
 
 var errBadRecord = errors.New("engine: bad log record")
@@ -42,6 +47,8 @@ type startMeta struct {
 	// (SubmitRequest.KeepOutput, ADR 0050). Stored in the tier byte's high
 	// bit: records written before it read as false.
 	Keep bool
+	// Gen is the run's generation (ADR 0092); zero for a legacy run.
+	Gen runGen
 }
 
 // These bits extend the tier byte (tiers are small numbers). infoBit carries
@@ -93,13 +100,21 @@ func appendStr(b []byte, s string) []byte {
 }
 
 func encodeStart(b []byte, m *startMeta) []byte {
-	b = append(b, recStart)
+	kind := recStart
+	if !m.Gen.legacy() {
+		kind = recStartV2
+	}
+	b = append(b, kind)
 	b = appendStr(b, m.RunID)
 	b = appendStr(b, m.Plan)
 	b = appendStr(b, m.PlanHash)
 	b = appendStr(b, m.Tenant)
 	b = append(b, tierByte(m))
-	return appendMeta(b, m)
+	b = appendMeta(b, m)
+	if kind == recStartV2 {
+		b = append(b, m.Gen[:]...)
+	}
+	return b
 }
 
 func encodeInitialStart(b []byte, m *startMeta, start, signal *core.Event) []byte {
@@ -120,14 +135,22 @@ func encodeInitialStart(b []byte, m *startMeta, start, signal *core.Event) []byt
 // needs its earlier records, including its start record: recovery finds the
 // run through this record instead.
 func encodeCheckpoint(b []byte, m *startMeta, snapLSN uint64) []byte {
-	b = append(b, recCheckpoint)
+	kind := recCheckpoint
+	if !m.Gen.legacy() {
+		kind = recCheckpointV2
+	}
+	b = append(b, kind)
 	b = appendStr(b, m.RunID)
 	b = appendStr(b, m.Plan)
 	b = appendStr(b, m.PlanHash)
 	b = appendStr(b, m.Tenant)
 	b = append(b, tierByte(m))
 	b = appendMeta(b, m)
-	return binary.AppendUvarint(b, snapLSN)
+	b = binary.AppendUvarint(b, snapLSN)
+	if kind == recCheckpointV2 {
+		b = append(b, m.Gen[:]...)
+	}
+	return b
 }
 
 func encodeEvent(b []byte, runID string, ev *core.Event) []byte {
@@ -239,6 +262,22 @@ func (r *rdr) bytes() []byte {
 
 func (r *rdr) str() string { return string(r.bytes()) }
 
+// gen reads a generation; a zero one is not a generation (legacy runs use
+// the records without it).
+func (r *rdr) gen() runGen {
+	var g runGen
+	if r.err != nil || len(r.b) < len(g) {
+		r.err = errBadRecord
+		return g
+	}
+	copy(g[:], r.b)
+	r.b = r.b[len(g):]
+	if g.legacy() {
+		r.err = errBadRecord
+	}
+	return g
+}
+
 type record struct {
 	kind    byte
 	runID   string
@@ -279,9 +318,13 @@ func decodeRecord(rec []byte) (record, error) {
 	r := &rdr{b: rec}
 	out := record{kind: r.byte1()}
 	switch out.kind {
-	case recStart:
+	case recStart, recStartV2:
 		out.meta = decodeMeta(r)
 		out.runID = out.meta.RunID
+		if out.kind == recStartV2 {
+			out.meta.Gen = r.gen()
+			out.kind = recStart // the same record, with a generation
+		}
 	case recInitialStart:
 		parts := make([]record, 3)
 		for i := range parts {
@@ -298,10 +341,14 @@ func decodeRecord(rec []byte) (record, error) {
 		}
 		out.meta, out.runID = parts[0].meta, parts[0].runID
 		out.events = []*core.Event{parts[1].ev, parts[2].ev}
-	case recCheckpoint:
+	case recCheckpoint, recCheckpointV2:
 		out.meta = decodeMeta(r)
 		out.runID = out.meta.RunID
 		out.snapLSN = r.u()
+		if out.kind == recCheckpointV2 {
+			out.meta.Gen = r.gen()
+			out.kind = recCheckpoint
+		}
 	case recEvent, recEventV2:
 		out.runID = r.str()
 		e := &core.Event{}
