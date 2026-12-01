@@ -1297,7 +1297,9 @@ const compactStale = 4
 // gone. Two generations of an id are cleaned up one after the other: after
 // a restart, one may still wait for its cleanup when another finishes (both
 // were left without a cleanup record, ADR 0090). The later one stays pinned
-// behind the first, and its cleanup starts once the first is done.
+// behind the first, and its cleanup starts once the first is done. The
+// order is only the order recovery read them in: it says nothing about
+// which generation is older (ADR 0092), and nothing may read it so.
 func (s *shard) pin(r *run) {
 	p := s.pins[r.id]
 	if p == nil {
