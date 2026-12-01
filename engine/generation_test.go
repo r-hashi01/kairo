@@ -518,36 +518,63 @@ func TestCallbackAfterTheRunFinishedMatchesItsGeneration(t *testing.T) {
 	check("marker")
 }
 
-// gatedPuts holds Puts under a prefix until released.
+// gatedPuts holds Puts under a prefix until released, and tells when such
+// a Put is done. It deletes groups, as the engine's stores do: the run's
+// cleanup deletes its blobs through the group.
 type gatedPuts struct {
-	blob.Store
+	*blob.Mem
 	prefix  string
 	reached chan string
 	release chan struct{}
+	done    chan struct{}
+	once    sync.Once
+}
+
+// open lets the held Puts go on (once).
+func (g *gatedPuts) open() { g.once.Do(func() { close(g.release) }) }
+
+func newGatedPuts(prefix string) *gatedPuts {
+	return &gatedPuts{Mem: blob.NewMem(), prefix: prefix, reached: make(chan string, 1), release: make(chan struct{}), done: make(chan struct{}, 1)}
 }
 
 func (g *gatedPuts) Put(k string, b []byte) error {
-	if strings.HasPrefix(k, g.prefix) {
-		select {
-		case g.reached <- k:
-		default:
-		}
-		<-g.release
+	if !strings.HasPrefix(k, g.prefix) {
+		return g.Mem.Put(k, b)
 	}
-	return g.Store.Put(k, b)
+	select {
+	case g.reached <- k:
+	default:
+	}
+	<-g.release
+	err := g.Mem.Put(k, b)
+	select {
+	case g.done <- struct{}{}:
+	default:
+	}
+	return err
+}
+
+func bigResult(context.Context, *task.Task, func([]byte)) task.Result {
+	return task.Result{Output: json.RawMessage(`{"pad":"` + strings.Repeat("x", 64) + `"}`)}
 }
 
 // A result's blob being stored while its run finishes is still deleted
 // with the run's blobs: the run's cleanup waits for it (ADR 0092, ADR
 // 0024).
 func TestResultBlobStoredWhileTheRunFinishesIsDeletedWithIt(t *testing.T) {
-	blobs := &gatedPuts{Store: blob.NewMem(), prefix: "run/race#", reached: make(chan string, 1), release: make(chan struct{})}
+	blobs := newGatedPuts("run/race#")
+	var _ blob.Grouper = blobs
 	e := newEngine(t, Config{Shards: 1, BlobThreshold: 32, Blobs: blobs})
 	defer e.Close()
+	defer blobs.open() // before Close, whatever the outcome
+	cleanup := make(chan bool, 1)
+	e.testCleanup = func(id string, waited bool) {
+		if id == "race" {
+			cleanup <- waited
+		}
+	}
 	mustPlan(t, e, oneStep)
-	e.RegisterExecutor([]string{"llm"}, 1, ExecutorFunc(func(context.Context, *task.Task, func([]byte)) task.Result {
-		return task.Result{Output: json.RawMessage(`{"pad":"` + strings.Repeat("x", 64) + `"}`)}
-	}))
+	e.RegisterExecutor([]string{"llm"}, 1, ExecutorFunc(bigResult))
 	if err := e.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -557,9 +584,119 @@ func TestResultBlobStoredWhileTheRunFinishesIsDeletedWithIt(t *testing.T) {
 	}
 	key := <-blobs.reached // the result's blob is being stored
 	e.Cancel("race", "stop")
+	if !<-cleanup {
+		t.Fatal("the run's cleanup did not wait for the result being stored")
+	}
+	blobs.open()
+	<-blobs.done // stored: only the cleanup can remove it now
+	waitFor(t, func() bool { _, err := blobs.Mem.Get(key); return errors.Is(err, blob.ErrNotFound) })
+}
+
+// The same while the engine closes: the shard loop stops before the blob is
+// stored, and the cleanup that waited for it is still done before Close
+// returns, for a memory-tier run nothing recovers (ADR 0092).
+func TestResultBlobStoredWhileTheEngineClosesIsDeleted(t *testing.T) {
+	blobs := newGatedPuts("run/race#")
+	e := newEngine(t, Config{Shards: 1, BlobThreshold: 32, Blobs: blobs})
+	e.testShardsStopped = blobs.open // the store finishes only now
+	mustPlan(t, e, oneStep)
+	e.RegisterExecutor([]string{"llm"}, 1, ExecutorFunc(bigResult))
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	mt := TierMemory
+	if _, err := submit(e, SubmitRequest{Plan: "one", Tenant: "t", Tier: &mt, RunID: "race"}); err != nil {
+		t.Fatal(err)
+	}
+	key := <-blobs.reached
+	e.Cancel("race", "stop")
 	if ri := wait(t, e, "race"); ri.Status != "cancelled" {
 		t.Fatalf("%+v", ri)
 	}
-	close(blobs.release)
-	waitFor(t, func() bool { _, err := blobs.Store.Get(key); return errors.Is(err, blob.ErrNotFound) })
+	e.Close()
+	select {
+	case <-blobs.done:
+	default:
+		t.Fatal("Close returned before the result's blob was stored")
+	}
+	if _, err := blobs.Mem.Get(key); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("the result's blob outlived Close: %v", err)
+	}
+}
+
+// blockingSink holds appends while blocked.
+type blockingSink struct {
+	*wal.MemSink
+	blocked *atomic.Bool
+	release chan struct{}
+}
+
+func (s blockingSink) Append(b []byte) error {
+	if s.blocked.Load() {
+		<-s.release
+	}
+	return s.MemSink.Append(b)
+}
+
+// A large callback to a run that ended (cancelled) before its end is
+// durable is answered only once that end is durable, as any event to an
+// ended run is (ADR 0070).
+func TestLargeCallbackToAnEndingRunWaitsForDurability(t *testing.T) {
+	var blocked atomic.Bool
+	release := make(chan struct{})
+	e := newEngine(t, Config{Shards: 1, BlobThreshold: 32, Sinks: func(tier Tier, _ int) (wal.Sink, error) {
+		if tier != TierFile {
+			return nil, nil
+		}
+		return blockingSink{&wal.MemSink{}, &blocked, release}, nil
+	}})
+	defer e.Close()
+	mustPlan(t, e, oneStep)
+	sent := make(chan *task.Task, 1)
+	held := make(chan struct{})
+	e.RegisterExecutor([]string{"llm"}, 1, ExecutorFunc(func(_ context.Context, tk *task.Task, _ func([]byte)) task.Result {
+		sent <- tk
+		<-held
+		return task.Result{Err: "late"}
+	}))
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer close(held)
+	var once sync.Once
+	unblock := func() { blocked.Store(false); once.Do(func() { close(release) }) }
+	defer unblock() // before Close, whatever the outcome
+	ft := TierFile
+	if _, err := submit(e, SubmitRequest{Plan: "one", Tenant: "t", Tier: &ft, RunID: "cb"}); err != nil {
+		t.Fatal(err)
+	}
+	tk := <-sent
+	blocked.Store(true) // its end will not be durable until released
+	e.Cancel("cb", "stop")
+	ev := e.resultEvent(tk, task.Result{Output: json.RawMessage(`{"pad":"` + strings.Repeat("x", 64) + `"}`)}, true)
+	reply := make(chan error, 1)
+	s := e.shardFor("cb")
+	s.inbox.Push(msg{kind: mCallback, runID: "cb", ev: ev, errReply: reply, fromTask: true, gen: runGen(tk.Gen), task: tk})
+	// The callback handled and its blob stored: no result of the run is
+	// being stored any more (the query comes after the callback in the
+	// shard's inbox).
+	waitFor(t, func() bool {
+		reply := make(chan int, 1)
+		s.inbox.Push(msg{kind: mQueryStoring, runID: "cb", intReply: reply})
+		return <-reply == 0
+	})
+	select {
+	case err := <-reply:
+		t.Fatalf("the callback was answered (%v) before the run's end was durable", err)
+	default:
+	}
+	unblock()
+	select {
+	case err := <-reply:
+		if err != nil {
+			t.Fatalf("callback after the end was durable: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the callback was never answered")
+	}
 }

@@ -119,8 +119,12 @@ func (s *shard) stored(m *msg) {
 		m.errReply <- m.err
 	case m.errReply != nil && live:
 		s.eventReply(r, ev, m.errReply, nil, true)
+	case m.errReply != nil && s.runs[r.id] == r:
+		// Ended meanwhile, its end perhaps not durable yet: answer once it
+		// is, as for any event to an ended run (ADR 0070).
+		s.ackEvent(r, m.errReply)
 	case m.errReply != nil:
-		m.errReply <- nil // finished meanwhile: a retry of a settled run
+		m.errReply <- nil // finished meanwhile, durably: a retry of a settled run
 	case live:
 		if m.err != nil {
 			// The action ran and answered, but its answer cannot be kept:
@@ -135,5 +139,49 @@ func (s *shard) stored(m *msg) {
 	if r.storing == 0 && r.finishJob != nil && !r.writing {
 		s.e.doIO(r.finishJob)
 		r.finishJob = nil
+	}
+}
+
+// cleanupStarts tells a test whether a finished run's cleanup waits for
+// results being stored.
+func (e *Engine) cleanupStarts(id string, waits bool) {
+	if t := e.testCleanup; t != nil {
+		t(id, waits)
+	}
+}
+
+// finishAfterStop completes what the stopped loop left waiting on I/O,
+// once the I/O pool has drained: the results whose large parts were being
+// stored, and the cleanup that waited for them (or for a snapshot write).
+// Nothing else would delete those blobs: a memory-tier run is not
+// recovered. The I/O pool is closed, so the cleanup runs here.
+func (s *shard) finishAfterStop() {
+	pending := s.afterStop
+	s.afterStop = nil
+	for {
+		pending = append(pending, s.inbox.Drain(nil)...)
+		if len(pending) == 0 {
+			return
+		}
+		for i := range pending {
+			m := &pending[i]
+			switch m.kind {
+			case mStored:
+				m.run.storing--
+				if m.errReply != nil {
+					m.errReply <- s.e.closedErr() // not applied: the engine stopped
+				}
+			case mSnapStored:
+				m.run.writing = false
+			default:
+				continue
+			}
+			if r := m.run; r.done && r.storing == 0 && !r.writing && r.finishJob != nil {
+				job := r.finishJob
+				r.finishJob = nil
+				job()
+			}
+		}
+		pending = pending[:0]
 	}
 }

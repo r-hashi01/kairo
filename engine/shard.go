@@ -29,15 +29,16 @@ import (
 // to the dispatcher, and all of them answer by pushing a message back into
 // the inbox. There are no per-run goroutines and no locks around run state.
 type shard struct {
-	e     *Engine
-	id    int
-	inbox *mpsc.Queue[msg]
-	runs  map[string]*run
-	pins  map[string]*run // finished runs whose snapshot is being deleted
-	wheel *timerwheel.Wheel[timerRef]
-	timer *time.Timer
-	armed int64 // tick the OS timer is armed for, 0 if none
-	logs  [tierCount]*shardLog
+	afterStop []msg // messages that came after mStop (finishAfterStop)
+	e         *Engine
+	id        int
+	inbox     *mpsc.Queue[msg]
+	runs      map[string]*run
+	pins      map[string]*run // finished runs whose snapshot is being deleted
+	wheel     *timerwheel.Wheel[timerRef]
+	timer     *time.Timer
+	armed     int64 // tick the OS timer is armed for, 0 if none
+	logs      [tierCount]*shardLog
 	// doneLog holds finished-run markers (ADR 0027); nil if disabled.
 	doneLog *doneLog
 	cmds    []core.Command
@@ -233,8 +234,9 @@ const (
 	mDetach
 	mChildDone
 	mQueryChildren
-	mQueryGen // a run's generation (ADR 0092)
-	mStored   // a result's large parts are stored (storeResult)
+	mQueryGen     // a run's generation (ADR 0092)
+	mStored       // a result's large parts are stored (storeResult)
+	mQueryStoring // how many results of a run are being stored (tests)
 	mGuardedEvent
 	mList
 	mQueryQuiescent
@@ -274,6 +276,7 @@ type msg struct {
 	attachReply   chan attachReply
 	childrenReply chan []string
 	genReply      chan runGen
+	intReply      chan int
 	errReply      chan error
 	appliedReply  chan signalDecision
 	listFilter    ListFilter
@@ -358,6 +361,8 @@ func (s *shard) loop() {
 		for i := range batch {
 			if batch[i].kind == mStop {
 				s.flush()
+				// What came after the stop is kept for finishAfterStop.
+				s.afterStop = append(s.afterStop[:0], batch[i+1:]...)
 				return
 			}
 			s.handle(&batch[i])
@@ -441,6 +446,12 @@ func (s *shard) handle(m *msg) {
 			}
 		}
 		s.driveReady(m.runID)
+	case mQueryStoring:
+		n := 0
+		if r := s.runs[m.runID]; r != nil {
+			n = r.storing
+		}
+		m.intReply <- n
 	case mQueryGen:
 		var g runGen
 		if r := s.runs[m.runID]; r != nil {
@@ -1441,8 +1452,10 @@ func (s *shard) finish(r *run) {
 	if tier < TierFile {
 		if r.storing > 0 {
 			r.finishJob = job // after the results being stored (storeResult)
+			s.e.cleanupStarts(id, true)
 			return
 		}
+		s.e.cleanupStarts(id, false)
 		s.e.doIO(job)
 		return
 	}

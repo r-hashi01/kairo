@@ -342,11 +342,15 @@ type Engine struct {
 	stopped   chan struct{}
 	closeOnce sync.Once
 	fenced    chan struct{} // closed when the storage was taken over (ADR 0091)
-	fenceOnce sync.Once
-	startMu   sync.Mutex // held by Start
-	dispOnce  sync.Once
-	wg        sync.WaitGroup // shard loops
-	ioWG      sync.WaitGroup
+	// Tests: told when a finished run's cleanup starts or waits for the
+	// results being stored, and when the shard loops have stopped.
+	testCleanup       func(runID string, waited bool)
+	testShardsStopped func()
+	fenceOnce         sync.Once
+	startMu           sync.Mutex // held by Start
+	dispOnce          sync.Once
+	wg                sync.WaitGroup // shard loops
+	ioWG              sync.WaitGroup
 
 	driveMu      sync.Mutex
 	driveChanged chan struct{}
@@ -619,6 +623,9 @@ func (e *Engine) closeEngine() {
 		s.inbox.Push(msg{kind: mStop})
 	}
 	e.wg.Wait()
+	if e.testShardsStopped != nil {
+		e.testShardsStopped()
+	}
 	if e.feed != nil {
 		close(e.feed.stop)
 		<-e.feed.done
@@ -627,6 +634,7 @@ func (e *Engine) closeEngine() {
 	close(e.ioStop) // the feeder drains what is queued, then closes e.io
 	e.ioWG.Wait()
 	for _, s := range e.shards {
+		s.finishAfterStop()
 		s.close()
 	}
 	e.live.CloseAll() // streams end: nothing is published any more
