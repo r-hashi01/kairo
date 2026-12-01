@@ -954,15 +954,15 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		sr.creationOrder = order
 	}
 	sh := e.shardFor(id)
-	if e.laneStopped(sh, tier) {
-		// Its lane stopped (ADR 0093): answered at once, holding no slot
-		// and no place in a queue. A new id is refused; an id given may name
-		// a run the lane holds, which the shard answers for.
-		res, err := e.answerOnStoppedLane(ctx, sh, id, req.Parent, generated)
-		if err != nil && attached && !errors.Is(err, ErrUnconfirmed) {
-			e.detach(req.Parent, id)
+	if e.laneStopped(sh, tier) || (!generated && sh.anyLaneStopped()) {
+		// A lane stopped (ADR 0093): answered at once, holding no slot and
+		// no place in a queue, unless it is not that lane's to answer.
+		if res, err, proceed := e.answerOnStoppedLane(ctx, sh, id, req.Parent, tier, generated); !proceed {
+			if err != nil && attached && !errors.Is(err, ErrUnconfirmed) {
+				e.detach(req.Parent, id)
+			}
+			return res, err
 		}
-		return res, err
 	}
 	active := make(chan struct{}, 1)
 	ticket, err := e.adm.Admit(req.Tenant, func() { active <- struct{}{} })
@@ -990,6 +990,23 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 	case <-e.stopped:
 		// Not handed to a shard: it did not start (issue 146).
 		return SubmitResult{}, e.closedErr()
+	case <-sh.laneStop(tier):
+		// Its lane stopped while it waited (ADR 0093): withdrawn, not
+		// handed to the shard, so answered as a start on the stopped lane.
+		if !ticket.Cancel() {
+			<-active
+			e.adm.Release(req.Tenant)
+		}
+		res, err, proceed := e.answerOnStoppedLane(ctx, sh, id, req.Parent, tier, generated)
+		if proceed {
+			// The id names a run of a lane that goes on: start as usual,
+			// which answers for it.
+			return e.submitID(ctx, req, p, tier, id, generated)
+		}
+		if err != nil && attached && !errors.Is(err, ErrUnconfirmed) {
+			e.detach(req.Parent, id)
+		}
+		return res, err
 	}
 	var startTicket *sched.StartTicket
 	if tier == TierNone {

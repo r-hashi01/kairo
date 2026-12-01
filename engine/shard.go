@@ -92,6 +92,7 @@ type shardLog struct {
 	// how many runs it held then. Read by Submit and Stats.
 	stopped atomic.Bool
 	frozen  atomic.Int64
+	stopCh  chan struct{} // closed when the lane stops: wakes starts waiting for admission
 }
 
 type heldKind uint8
@@ -211,6 +212,7 @@ type startReply struct {
 	existing  bool
 	collision bool
 	err       error
+	proceed   bool // mLaneStart: not the stopped lane's to answer; start as usual
 }
 
 type attachReply struct {
@@ -327,7 +329,7 @@ func newShard(e *Engine, id int, sinks [tierCount]wal.Sink, done wal.Sink) *shar
 			continue
 		}
 		t := t
-		l := &shardLog{tier: t, sink: sinks[t]}
+		l := &shardLog{tier: t, sink: sinks[t], stopCh: make(chan struct{})}
 		l.committer = wal.NewCommitter(sinks[t], func(lsn uint64, err error) {
 			s.inbox.Push(msg{kind: mAck, tier: t, lsn: lsn, err: err})
 		})
@@ -568,7 +570,12 @@ func (s *shard) handle(m *msg) {
 			d.token, d.owner, d.until = "", "", 0
 			d.ready++
 		}
-		if r == nil || r.done || r.unreached || d == nil || d.token != "" || d.ready <= d.seen || s.laneRefuses(r) {
+		if r != nil && !r.done && s.laneRefuses(r) {
+			// Asked for by its id: say why it cannot be claimed (ADR 0093).
+			m.driveReply <- driveReply{err: errLaneRefused}
+			return
+		}
+		if r == nil || r.done || r.unreached || d == nil || d.token != "" || d.ready <= d.seen {
 			m.driveReply <- driveReply{}
 			return
 		}

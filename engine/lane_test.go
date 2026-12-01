@@ -117,3 +117,103 @@ func TestStartInFlightOnAFailingLaneIsUnknown(t *testing.T) {
 		t.Fatalf("the start retried: %+v %v, want its id with ErrUnconfirmed and ErrLaneFailed", r, err)
 	}
 }
+
+// Starts queued for admission behind a healthy one when the lane stops:
+// the healthy start takes the slot the stopped lane gave back, and the
+// start to the stopped lane is withdrawn and refused, not left in the
+// shared queue (ADR 0093).
+func TestStartQueuedForAStoppedLaneIsWithdrawn(t *testing.T) {
+	var broken atomic.Bool
+	e := laneEngine(t, &broken, sched.AdmissionConfig{MaxActive: 1, MaxQueued: 4})
+	defer e.Close()
+	mt := TierMemory
+	n := 0
+	waiting := idOn(e, 0, &n)
+	if _, err := submit(e, SubmitRequest{Plan: "gate", Tenant: "t", Tier: &mt, RunID: waiting}); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		r   SubmitResult
+		err error
+	}
+	healthy, stopped := make(chan result, 1), make(chan result, 1)
+	go func() {
+		r, err := e.Submit(context.Background(), SubmitRequest{Plan: "gate", Tenant: "t", Tier: &mt, RunID: idOn(e, 1, new(int))})
+		healthy <- result{r, err}
+	}()
+	waitFor(t, func() bool { return e.Stats().AdmissionQueued == 1 })
+	m := 1000
+	go func() {
+		r, err := e.Submit(context.Background(), SubmitRequest{Plan: "gate", Tenant: "t", Tier: &mt, RunID: idOn(e, 0, &m)})
+		stopped <- result{r, err}
+	}()
+	waitFor(t, func() bool { return e.Stats().AdmissionQueued == 2 })
+	broken.Store(true)
+	if _, err := e.ApplySignal(context.Background(), waiting, SignalRequest{Name: "go", ID: "s1", Payload: json.RawMessage(`1`)}); !errors.Is(err, ErrLaneFailed) {
+		t.Fatalf("the signal that finds the log failed: %v", err)
+	}
+	if r := <-healthy; r.err != nil {
+		t.Fatalf("the healthy start: %v", r.err)
+	}
+	select {
+	case r := <-stopped:
+		if !errors.Is(r.err, ErrNotAccepted) || !errors.Is(r.err, ErrLaneFailed) {
+			t.Fatalf("the start queued for the stopped lane: %+v %v, want ErrNotAccepted and ErrLaneFailed", r.r, r.err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the start queued for the stopped lane was left waiting")
+	}
+	if q := e.Stats().AdmissionQueued; q != 0 {
+		t.Fatalf("%d starts left in the admission queue", q)
+	}
+}
+
+// A run of a stopped lane submitted again with its id and another tier is
+// answered by its own lane, at once, not queued for admission (ADR 0093).
+func TestResubmitWithAnotherTierIsAnsweredByTheRunsLane(t *testing.T) {
+	var broken atomic.Bool
+	e := laneEngine(t, &broken, sched.AdmissionConfig{MaxActive: 1, MaxQueued: 4})
+	defer e.Close()
+	mt, nt := TierMemory, TierNone
+	n := 0
+	waiting := idOn(e, 0, &n)
+	if _, err := submit(e, SubmitRequest{Plan: "gate", Tenant: "t", Tier: &mt, RunID: waiting}); err != nil {
+		t.Fatal(err)
+	}
+	broken.Store(true)
+	if _, err := e.ApplySignal(context.Background(), waiting, SignalRequest{Name: "go", ID: "s1", Payload: json.RawMessage(`1`)}); !errors.Is(err, ErrLaneFailed) {
+		t.Fatalf("the signal that finds the log failed: %v", err)
+	}
+	if _, err := submit(e, SubmitRequest{Plan: "gate", Tenant: "t", Tier: &mt, RunID: idOn(e, 1, &n)}); err != nil {
+		t.Fatal(err) // the healthy shard takes the only slot
+	}
+	// A deadline only so that a regression fails instead of hanging.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	r, err := e.Submit(ctx, SubmitRequest{Plan: "gate", Tenant: "t", Tier: &nt, RunID: waiting})
+	if err != nil || !r.Existing {
+		t.Fatalf("the stopped lane's run submitted again with another tier: %+v %v, want existing", r, err)
+	}
+}
+
+// A claim of a stopped lane's workflow by its id says why it fails,
+// rather than answering "nothing to claim" (ADR 0093).
+func TestClaimOfAStoppedLanesWorkflowFails(t *testing.T) {
+	var broken atomic.Bool
+	e := laneEngine(t, &broken, sched.AdmissionConfig{})
+	defer e.Close()
+	mustPlan(t, e, workflowPlan)
+	mt := TierMemory
+	n := 0
+	wf := idOn(e, 0, &n)
+	if _, err := submit(e, SubmitRequest{Plan: "kairo.workflow", RunID: wf, Tier: &mt, Input: json.RawMessage(`{"workflow":"orders","version":"1"}`), Drive: true}); err != nil {
+		t.Fatal(err)
+	}
+	broken.Store(true)
+	if _, err := e.Submit(context.Background(), SubmitRequest{Plan: "gate", Tenant: "t", Tier: &mt, RunID: idOn(e, 0, &n)}); !errors.Is(err, ErrLaneFailed) {
+		t.Fatalf("the start that finds the log failed: %v", err)
+	}
+	if _, ok, err := e.ClaimWorkflow(context.Background(), wf, "driver", time.Minute); ok || !errors.Is(err, ErrLaneFailed) {
+		t.Fatalf("claiming the stopped lane's workflow: ok=%v %v, want ErrLaneFailed", ok, err)
+	}
+}

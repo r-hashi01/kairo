@@ -61,6 +61,8 @@ func (s *shard) stopLane(t Tier, l *shardLog) {
 	}
 	l.frozen.Store(int64(n))
 	l.stopped.Store(true)
+	close(l.stopCh)   // starts waiting for admission answer now
+	s.e.notifyDrive() // claims waiting for its workflows answer now
 	s.e.measure(metrics.Measurement{Name: metrics.LaneStopped, Kind: metrics.Gauge, Unit: "{run}", Value: float64(n),
 		Labels: metrics.Labels{Shard: strconv.Itoa(s.id), Tier: t.String()}})
 	// Taken before the failure and waiting for durability: unknown.
@@ -109,36 +111,48 @@ func (e *Engine) laneStopped(shard *shard, t Tier) bool {
 	return l != nil && l.stopped.Load()
 }
 
-// answerOnStoppedLane answers a start on a stopped lane without admission:
-// for a run the lane holds, as it stands; else refused (ADR 0093).
-func (e *Engine) answerOnStoppedLane(ctx context.Context, s *shard, id, parent string, generated bool) (SubmitResult, error) {
+// answerOnStoppedLane answers a start on shard s, a lane of which stopped,
+// without admission (ADR 0093). A run the shard holds is answered for by
+// its own lane: as it stands if that lane stopped. A new run is refused if
+// it was to go to a stopped lane. proceed: neither; start as usual.
+func (e *Engine) answerOnStoppedLane(ctx context.Context, s *shard, id, parent string, tier Tier, generated bool) (res SubmitResult, err error, proceed bool) {
 	if generated {
-		return SubmitResult{}, errLaneRefused
+		if e.laneStopped(s, tier) {
+			return SubmitResult{}, errLaneRefused, false
+		}
+		return SubmitResult{}, nil, true
 	}
 	reply := make(chan startReply, 1)
-	s.inbox.Push(msg{kind: mLaneStart, runID: id, child: parent, startReply: reply})
+	s.inbox.Push(msg{kind: mLaneStart, runID: id, child: parent, tier: tier, startReply: reply})
 	select {
 	case r := <-reply:
 		switch {
+		case r.proceed:
+			return SubmitResult{}, nil, true
 		case r.err != nil && errors.Is(r.err, ErrUnconfirmed):
-			return SubmitResult{RunID: id}, r.err
+			return SubmitResult{RunID: id}, r.err, false
 		case r.err != nil:
-			return SubmitResult{}, r.err
+			return SubmitResult{}, r.err, false
 		}
-		return SubmitResult{RunID: id, Existing: true}, nil
+		return SubmitResult{RunID: id, Existing: true}, nil, false
 	case <-ctx.Done():
-		return SubmitResult{}, ctx.Err()
+		return SubmitResult{}, ctx.Err(), false
 	case <-e.stopped:
-		return SubmitResult{}, e.closedErr()
+		return SubmitResult{}, e.closedErr(), false
 	}
 }
 
-// laneStart answers m (mLaneStart) for the run with its id, if s has it.
+// laneStart answers m (mLaneStart): for the run with its id, by that run's
+// lane; for a new run, by the lane it was to go to.
 func (s *shard) laneStart(m *msg) {
 	r := s.runs[m.runID]
 	switch {
-	case r == nil:
+	case r == nil && s.logs[m.tier] != nil && s.logs[m.tier].stopped.Load():
 		m.startReply <- startReply{err: errLaneRefused}
+	case r != nil && !s.laneRefuses(r) && r.started && (m.child == "" || m.child == r.parent):
+		m.startReply <- startReply{existing: true} // its lane goes on
+	case r == nil || !s.laneRefuses(r):
+		m.startReply <- startReply{proceed: true}
 	case m.child != "" && m.child != r.parent:
 		m.startReply <- startReply{err: ErrParentUnavailable}
 	case !r.started:
@@ -146,6 +160,24 @@ func (s *shard) laneStart(m *msg) {
 	default:
 		m.startReply <- startReply{existing: true}
 	}
+}
+
+// anyLaneStopped: a lane of s stopped. Safe from any goroutine.
+func (s *shard) anyLaneStopped() bool {
+	for _, l := range s.logs {
+		if l != nil && l.stopped.Load() {
+			return true
+		}
+	}
+	return false
+}
+
+// laneStop is closed when lane t of s stops; nil if s has no such log.
+func (s *shard) laneStop(t Tier) <-chan struct{} {
+	if l := s.logs[t]; l != nil {
+		return l.stopCh
+	}
+	return nil
 }
 
 func (e *Engine) failedLanes() []LaneStat {
