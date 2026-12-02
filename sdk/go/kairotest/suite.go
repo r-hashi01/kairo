@@ -403,9 +403,19 @@ func testUnreachedChildIsCancelled(t *testing.T, open Opener) {
 
 func waitUntil(t *testing.T, cond func() bool) {
 	t.Helper()
+	waitUntilOr(t, cond, nil)
+}
+
+// waitUntilOr is waitUntil that, if the condition is not reached, says
+// what state things were in (state, when not nil).
+func waitUntilOr(t *testing.T, cond func() bool, state func() string) {
+	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for !cond() {
 		if time.Now().After(deadline) {
+			if state != nil {
+				t.Fatalf("condition not reached: %s", state())
+			}
 			t.Fatal("condition not reached")
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -2506,13 +2516,32 @@ func testSettingsChangeUnderACall(t *testing.T, open Opener) {
 func testEffectIsNotWeakened(t *testing.T, open Opener) {
 	var mu sync.Mutex
 	var stuck []string
+	// What each process observed of w-1 and its calls, for a failure to
+	// say how far it got (issue 89): in order, a repeat of the last one
+	// counted instead of listed.
+	var seen []string
+	var repeats []int
 	start := func(mode kairo.Mode, effect kairo.Effect) *kairo.Kairo {
+		process := "wait"
+		if mode == kairo.Suspend {
+			process = "suspend"
+		}
 		k, err := kairo.Open(context.Background(), kairo.Options{Store: open(), Mode: mode, Lease: 100 * time.Millisecond,
 			Observe: func(o kairo.Observation) {
+				mu.Lock()
+				defer mu.Unlock()
 				if o.Kind == kairo.ObsRunStuck {
-					mu.Lock()
 					stuck = append(stuck, o.Error)
-					mu.Unlock()
+				}
+				if strings.HasPrefix(o.RunID, "w-1") {
+					what := fmt.Sprintf("%s %s %s %s", process, o.Kind, o.RunID, o.Error)
+					switch {
+					case len(seen) > 0 && strings.HasSuffix(seen[len(seen)-1], " "+what):
+						repeats[len(repeats)-1]++
+					case len(seen) < 50:
+						seen = append(seen, o.At.Format("15:04:05.000")+" "+what)
+						repeats = append(repeats, 0)
+					}
 				}
 			}})
 		if err != nil {
@@ -2573,12 +2602,33 @@ func testEffectIsNotWeakened(t *testing.T, open Opener) {
 	}
 	// Ticks, as a scheduler's, until pay's expired lease has been seen to
 	// be stuck and nap's timer has fired and nap has finished.
-	waitUntil(t, func() bool {
+	ticks := 0
+	waitUntilOr(t, func() bool {
+		ticks++
 		if _, _, err := k.Tick(context.Background()); err != nil {
 			t.Fatalf("tick: %v", err)
 		}
 		r, err := k.Get(context.Background(), "nap-1")
 		return err == nil && r.Finished() && weakened()
+	}, func() string {
+		run := func(id string) string {
+			r, err := k.Get(context.Background(), id)
+			return fmt.Sprintf("%s: %s %q (err %v)", id, r.Status, r.Error, err)
+		}
+		runs := strings.Join([]string{run("nap-1"), run("w-1"), run(call)}, "\n")
+		mu.Lock()
+		defer mu.Unlock()
+		var b strings.Builder
+		fmt.Fprintf(&b, "after %d ticks, weakened seen: %v, %d stuck observations\n%s\nobserved of w-1 and its calls:",
+			ticks, slices.ContainsFunc(stuck, func(e string) bool { return strings.Contains(e, kairo.ErrEffectWeakened.Error()) }),
+			len(stuck), runs)
+		for i, s := range seen {
+			fmt.Fprintf(&b, "\n%s", s)
+			if repeats[i] > 0 {
+				fmt.Fprintf(&b, " (and %d more times)", repeats[i])
+			}
+		}
+		return b.String()
 	})
 	if out, err := kairo.Run[string](context.Background(), k, "nap", nil, kairo.WithID("nap-1")); err != nil || out != "rested" {
 		t.Fatalf("the other run did not go on: %q %v", out, err)
