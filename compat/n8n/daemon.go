@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/r-hashi01/kairo/core"
 	"github.com/r-hashi01/kairo/engine"
 	"github.com/r-hashi01/kairo/ir"
 )
@@ -50,7 +51,11 @@ type Daemon struct {
 
 // runInfo is what translating an execution's traces needs.
 type runInfo struct {
-	exec     *Execution
+	exec *Execution
+	// gen is the generation of the engine's run (ADR 0092): a notice that
+	// another generation with this id was abandoned is not this
+	// execution's end (ADR 0094).
+	gen      string
 	plan     *ir.Plan
 	names    map[string]string // node id -> node name
 	last     *Step             // the step that settled last
@@ -506,6 +511,9 @@ func (d *Daemon) read(ctx context.Context, entries []engine.FeedEntry) (*batch, 
 		if ri == nil {
 			continue
 		}
+		if en.Trace.Kind == core.TrRunAbandoned && en.Generation != ri.gen {
+			continue // another run with this id was abandoned (ADR 0094)
+		}
 		evs, end := d.translate(ri, en.Trace, &b.w)
 		b.events = append(b.events, evs...)
 		if end != nil {
@@ -596,7 +604,7 @@ func (d *Daemon) run(ctx context.Context, id string) (*runInfo, error) {
 			trigger = n.ID
 		}
 	}
-	ri = &runInfo{exec: x, plan: plan, names: names, trigger: trigger}
+	ri = &runInfo{exec: x, gen: info.Generation, plan: plan, names: names, trigger: trigger}
 	if x.Status != "queued" {
 		// Its traces were read before a restart: what the earlier ones
 		// told is in the records (ADR 0042, 0045). A new execution has no

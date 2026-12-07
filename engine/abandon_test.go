@@ -40,9 +40,14 @@ func abandonEngine(t *testing.T, st *sharedStorage, feeds []string, abandon ...A
 // record is retired and whose snapshot is gone: its state is lost.
 func plantLost(t *testing.T, st *sharedStorage, id, parent string, tier Tier, g runGen) {
 	t.Helper()
+	plantLostIn(t, st, 0, id, parent, tier, g)
+}
+
+func plantLostIn(t *testing.T, st *sharedStorage, shard int, id, parent string, tier Tier, g runGen) {
+	t.Helper()
 	p := planOf(t, gatePlan)
 	m := &startMeta{RunID: id, Parent: parent, Plan: "gate", PlanHash: p.Hash, Tenant: "t", Tier: tier, Gen: g}
-	if err := st.sink(fmt.Sprintf("%s-0", tier)).Append(wal.Frame(nil, encodeCheckpoint(nil, m, 1))); err != nil {
+	if err := st.sink(fmt.Sprintf("%s-%d", tier, shard)).Append(wal.Frame(nil, encodeCheckpoint(nil, m, 1))); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.blobs.Put(runGroup(id, g)+"/b", []byte("kept")); err != nil {
@@ -54,11 +59,16 @@ func plantLost(t *testing.T, st *sharedStorage, id, parent string, tier Tier, g 
 // and waits for its signal.
 func plantWaiting(t *testing.T, st *sharedStorage, id string, tier Tier, g runGen) {
 	t.Helper()
+	plantWaitingIn(t, st, 0, id, tier, g)
+}
+
+func plantWaitingIn(t *testing.T, st *sharedStorage, shard int, id string, tier Tier, g runGen) {
+	t.Helper()
 	p := planOf(t, gatePlan)
 	m := &startMeta{RunID: id, Plan: "gate", PlanHash: p.Hash, Tenant: "t", Tier: tier, Gen: g}
 	b := wal.Frame(nil, encodeStart(nil, m))
 	b = wal.Frame(b, encodeEvent(nil, id, &core.Event{Kind: core.EvStart, At: 1, Data: json.RawMessage(`{}`)}))
-	if err := st.sink(fmt.Sprintf("%s-0", tier)).Append(b); err != nil {
+	if err := st.sink(fmt.Sprintf("%s-%d", tier, shard)).Append(b); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -229,7 +239,7 @@ func TestAbandoningAGenerationLeavesTheOther(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ri, err := e.Get(context.Background(), "x"); err != nil || ri.Status != "running" || len(ri.Waits) != 1 || ri.ErrorCode != "" || ri.gen != keep {
+	if ri, err := e.Get(context.Background(), "x"); err != nil || ri.Status != "running" || len(ri.Waits) != 1 || ri.ErrorCode != "" || ri.Generation != keep.String() {
 		t.Fatalf("Get: %+v %v, want the kept generation waiting", ri, err)
 	}
 	e.Signal("x", "go", json.RawMessage(`1`))
@@ -283,8 +293,13 @@ func TestAbandonARunWhoseSnapshotWasPutBack(t *testing.T) {
 // finished just now, without a marker.
 func plantFinished(t *testing.T, st *sharedStorage, id string, tier Tier, g runGen) {
 	t.Helper()
+	plantFinishedAt(t, st, id, tier, g, time.Now())
+}
+
+func plantFinishedAt(t *testing.T, st *sharedStorage, id string, tier Tier, g runGen, at time.Time) {
+	t.Helper()
 	plantWaiting(t, st, id, tier, g)
-	b := wal.Frame(nil, encodeEvent(nil, id, &core.Event{Kind: core.EvSignal, At: time.Now().UnixMilli(), Name: "go", Data: json.RawMessage(`1`)}))
+	b := wal.Frame(nil, encodeEvent(nil, id, &core.Event{Kind: core.EvSignal, At: at.UnixMilli(), Name: "go", Data: json.RawMessage(`1`)}))
 	if err := st.sink(fmt.Sprintf("%s-0", tier)).Append(b); err != nil {
 		t.Fatal(err)
 	}
@@ -360,6 +375,315 @@ func TestAbandonChecksEveryNameFirst(t *testing.T) {
 	}
 }
 
+// Every shard's names are checked before any shard logs an abandonment.
+func TestAbandonChecksEveryShardFirst(t *testing.T) {
+	st := newSharedStorage()
+	probe := newEngine(t, Config{Shards: 2})
+	ids := map[int]string{}
+	for i := 0; len(ids) < 2; i++ {
+		id := fmt.Sprintf("r%d", i)
+		if _, ok := ids[probe.shardFor(id).id]; !ok {
+			ids[probe.shardFor(id).id] = id
+		}
+	}
+	probe.Close()
+	lost, ok := ids[0], ids[1]
+	plantLostIn(t, st, 0, lost, "", TierFile, runGen{1})
+	plantWaitingIn(t, st, 1, ok, TierFile, runGen{2})
+	c := st.config()
+	c.Shards = 2
+	c.Abandon = []AbandonRun{{RunID: lost, Tier: TierFile, Generation: runGen{1}.String()}, {RunID: ok, Tier: TierFile, Generation: runGen{2}.String()}}
+	e := newEngine(t, c)
+	mustPlan(t, e, gatePlan)
+	err := e.Start()
+	e.Close()
+	if !errors.Is(err, errAbandonNotStuck) {
+		t.Fatalf("Start: %v, want errAbandonNotStuck", err)
+	}
+	if n := abandonRecords(t, st.sink("file-0"), lost); n != 0 {
+		t.Fatalf("%d abandonment records in shard 0 after shard 1 refused its name", n)
+	}
+}
+
+// Finished generations whose markers would have expired do not stop
+// Start: neither may be abandoned.
+func TestAbandonNotExpiredFinishedGenerations(t *testing.T) {
+	st := newSharedStorage()
+	old := time.Now().Add(-48 * time.Hour)
+	plantFinishedAt(t, st, "x", TierReplicated, runGen{1}, old)
+	plantFinishedAt(t, st, "x", TierFile, runGen{2}, old)
+	e, err := abandonEngine(t, st, nil)
+	if err != nil {
+		t.Fatalf("Start without a name: %v", err)
+	}
+	e.Close()
+	if _, err := abandonEngine(t, st, nil, AbandonRun{RunID: "x", Tier: TierFile, Generation: runGen{2}.String()}); !errors.Is(err, errAbandonNotStuck) {
+		t.Fatalf("Start naming one: %v, want errAbandonNotStuck", err)
+	}
+	if n := abandonRecords(t, st.sink("file-0"), "x"); n != 0 {
+		t.Fatalf("%d abandonment records", n)
+	}
+}
+
+// An abandoned run's records are kept: they say which generation its kept
+// snapshot and blobs belong to (ADR 0094, decision 6). It holds back no other run of its id: once
+// its answer expired, the id starts a new run, which answers after a
+// restart.
+func TestAbandonedRecordsAreKeptAndHoldNothingBack(t *testing.T) {
+	st := newSharedStorage()
+	plantLost(t, st, "x", "", TierFile, runGen{1})
+	name := AbandonRun{RunID: "x", Tier: TierFile, Generation: runGen{1}.String()}
+	start := func(abandon ...AbandonRun) *Engine {
+		c := st.config()
+		c.CompactEvery, c.Abandon = 8, abandon
+		e := newEngine(t, c)
+		mustPlan(t, e, gatePlan)
+		if err := e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	e := start(name)
+	ft := TierFile
+	run := func(id string) {
+		t.Helper()
+		if _, err := submit(e, SubmitRequest{Plan: "gate", Tenant: "t", Tier: &ft, RunID: id}); err != nil {
+			t.Fatal(err)
+		}
+		e.Signal(id, "go", json.RawMessage(`1`))
+		if ri := wait(t, e, id); ri.Status != "completed" {
+			t.Fatalf("%s: %+v", id, ri)
+		}
+	}
+	// Enough growth for many compaction checks: without its records kept,
+	// the abandoned run, in no run's way, would be retired first.
+	for i := range 100 {
+		run(fmt.Sprintf("o%d", i))
+	}
+	if n := recordsOf(t, st.sink("file-0"), "x"); n == 0 || abandonRecords(t, st.sink("file-0"), "x") != 1 {
+		t.Fatalf("the abandoned run's records were retired (%d left)", n)
+	}
+	e.Close()
+
+	st.skew.Store(int64(25 * time.Hour)) // past its answer's TTL
+	e = start()
+	r, err := e.Submit(context.Background(), SubmitRequest{Plan: "gate", Tenant: "t", Tier: &ft, RunID: "x"})
+	if err != nil || r.Existing {
+		t.Fatalf("the id after its TTL: %+v %v", r, err)
+	}
+	e.Signal("x", "go", json.RawMessage(`1`))
+	later := wait(t, e, "x")
+	if later.Status != "completed" || later.ErrorCode != "" {
+		t.Fatalf("the later run: %+v", later)
+	}
+	waitFor(t, func() bool { en, ok := e.marker("x"); return ok && en.run == later.gen })
+	e.Close()
+	e = start()
+	defer e.Close()
+	if ri, err := e.Get(context.Background(), "x"); err != nil || ri.Status != "completed" || ri.ErrorCode != "" || ri.Generation != later.Generation {
+		t.Fatalf("after a restart: %+v %v, want the later run", ri, err)
+	}
+}
+
+// Where generations cannot be told apart, a name that leaves one that
+// still stops Start is refused, before anything is logged; naming the one
+// not to save recovers the other.
+func TestAbandonRefusesANameThatSavesTheWrongGeneration(t *testing.T) {
+	st := newSharedStorage()
+	lost, fin := runGen{2}, runGen{1}
+	plantLost(t, st, "x", "", TierFile, lost)
+	plantFinished(t, st, "x", TierReplicated, fin)
+	if _, err := abandonEngine(t, st, nil); !errors.Is(err, errGenerationAmbiguous) {
+		t.Fatalf("Start: %v, want errGenerationAmbiguous", err)
+	}
+	if _, err := abandonEngine(t, st, nil, AbandonRun{RunID: "x", Tier: TierReplicated, Generation: fin.String()}); !errors.Is(err, errAbandonNotStuck) || !errors.Is(err, errRunStateLost) {
+		t.Fatalf("naming the finished one: %v, want errAbandonNotStuck and the lost one's errRunStateLost", err)
+	}
+	if n := abandonRecords(t, st.sink("replicated-0"), "x"); n != 0 {
+		t.Fatalf("%d abandonment records after the refused start", n)
+	}
+	e, err := abandonEngine(t, st, nil, AbandonRun{RunID: "x", Tier: TierFile, Generation: lost.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if ri, err := e.Get(context.Background(), "x"); err != nil || ri.Status != "completed" || ri.ErrorCode != "" || ri.Generation != fin.String() {
+		t.Fatalf("Get: %+v %v, want the finished generation", ri, err)
+	}
+}
+
+// A run without a generation predates every run with one (ADR 0092):
+// abandoning it, unfinished, leaves the later finished one to answer.
+func TestAbandonedLegacyRunIsNeverTheCurrentOne(t *testing.T) {
+	st := newSharedStorage()
+	g := runGen{1}
+	plantWaiting(t, st, "x", TierFile, runGen{})
+	plantFinished(t, st, "x", TierReplicated, g)
+	if _, err := abandonEngine(t, st, nil); !errors.Is(err, errGenerationAmbiguous) {
+		t.Fatalf("Start: %v, want errGenerationAmbiguous", err)
+	}
+	e, err := abandonEngine(t, st, nil, AbandonRun{RunID: "x", Tier: TierFile, Generation: "legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if ri, err := e.Get(context.Background(), "x"); err != nil || ri.Status != "completed" || ri.ErrorCode != "" || ri.Generation != g.String() {
+		t.Fatalf("Get: %+v %v, want the later generation's result", ri, err)
+	}
+}
+
+// Once the abandoned run's answer expired, the id may have been reused in
+// another tier: a later run found finished without its marker (a crash)
+// gets it, and answers (ADR 0094, decision 4).
+func TestAbandonedRunDoesNotHideALaterRun(t *testing.T) {
+	st := newSharedStorage()
+	p := planOf(t, gatePlan)
+	a, b := runGen{1}, runGen{2}
+	m := &startMeta{RunID: "x", Plan: "gate", PlanHash: p.Hash, Tenant: "t", Tier: TierFile, Gen: a}
+	if err := st.sink("file-0").Append(wal.Frame(nil, encodeCheckpoint(nil, m, 5))); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.snaps.Put(snapKey("x", a), encodeSnapshot(1, core.NewState("x"))); err != nil {
+		t.Fatal(err)
+	}
+	e, err := abandonEngine(t, st, nil, AbandonRun{RunID: "x", Tier: TierFile, Generation: a.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	st.skew.Store(int64(25 * time.Hour))
+	plantFinishedAt(t, st, "x", TierReplicated, b, time.Now().Add(25*time.Hour))
+	e, err = abandonEngine(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if ri, err := e.Get(context.Background(), "x"); err != nil || ri.Status != "completed" || ri.Generation != b.String() {
+		t.Fatalf("Get: %+v %v, want the later run", ri, err)
+	}
+}
+
+// Finished runs of the memory tier get no marker: they do not make the
+// file tier's finished run ambiguous.
+func TestAbandonNotForAMemoryTierRun(t *testing.T) {
+	st := newSharedStorage()
+	plantFinished(t, st, "x", TierMemory, runGen{1})
+	plantFinished(t, st, "x", TierFile, runGen{2})
+	c := st.config()
+	c.Sinks = func(tt Tier, shard int) (wal.Sink, error) { return st.sink(fmt.Sprintf("%s-%d", tt, shard)), nil }
+	c.Abandon = []AbandonRun{{RunID: "x", Tier: TierFile, Generation: runGen{2}.String()}}
+	e := newEngine(t, c)
+	mustPlan(t, e, gatePlan)
+	err := e.Start()
+	e.Close()
+	if !errors.Is(err, errAbandonNotStuck) {
+		t.Fatalf("Start: %v, want errAbandonNotStuck", err)
+	}
+}
+
+// The notice comes after the traces produced again for other runs: a
+// subscriber acknowledging each entry as it reads it skips none of them.
+func TestAbandonNoticeComesAfterOtherRunsTraces(t *testing.T) {
+	st := newSharedStorage()
+	feeds := []string{"f"}
+	e1, err := abandonEngine(t, st, feeds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := e1.Subscribe("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := submit(e1, SubmitRequest{Plan: "gate", Tenant: "t", Tier: tierPtr(TierFile), RunID: "before"}); err != nil {
+		t.Fatal(err)
+	}
+	ackAll(t, f, "before", 1)
+	e1.Close()
+	plantLost(t, st, "x", "", TierFile, runGen{1}) // x before y in the order recovery finds them
+	plantWaiting(t, st, "y", TierFile, runGen{2})
+	e2, err := abandonEngine(t, st, feeds, AbandonRun{RunID: "x", Tier: TierFile, Generation: runGen{1}.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	f2, err := e2.Subscribe("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ys int
+	for {
+		es, err := f2.Next(context.Background(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		en := es[0]
+		if err := f2.Ack(en.Cursor); err != nil {
+			t.Fatal(err)
+		}
+		if en.RunID == "y" {
+			ys++
+		}
+		if en.RunID == "x" {
+			break
+		}
+	}
+	if ys == 0 {
+		t.Fatal("y's traces produced again were skipped behind the notice")
+	}
+}
+
+// A run abandoned with a marker of its own keeps its result: Get and the
+// feed's notice say it, not failed (ADR 0094, decision 4).
+func TestAbandonedRunWithItsMarkerKeepsItsResult(t *testing.T) {
+	st := newSharedStorage()
+	feeds := []string{"f"}
+	e1, err := abandonEngine(t, st, feeds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := e1.Subscribe("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := submit(e1, SubmitRequest{Plan: "gate", Tenant: "t", Tier: tierPtr(TierFile), RunID: "before"}); err != nil {
+		t.Fatal(err)
+	}
+	ackAll(t, f, "before", 1)
+	e1.Close()
+	g := runGen{1}
+	plantLost(t, st, "x", "", TierFile, g)
+	m := marker{runID: "x", at: time.Now().UnixMilli(), status: "completed", run: g, known: true, creationOrder: 1}
+	if err := st.sink("done-0").Append(wal.Frame(nil, encodeMarker(nil, m))); err != nil {
+		t.Fatal(err)
+	}
+	e2, err := abandonEngine(t, st, feeds, AbandonRun{RunID: "x", Tier: TierFile, Generation: g.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	if ri, err := e2.Get(context.Background(), "x"); err != nil || ri.Status != "completed" || ri.ErrorCode != "" {
+		t.Fatalf("Get: %+v %v, want its marker's result", ri, err)
+	}
+	f2, err := e2.Subscribe("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		es, err := f2.Next(context.Background(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, en := range es {
+			if en.RunID == "x" {
+				if en.Trace.Kind != core.TrRunAbandoned || en.Trace.Status != "completed" {
+					t.Fatalf("the notice: %+v", en.Trace)
+				}
+				return
+			}
+		}
+	}
+}
+
 // An earlier generation that recovery leaves as it is does not stop Start:
 // it is not abandoned.
 func TestAbandonNotAnEarlierGeneration(t *testing.T) {
@@ -407,7 +731,8 @@ func TestAbandonNoticeUntilAcknowledged(t *testing.T) {
 			}
 			for _, en := range es {
 				if en.RunID == "x" {
-					if tr := en.Trace; tr == nil || tr.Kind != core.TrRunAbandoned || tr.Status != "failed" || tr.ErrType != ErrorCodeRunAbandoned {
+					if tr := en.Trace; tr == nil || tr.Kind != core.TrRunAbandoned || tr.Status != "failed" || tr.ErrType != ErrorCodeRunAbandoned ||
+						en.Generation != (runGen{1}).String() {
 						t.Fatalf("the notice: %+v", en)
 					}
 					return f, en

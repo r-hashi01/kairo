@@ -37,6 +37,10 @@ type fentry struct {
 	cur   engine.Cursor
 	acked bool
 	sent  bool // a chunk sent to its holder: never sent again
+	// skip: a notice that another run with this id was abandoned (ADR
+	// 0094). It is not sent (Dify would end the run it knows by the id),
+	// and counts as acknowledged.
+	skip bool
 }
 
 type partition struct {
@@ -126,10 +130,18 @@ func (f *feed) add(ctx context.Context, en engine.FeedEntry) {
 			f.d.mu.Unlock()
 		}
 	}
+	skip := false
+	if en.Trace != nil && en.Trace.Kind == core.TrRunAbandoned {
+		// Only the run that answers for the id ends here: the notice of
+		// another generation does not end it.
+		if ri, err := f.d.E.Get(ctx, en.RunID); err == nil && ri.Generation != en.Generation {
+			skip = true
+		}
+	}
 	ev := f.d.event(plan, en)
 	ev.Run = en.RunID
 	ev.Partition = en.Cursor.Shard
-	e := &fentry{ev: ev, cur: en.Cursor, acked: en.Cursor.LSN == 0}
+	e := &fentry{ev: ev, cur: en.Cursor, acked: en.Cursor.LSN == 0 || skip, skip: skip}
 	if en.Cursor.LSN > 0 {
 		e.ev.ID = entryID(en.Cursor)
 	}
@@ -164,7 +176,7 @@ func (f *feed) trim(p *partition) {
 			k := [2]int{e.cur.Shard, int(e.cur.Tier)}
 			f.pending[k] = e.cur
 		}
-		if e.ev.Kind == "run_end" || e.ev.Kind == "run_abandoned" {
+		if e.ev.Kind == "run_end" || (e.ev.Kind == "run_abandoned" && !e.skip) {
 			delete(p.plans, e.ev.Run)
 		}
 		if e.cur.LSN == 0 {
@@ -357,6 +369,9 @@ func (f *feed) next(c *conn, limit int) []Event {
 		i := max(c.parts[pid], p.base)
 		for ; i < p.base+len(p.entries) && len(out) < limit; i++ {
 			e := p.entries[i-p.base]
+			if e.skip {
+				continue
+			}
 			if e.cur.LSN == 0 {
 				if e.sent {
 					continue // sent to an earlier holder

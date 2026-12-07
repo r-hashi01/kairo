@@ -122,14 +122,31 @@ func (s *shard) pickNamed(id string, cands []*recovered, names []AbandonRun) ([]
 	// recovery would restore, and cannot, may be: an earlier generation
 	// left as it is does not stop Start.
 	xs, err := s.resolveGenerations(id, live)
-	ambiguous := errors.Is(err, errGenerationAmbiguous) || s.unmarkedFinished(id, xs)
+	ambiguous := errors.Is(err, errGenerationAmbiguous)
 	if err != nil && !ambiguous {
 		return nil, err
 	}
-	for _, x := range pick {
-		if ambiguous {
-			continue
+	if !ambiguous {
+		if ambiguous, err = s.unmarkedFinished(id, xs); err != nil {
+			return nil, err
 		}
+	}
+	if ambiguous {
+		// What recovery does with the generations not named must not stop
+		// it: a name that saves the wrong one is refused before anything is
+		// logged.
+		var rest []*recovered
+		for _, x := range live {
+			if !slices.Contains(pick, x) {
+				rest = append(rest, x)
+			}
+		}
+		if err := s.wouldRecover(id, rest); err != nil {
+			return nil, fmt.Errorf("run %s: %w: the generations not named would still stop Start: %w", id, errAbandonNotStuck, err)
+		}
+		return pick, nil
+	}
+	for _, x := range pick {
 		if !slices.Contains(xs, x) {
 			return nil, fmt.Errorf("run %s: %w: an earlier generation, left as it is", x.name(id), errAbandonNotStuck)
 		}
@@ -143,27 +160,58 @@ func (s *shard) pickNamed(id string, cands []*recovered, names []AbandonRun) ([]
 	return pick, nil
 }
 
-// unmarkedFinished: xs, what resolveGenerations returns, are several
-// finished generations of id none of which a marker names. Recovery stops
-// for them unless all but one are cleaned up or expired; which of them
-// answers for id cannot be told (ADR 0092), so any of them may be
-// abandoned.
-func (s *shard) unmarkedFinished(id string, xs []*recovered) bool {
+// wouldRecover says why recovery would stop on xs, the runs of id left: an
+// ambiguity, a run whose state cannot be restored, or several finished
+// ones without a marker. nil if it would not.
+func (s *shard) wouldRecover(id string, xs []*recovered) error {
+	ys, err := s.resolveGenerations(id, xs)
+	if err != nil {
+		return err
+	}
+	for _, y := range ys {
+		if err := s.stateErr(id, y); err != nil {
+			return err
+		}
+	}
+	amb, err := s.unmarkedFinished(id, ys)
+	if err != nil {
+		return err
+	}
+	if amb {
+		return fmt.Errorf("run %s: %w: several finished generations have no marker", id, errGenerationAmbiguous)
+	}
+	return nil
+}
+
+// unmarkedFinished: of xs, the runs of id recovery handles, more than one
+// finished and would get a marker of its own now, as recovery decides
+// (markerOwners, markerDue): which of them answers for id cannot be told,
+// and recovery stops (ADR 0092). Expired ones, cleaned-up ones and those
+// whose marker is there do not count.
+func (s *shard) unmarkedFinished(id string, xs []*recovered) (bool, error) {
+	d := s.doneLog
+	if d == nil || len(xs) < 2 {
+		return false, nil
+	}
+	if en, ok := d.idx.m[id]; ok && en.known {
+		// One run's marker is there: it answers, and only it may write.
+		return false, nil
+	}
+	owners := s.markerOwners(id, xs)
 	n := 0
-	for _, x := range xs {
-		if !x.cleanedUp() {
+	for i, x := range xs {
+		if !owners[i] || x.cleanedUp() || x.tier < TierFile {
+			continue // gets no marker: no state, or none to remember
+		}
+		st, lastAt, err := s.durableState(id, x)
+		if err != nil {
+			return false, err
+		}
+		if _, due := s.markerDue(lastAt); st == genFinished && due {
 			n++
 		}
 	}
-	if n < 2 {
-		return false
-	}
-	if d := s.doneLog; d != nil {
-		if en, ok := d.idx.m[id]; ok && en.known && slices.ContainsFunc(xs, func(x *recovered) bool { return x.meta.Gen == en.run }) {
-			return false
-		}
-	}
-	return true
+	return n > 1, nil
 }
 
 // logAbandon logs the abandonment of x (ADR 0094, decision 3). It runs
@@ -182,15 +230,31 @@ func (s *shard) logAbandon(id string, x *recovered) error {
 	return nil
 }
 
-// abandonedCurrent: of the runs of id, the current one is abandoned. A run
-// starts only once the previous one of its id finished, so a generation
-// that had not finished, or whose state is gone, is the current run, and
-// the finished ones the earlier runs, left as they are (ADR 0092). Several
-// finished generations, one of them abandoned: the others are not earlier.
+// abandonedCurrent: the current run of id is an abandoned one, so the
+// finished live ones xs are earlier runs, left as they are (ADR 0092). A
+// run starts only once the previous one of its id finished, so a
+// generation known not to have finished is the current run. One whose
+// state is gone is not known either way: abandoning it settles an
+// ambiguity, and the generation the operator did not name answers
+// (ADR 0094, decision 2). A marker naming one of xs says it answers.
 func (s *shard) abandonedCurrent(id string, gone, xs []*recovered) bool {
+	d := s.doneLog
+	if d == nil {
+		return false // it answers nothing
+	}
+	if en, ok := d.idx.m[id]; ok && en.known && slices.ContainsFunc(xs, func(x *recovered) bool { return x.meta.Gen == en.run }) {
+		return false
+	}
 	current := false
 	for _, x := range gone {
-		if st, err := s.durableState(id, x); err != nil || st != genFinished {
+		// A run without a generation predates every run with one (ADR
+		// 0092). One whose answer expired no longer holds the id: a later
+		// run may have reused it, and the finished ones are handled as
+		// they would be without it.
+		if x.meta.Gen.legacy() || x.abandonAt < s.markerCut() {
+			continue
+		}
+		if st, _, err := s.durableState(id, x); err == nil && st == genRunning {
 			current = true
 		}
 	}
@@ -198,7 +262,7 @@ func (s *shard) abandonedCurrent(id string, gone, xs []*recovered) bool {
 		return false
 	}
 	for _, x := range xs {
-		if st, err := s.durableState(id, x); err != nil || st != genFinished {
+		if st, _, err := s.durableState(id, x); err != nil || st != genFinished {
 			return false // a run of id is restored: it is the current one
 		}
 	}
@@ -228,16 +292,22 @@ func (s *shard) stateErr(id string, x *recovered) error {
 // Otherwise mark is the marker it gets, failed and abandoned, which keeps
 // the answer for IdempotencyTTL whatever happens to its records.
 //
-// Its records stay until the feed acknowledged its notice, which is
-// produced again from its record until then (decision 5).
-func (s *shard) keepAbandoned(id string, x *recovered, regen uint64, pending []marker) (mark *marker) {
+// Its records stay, so the feed's notice is produced again from its record
+// until the feed acknowledges it (decision 5), and its record says which
+// generation its snapshot and blobs belong to (decision 6). They are not
+// pinned: other runs of id, and new ones, do not wait for them.
+func (s *shard) keepAbandoned(id string, x *recovered, regen uint64, pending []marker) (mark *marker, notice *abandonNotice) {
 	answers := s.runs[id] == nil && !slices.ContainsFunc(pending, func(m marker) bool { return m.runID == id })
+	status := core.StatusFailed.String()
 	if d := s.doneLog; d != nil && answers {
 		en, ok := d.idx.m[id]
 		switch {
 		case ok && en.known:
 			// Its own (recoverMarkers told its parent), or another run's.
 			answers = en.run == x.meta.Gen
+			if answers {
+				status = en.status // its result stays (decision 4)
+			}
 		case ok && en.kept:
 			// Kept before generations: neither returned nor replaced (ADR 0092).
 			answers = false
@@ -261,25 +331,19 @@ func (s *shard) keepAbandoned(id string, x *recovered, regen uint64, pending []m
 		}
 	}
 	if x.abandoned >= regen {
-		s.feedTraces(r, x.abandoned, []core.Trace{{Kind: core.TrRunAbandoned, At: x.abandonAt, Status: core.StatusFailed.String(),
-			ErrType: ErrorCodeRunAbandoned, Err: errRunAbandoned.Error()}})
+		notice = &abandonNotice{r: r, tr: core.Trace{Kind: core.TrRunAbandoned, At: x.abandonAt, Status: status,
+			ErrType: ErrorCodeRunAbandoned, Err: errRunAbandoned.Error()}}
 		r.feedLSN = x.abandoned
 	}
-	s.pin(r)
-	var start func()
-	start = func() {
-		if s.pins[id] != r {
-			r.afterPin = start
-			return
-		}
-		if !s.feedOK(r) {
-			s.waitFeed(r, start)
-			return
-		}
-		// Its records are released, with no cleanup record: nothing says
-		// its state is no longer needed, and its snapshot and blobs stay.
-		s.inbox.Push(msg{kind: mSnapDeleted, run: r})
-	}
-	start()
-	return mark
+	s.abandoned = append(s.abandoned, r)
+	return mark, notice
+}
+
+// abandonNotice is the feed's notice of an abandoned run, produced once
+// recovery handled every run: its record is the last of its run's, so its
+// position is past what the other runs' traces produced again have, and a
+// subscriber acknowledging it does not skip them.
+type abandonNotice struct {
+	r  *run
+	tr core.Trace
 }

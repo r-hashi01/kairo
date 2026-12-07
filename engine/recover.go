@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"log"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/r-hashi01/kairo/blob"
@@ -57,7 +59,24 @@ func (x *recovered) cleanedUp() bool { return x.cleanup != 0 && x.cleanup > x.cp
 // The logs of the tiers are independent: nothing orders a run in one
 // before a run in another (ADR 0092). An id found in several tiers is
 // settled by resolveGenerations.
-func (s *shard) recover() error {
+//
+// Start reads every shard's logs first (loadRecovery), so that every run
+// named to be abandoned is checked before any abandonment is logged (ADR
+// 0094), then restores each shard's runs (recover).
+
+// recovery is what a shard's logs say, read before any shard restores a
+// run or logs an abandonment.
+type recovery struct {
+	order []string
+	cands map[string][]*recovered
+	regen [tierCount]uint64
+	// picks: the runs of each id to abandon now, checked.
+	picks map[string][]*recovered
+}
+
+// loadRecovery reads the shard's logs and done log, and checks the runs
+// named to be abandoned. Nothing is restored, and no log is written.
+func (s *shard) loadRecovery() (*recovery, error) {
 	var order []string
 	seen := map[string]bool{}
 	cands := map[string][]*recovered{}
@@ -118,7 +137,7 @@ func (s *shard) recover() error {
 			return nil
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, id := range order {
 			if x := cur[id]; x != nil {
@@ -134,21 +153,57 @@ func (s *shard) recover() error {
 	s.now = s.e.cfg.Now().UnixMilli()
 	if s.doneLog != nil {
 		if err := s.recoverMarkers(); err != nil {
-			return fmt.Errorf("done log: %w", err)
+			return nil, fmt.Errorf("done log: %w", err)
+		}
+	}
+	rc := &recovery{order: order, cands: cands, picks: map[string][]*recovered{}}
+	// Traces the feed's subscriptions have not acknowledged are produced
+	// again from the events (ADR 0034).
+	for t := range rc.regen {
+		rc.regen[t] = math.MaxUint64
+		if h := s.e.feed; h != nil && Tier(t) >= TierFile {
+			rc.regen[t] = h.regenerateFrom(s.id, Tier(t))
+		}
+	}
+	named := map[string][]AbandonRun{}
+	for _, a := range s.e.cfg.Abandon {
+		if s.e.shardFor(a.RunID) == s {
+			named[a.RunID] = append(named[a.RunID], a)
+		}
+	}
+	for id, ns := range named {
+		if !seen[id] {
+			for _, n := range ns {
+				log.Printf("kairo: shard %d: run %s, named to be abandoned, is not in the logs", s.id, n)
+			}
+		}
+	}
+	for _, id := range order {
+		pick, err := s.pickNamed(id, cands[id], named[id])
+		if err != nil {
+			return nil, err
+		}
+		rc.picks[id] = pick
+	}
+	return rc, nil
+}
+
+// recover logs the abandonments rc checked, then restores the shard's runs.
+func (s *shard) recover(rc *recovery) error {
+	order, cands, regen := rc.order, rc.cands, rc.regen
+	// Abandonments first: their records go to the logs directly, before
+	// restoring any run appends to them (ADR 0094, decision 3).
+	for _, id := range order {
+		for _, x := range rc.picks[id] {
+			if err := s.logAbandon(id, x); err != nil {
+				return err
+			}
 		}
 	}
 	// Runs found finished. Their snapshots and blobs are deleted only after
 	// any missing marker is durable (ADR 0027).
 	var unmarked []marker
-	// Traces the feed's subscriptions have not acknowledged are produced
-	// again from the events (ADR 0034).
-	var regen [tierCount]uint64
-	for t := range regen {
-		regen[t] = math.MaxUint64
-		if h := s.e.feed; h != nil && Tier(t) >= TierFile {
-			regen[t] = h.regenerateFrom(s.id, Tier(t))
-		}
-	}
+	var notices []abandonNotice
 	// markers: x may write or drop its id's marker. With several
 	// generations of an id, only the one the marker names may, or, if it
 	// names none of them, those with a generation (a run without one is
@@ -206,7 +261,7 @@ func (s *shard) recover() error {
 			if le.lsn >= regen[x.tier] {
 				var tr []core.Trace
 				_, tr, _ = core.ApplyTraced(p, st, le.ev, nil, nil)
-				s.feedTraces(&run{id: id, tier: x.tier}, le.lsn, tr)
+				s.feedTraces(&run{id: id, gen: x.meta.Gen, tier: x.tier}, le.lsn, tr)
 				if len(tr) > 0 {
 					feedLast = le.lsn
 				}
@@ -232,14 +287,7 @@ func (s *shard) recover() error {
 				// none: it is not taken as this run's, and this run gets one of
 				// its own.
 				if en, ok := d.idx.m[id]; !ok || !en.known {
-					at := lastAt
-					if at == 0 {
-						at = s.now
-					}
-					// Stamped with the finish time, not the restart: the
-					// TTL runs from when the run finished. An expired one
-					// is not written at all.
-					if at >= s.markerCut() {
+					if at, due := s.markerDue(lastAt); due {
 						m := marker{runID: id, parent: x.meta.Parent, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder,
 							created: startAt, updated: lastAt, at: at, status: st.Status.String(), run: x.meta.Gen, known: true}
 						write := true
@@ -337,37 +385,6 @@ func (s *shard) recover() error {
 		}
 		return nil
 	}
-	named := map[string][]AbandonRun{}
-	for _, a := range s.e.cfg.Abandon {
-		if s.e.shardFor(a.RunID) == s {
-			named[a.RunID] = append(named[a.RunID], a)
-		}
-	}
-	for id, ns := range named {
-		if !seen[id] {
-			for _, n := range ns {
-				log.Printf("kairo: shard %d: run %s, named to be abandoned, is not in the logs", s.id, n)
-			}
-		}
-	}
-	// Abandonments first, once every name is checked: their records go to
-	// the logs directly, before restoring any run appends to them (ADR 0094,
-	// decision 3).
-	picks := map[string][]*recovered{}
-	for _, id := range order {
-		pick, err := s.pickNamed(id, cands[id], named[id])
-		if err != nil {
-			return err
-		}
-		picks[id] = pick
-	}
-	for _, id := range order {
-		for _, x := range picks[id] {
-			if err := s.logAbandon(id, x); err != nil {
-				return err
-			}
-		}
-	}
 	for _, id := range order {
 		var live, gone []*recovered
 		for _, x := range cands[id] {
@@ -389,19 +406,9 @@ func (s *shard) recover() error {
 			log.Printf("kairo: shard %d: run %s: recovering generation %s; earlier generations of this id are left as they are", s.id, id, xs[0].meta.Gen)
 		}
 		marked := len(unmarked)
-		owner := -1
-		if d := s.doneLog; d != nil && len(xs) > 1 {
-			if en, ok := d.idx.m[id]; ok && en.known {
-				for i, x := range xs {
-					if x.meta.Gen == en.run {
-						owner = i
-					}
-				}
-			}
-		}
+		owners := s.markerOwners(id, xs)
 		for i, x := range xs {
-			markers := len(xs) == 1 || i == owner || (owner < 0 && !x.meta.Gen.legacy())
-			if err := one(id, x, markers); err != nil {
+			if err := one(id, x, owners[i]); err != nil {
 				return err
 			}
 		}
@@ -415,10 +422,18 @@ func (s *shard) recover() error {
 			return fmt.Errorf("run %s: %w: several finished generations have no marker (%s)", id, errGenerationAmbiguous, strings.Join(names, ", "))
 		}
 		for _, x := range gone {
-			if m := s.keepAbandoned(id, x, regen[x.tier], unmarked[marked:]); m != nil {
+			m, n := s.keepAbandoned(id, x, regen[x.tier], unmarked[marked:])
+			if m != nil {
 				unmarked = append(unmarked, *m)
 			}
+			if n != nil {
+				notices = append(notices, *n)
+			}
 		}
+	}
+	slices.SortFunc(notices, func(a, b abandonNotice) int { return cmp.Compare(a.r.lastLSN, b.r.lastLSN) })
+	for _, n := range notices {
+		s.feedTraces(n.r, n.r.lastLSN, []core.Trace{n.tr})
 	}
 	if len(unmarked) > 0 {
 		if err := s.writeMarkers(unmarked); err != nil {
@@ -480,4 +495,39 @@ func (x *recovered) stateErr(id string, from uint64, haveSnap bool, unreadable e
 		}
 	}
 	return nil
+}
+
+// markerOwners says, for each of xs (the runs of id recovery handles),
+// whether it may write or drop id's marker: with several generations, only
+// the one the marker names may, or, if it names none of them, those with a
+// generation (a run without one is earlier than all of them); never one the
+// marker does not name while it names another (ADR 0092).
+func (s *shard) markerOwners(id string, xs []*recovered) []bool {
+	owner := -1
+	if d := s.doneLog; d != nil && len(xs) > 1 {
+		if en, ok := d.idx.m[id]; ok && en.known {
+			for i, x := range xs {
+				if x.meta.Gen == en.run {
+					owner = i
+				}
+			}
+		}
+	}
+	out := make([]bool, len(xs))
+	for i, x := range xs {
+		out[i] = len(xs) == 1 || i == owner || (owner < 0 && !x.meta.Gen.legacy())
+	}
+	return out
+}
+
+// markerDue: a run recovery finds finished at lastAt (its last event; 0 if
+// none is left) and without a marker of its own gets one, stamped at. It
+// is stamped with the finish time, not the restart: the TTL runs from when
+// the run finished, and an expired one is not written at all.
+func (s *shard) markerDue(lastAt int64) (at int64, due bool) {
+	at = lastAt
+	if at == 0 {
+		at = s.now
+	}
+	return at, at >= s.markerCut()
 }

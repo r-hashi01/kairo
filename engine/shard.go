@@ -35,6 +35,9 @@ type shard struct {
 	inbox     *mpsc.Queue[msg]
 	runs      map[string]*run
 	pins      map[string]*run // finished runs whose snapshot is being deleted
+	// abandoned: runs an operator abandoned (ADR 0094), whose records are
+	// kept: they say which generation the kept snapshot and blobs belong to.
+	abandoned []*run
 	wheel     *timerwheel.Wheel[timerRef]
 	timer     *time.Timer
 	armed     int64 // tick the OS timer is armed for, 0 if none
@@ -120,6 +123,7 @@ type held struct {
 type run struct {
 	id            string
 	gen           runGen // ADR 0092; zero for a legacy run
+	genName       string // gen as RunInfo.Generation says it, made once (genString)
 	parent        string
 	workflow      string
 	meta          json.RawMessage
@@ -826,7 +830,7 @@ func (s *shard) answerInputs(r *run) {
 
 func (s *shard) info(r *run) RunInfo {
 	ri := RunInfo{RunID: r.id, Parent: r.parent, Workflow: r.workflow, Meta: r.meta, Plan: r.plan.Name, Tenant: r.tenant, Tier: r.tier,
-		Status: r.status.String(), Evicted: r.st == nil, Reviews: r.reviews, Waits: r.waits, creationOrder: r.creationOrder, gen: r.gen}
+		Status: r.status.String(), Evicted: r.st == nil, Reviews: r.reviews, Waits: r.waits, creationOrder: r.creationOrder, gen: r.gen, Generation: r.genString()}
 	ri.CreatedAt, ri.UpdatedAt = r.created, r.updated
 	if st := r.st; st != nil {
 		ri.Output, ri.Error, ri.Exceptions = st.Output, st.Error, int(st.Exceptions)
@@ -1403,6 +1407,15 @@ func (s *shard) pin(r *run) {
 	p.queued = r
 }
 
+// genString is r's generation as RunInfo.Generation and FeedEntry say it:
+// made once per run, not per trace (ADR 0041).
+func (r *run) genString() string {
+	if r.genName == "" && !r.gen.legacy() {
+		r.genName = r.gen.String()
+	}
+	return r.genName
+}
+
 func (r *run) pin() uint64 {
 	if r.cpRec == 0 {
 		return r.startLSN
@@ -1473,6 +1486,11 @@ func (s *shard) maybeCompact(l *shardLog) {
 			s.checkpointLive(r) // snapshot it where it stands
 		case r.onDisk && r.cpRec != 0:
 			s.checkpointRecord(r, r.cpLSN, true) // evicted: log the checkpoint again, further ahead
+		}
+	}
+	for _, r := range s.abandoned {
+		if r.tier == l.tier {
+			bound = min(bound, r.pin())
 		}
 	}
 	// Finished runs whose snapshot is still being deleted keep their

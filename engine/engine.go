@@ -257,6 +257,10 @@ type RunInfo struct {
 	// ErrorCode tells, in a stable form, why a failed run failed when the
 	// engine knows a reason callers branch on: ErrorCodeRunAbandoned.
 	ErrorCode string `json:"error_code,omitempty"`
+	// Generation tells which run with this id answers (ADR 0092): the one
+	// FeedEntry.Generation names. Empty for a run without one, or a marker
+	// written before generations.
+	Generation string `json:"generation,omitempty"`
 	// Exceptions counts steps that failed into their on_error strategy;
 	// Dify reports such a run as partial-succeeded (ADR 0030).
 	Exceptions int `json:"exceptions,omitempty"`
@@ -272,7 +276,7 @@ type RunInfo struct {
 	// creationOrder is store-local durable metadata used by Children and
 	// List (ADR 0083). It is deliberately not part of the public JSON API.
 	creationOrder int64
-	// gen is the run's generation (ADR 0092); not part of the API.
+	// gen is the run's generation (ADR 0092), as Generation says it.
 	gen runGen
 	// Input is the run's input, as it was submitted: given by GetInput
 	// only (for a run not finished), not by Get.
@@ -596,8 +600,20 @@ func (e *Engine) Start() error {
 			s.feedBound = h.bounds[s.id]
 		}
 	}
-	for _, s := range e.shards {
-		if err := s.recover(); err != nil {
+	// Every shard's logs are read, and every run named to be abandoned is
+	// checked, before any shard logs an abandonment (ADR 0094).
+	rcs := make([]*recovery, len(e.shards))
+	for i, s := range e.shards {
+		rc, err := s.loadRecovery()
+		if err != nil {
+			return fmt.Errorf("shard %d: %w", s.id, err)
+		}
+		rcs[i] = rc
+	}
+	for i, s := range e.shards {
+		err := s.recover(rcs[i])
+		rcs[i] = nil // its records, decoded: not held while the next shard restores
+		if err != nil {
 			return fmt.Errorf("shard %d: %w", s.id, err)
 		}
 	}
@@ -1506,6 +1522,9 @@ func (e *Engine) trimmed(runID string) (RunInfo, bool, error) {
 		ri.Plan = "kairo.workflow"
 	}
 	ri.CreatedAt, ri.UpdatedAt = en.created, en.updated
+	if en.known && !en.run.legacy() {
+		ri.gen, ri.Generation = en.run, en.run.String()
+	}
 	if en.abandoned {
 		ri.Error, ri.ErrorCode = errRunAbandoned.Error(), ErrorCodeRunAbandoned
 	}
