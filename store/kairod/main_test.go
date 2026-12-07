@@ -88,6 +88,19 @@ func TestRunsOutliveTheDataDirectory(t *testing.T) {
 	if ri, err := e1.Wait(ctx, "finished"); err != nil || ri.Status != "completed" {
 		t.Fatalf("finished: %+v %v", ri, err)
 	}
+	// Close only once "waiting" waits for its signal: a step still running
+	// then has an unknown result after the restart, and the run is blocked
+	// for review instead (invariant 5).
+	for {
+		ri, err := e1.Get(ctx, "waiting")
+		if err == nil && len(ri.Waits) > 0 {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("waiting never waited: %+v %v", ri, err)
+		}
+		time.Sleep(time.Millisecond)
+	}
 	stop1()
 
 	// Another data directory: as on another machine.
