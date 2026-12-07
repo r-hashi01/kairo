@@ -354,10 +354,9 @@ func (s *shard) keepAbandoned(id string, x *recovered, regen uint64, pending []m
 	return mark, notice
 }
 
-// abandonNotice is the feed's notice of an abandoned run, produced once
-// recovery handled every run: its record is the last of its run's, so its
-// position is past what the other runs' traces produced again have, and a
-// subscriber acknowledging it does not skip them.
+// abandonNotice is the feed's notice of an abandoned run. Recovery pushes
+// it with the traces it produces again, in the order of their positions
+// (issue 173).
 type abandonNotice struct {
 	r  *run
 	tr core.Trace

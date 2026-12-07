@@ -801,6 +801,62 @@ func TestAbandonNeedsMarkers(t *testing.T) {
 	}
 }
 
+// An unacknowledged notice from before a restart is not skipped behind
+// another run's later traces: recovery produces both again in the order of
+// their positions (issue 173).
+func TestAbandonNoticeNotSkippedBehindLaterTraces(t *testing.T) {
+	st := newSharedStorage()
+	feeds := []string{"f"}
+	e1, err := abandonEngine(t, st, feeds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := e1.Subscribe("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := submit(e1, SubmitRequest{Plan: "gate", Tenant: "t", Tier: tierPtr(TierFile), RunID: "before"}); err != nil {
+		t.Fatal(err)
+	}
+	ackAll(t, f, "before", 1)
+	e1.Close()
+	plantLost(t, st, "x", "", TierFile, runGen{1})
+	e2, err := abandonEngine(t, st, feeds, AbandonRun{RunID: "x", Tier: TierFile, Generation: runGen{1}.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// After the notice: a run whose traces have later positions.
+	if _, err := submit(e2, SubmitRequest{Plan: "gate", Tenant: "t", Tier: tierPtr(TierFile), RunID: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	e2.Signal("a", "go", json.RawMessage(`1`))
+	wait(t, e2, "a")
+	e2.Close() // nothing acknowledged
+	e3, err := abandonEngine(t, st, feeds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e3.Close()
+	f3, err := e3.Subscribe("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second) // bounds a skipped entry, measures nothing
+	defer cancel()
+	for {
+		es, err := f3.Next(ctx, 1)
+		if err != nil {
+			t.Fatalf("the notice was skipped: %v", err)
+		}
+		if err := f3.Ack(es[0].Cursor); err != nil {
+			t.Fatal(err)
+		}
+		if es[0].RunID == "x" {
+			return
+		}
+	}
+}
+
 // An earlier generation that recovery leaves as it is does not stop Start:
 // it is not abandoned.
 func TestAbandonNotAnEarlierGeneration(t *testing.T) {

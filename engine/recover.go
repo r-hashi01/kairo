@@ -224,7 +224,14 @@ func (s *shard) recover(rc *recovery) error {
 	// Runs found finished. Their snapshots and blobs are deleted only after
 	// any missing marker is durable (ADR 0027).
 	var unmarked []marker
-	var notices []abandonNotice
+	// Traces produced again, and the notices of abandoned runs, pushed to
+	// the feed in the order of their log positions once every run is
+	// handled: a subscriber acknowledging an entry acknowledges every
+	// earlier position of its shard and tier, so one pushed after a later
+	// one would be skipped (ADR 0034). The runs to recover apply EvRecover
+	// after them: its traces have later positions.
+	var regenerated []regenTraces
+	var toRecover []*run
 	// markers: x may write or drop its id's marker. With several
 	// generations of an id, only the one the marker names may, or, if it
 	// names none of them, those with a generation (a run without one is
@@ -282,8 +289,8 @@ func (s *shard) recover(rc *recovery) error {
 			if le.lsn >= regen[x.tier] {
 				var tr []core.Trace
 				_, tr, _ = core.ApplyTraced(p, st, le.ev, nil, nil)
-				s.feedTraces(&run{id: id, gen: x.meta.Gen, tier: x.tier}, le.lsn, tr)
 				if len(tr) > 0 {
+					regenerated = append(regenerated, regenTraces{r: &run{id: id, gen: x.meta.Gen, tier: x.tier}, lsn: le.lsn, tr: tr})
 					feedLast = le.lsn
 				}
 				continue
@@ -402,7 +409,7 @@ func (s *shard) recover(rc *recovery) error {
 		}
 		s.e.adm.Readmit(r.tenant)
 		if !r.unreached {
-			s.event(r, core.Event{Kind: core.EvRecover})
+			toRecover = append(toRecover, r)
 		}
 		return nil
 	}
@@ -448,18 +455,23 @@ func (s *shard) recover(rc *recovery) error {
 				unmarked = append(unmarked, *m)
 			}
 			if n != nil {
-				notices = append(notices, *n)
+				regenerated = append(regenerated, regenTraces{r: n.r, lsn: n.r.lastLSN, tr: []core.Trace{n.tr}})
 			}
 		}
 		for _, x := range rc.superseded[id] {
 			if _, n := s.keepAbandoned(id, x, regen[x.tier], nil, true); n != nil {
-				notices = append(notices, *n)
+				regenerated = append(regenerated, regenTraces{r: n.r, lsn: n.r.lastLSN, tr: []core.Trace{n.tr}})
 			}
 		}
 	}
-	slices.SortFunc(notices, func(a, b abandonNotice) int { return cmp.Compare(a.r.lastLSN, b.r.lastLSN) })
-	for _, n := range notices {
-		s.feedTraces(n.r, n.r.lastLSN, []core.Trace{n.tr})
+	slices.SortStableFunc(regenerated, func(a, b regenTraces) int {
+		return cmp.Or(cmp.Compare(a.r.tier, b.r.tier), cmp.Compare(a.lsn, b.lsn))
+	})
+	for _, g := range regenerated {
+		s.feedTraces(g.r, g.lsn, g.tr)
+	}
+	for _, r := range toRecover {
+		s.event(r, core.Event{Kind: core.EvRecover})
 	}
 	if len(unmarked) > 0 {
 		if err := s.writeMarkers(unmarked); err != nil {
@@ -556,4 +568,11 @@ func (s *shard) markerDue(lastAt int64) (at int64, due bool) {
 		at = s.now
 	}
 	return at, at >= s.markerCut()
+}
+
+// regenTraces are the traces an event logged at lsn produced again for r.
+type regenTraces struct {
+	r   *run
+	lsn uint64
+	tr  []core.Trace
 }
