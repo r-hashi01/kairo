@@ -133,10 +133,11 @@ func (f *feed) add(ctx context.Context, en engine.FeedEntry) {
 	skip := false
 	if en.Trace != nil && en.Trace.Kind == core.TrRunAbandoned {
 		// Only the run that answers for the id ends here: the notice of
-		// another generation does not end it.
-		if ri, err := f.d.E.Get(ctx, en.RunID); err == nil && ri.Generation != en.Generation {
-			skip = true
-		}
+		// another generation does not end it. A run without a generation
+		// cannot be told from another one by the notice: it is sent only
+		// if the run that answers is an abandoned one without one either.
+		ri, err := f.d.E.Get(ctx, en.RunID)
+		skip = err == nil && (ri.Generation != en.Generation || (en.Generation == "" && ri.ErrorCode != engine.ErrorCodeRunAbandoned))
 	}
 	ev := f.d.event(plan, en)
 	ev.Run = en.RunID

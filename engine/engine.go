@@ -425,6 +425,12 @@ func New(cfg Config) (*Engine, error) {
 			return nil, err
 		}
 	}
+	if len(cfg.Abandon) > 0 && cfg.IdempotencyTTL < 0 {
+		// An abandoned run answers through its marker (ADR 0094, decision
+		// 4): without markers nothing would say how it ended, and a
+		// subscriber that looks the run up would never see it end.
+		return nil, errors.New("engine: Abandon needs finished-run markers (IdempotencyTTL must not be negative)")
+	}
 	e := &Engine{
 		cfg:          cfg,
 		adm:          sched.NewAdmission(cfg.Admission),

@@ -2,12 +2,14 @@ package engine
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"slices"
 	"strings"
 
+	"github.com/r-hashi01/kairo/blob"
 	"github.com/r-hashi01/kairo/core"
 	"github.com/r-hashi01/kairo/seal"
 	"github.com/r-hashi01/kairo/wal"
@@ -284,6 +286,8 @@ func (s *shard) stateErr(id string, x *recovered) error {
 }
 
 // keepAbandoned handles x, a run its record says was abandoned (ADR 0094).
+// earlier: a later run of id started in x's log after it (its answer had
+// expired): x answers nothing.
 // It is not restored, and its snapshot and blobs are kept (decision 6).
 //
 // It answers for its id unless another generation does: a marker of its
@@ -296,8 +300,8 @@ func (s *shard) stateErr(id string, x *recovered) error {
 // until the feed acknowledges it (decision 5), and its record says which
 // generation its snapshot and blobs belong to (decision 6). They are not
 // pinned: other runs of id, and new ones, do not wait for them.
-func (s *shard) keepAbandoned(id string, x *recovered, regen uint64, pending []marker) (mark *marker, notice *abandonNotice) {
-	answers := s.runs[id] == nil && !slices.ContainsFunc(pending, func(m marker) bool { return m.runID == id })
+func (s *shard) keepAbandoned(id string, x *recovered, regen uint64, pending []marker, earlier bool) (mark *marker, notice *abandonNotice) {
+	answers := !earlier && s.runs[id] == nil && !slices.ContainsFunc(pending, func(m marker) bool { return m.runID == id })
 	status := core.StatusFailed.String()
 	if d := s.doneLog; d != nil && answers {
 		en, ok := d.idx.m[id]
@@ -335,7 +339,18 @@ func (s *shard) keepAbandoned(id string, x *recovered, regen uint64, pending []m
 			ErrType: ErrorCodeRunAbandoned, Err: errRunAbandoned.Error()}}
 		r.feedLSN = x.abandoned
 	}
-	s.abandoned = append(s.abandoned, r)
+	// Its records are kept until its preservation record is durable and the
+	// feed acknowledged its notice; its answer, if it gives one, is durable
+	// in its marker before the loop starts (ADR 0095, decision 2).
+	if x.preserveErr != nil {
+		log.Printf("kairo: shard %d: run %s: writing its preservation record: %v; its records are kept", s.id, x.name(id), x.preserveErr)
+		s.abandoned = append(s.abandoned, r)
+		return mark, notice
+	}
+	if !s.feedOK(r) {
+		s.abandoned = append(s.abandoned, r)
+		s.waitFeed(r, func() { s.releaseAbandoned(r) })
+	}
 	return mark, notice
 }
 
@@ -346,4 +361,69 @@ func (s *shard) keepAbandoned(id string, x *recovered, regen uint64, pending []m
 type abandonNotice struct {
 	r  *run
 	tr core.Trace
+}
+
+// The preservation record of an abandoned run (ADR 0095): which data the
+// engine keeps for it, apart from its log, until an operator's checked
+// delete. Once it is durable, the feed acknowledged the run's notice and
+// its answer is durable in its marker, the run's records may be retired.
+
+// preservedKey is where the preservation record of the run named n is.
+func preservedKey(n AbandonRun) string { return "abandoned/" + n.String() }
+
+type preservation struct {
+	RunID       string `json:"run_id"`
+	Tier        Tier   `json:"tier"`
+	Generation  string `json:"generation"`
+	AbandonedAt int64  `json:"abandoned_at"`
+	Snapshot    string `json:"snapshot"`
+	Blobs       string `json:"blobs"`
+	// Provable: the snapshot and blobs belong to this run by their keys,
+	// which name its generation. A run without one shares its keys with
+	// every run of its id without one, in any tier: its data is kept as
+	// data whose run is unknown (ADR 0095, decision 3).
+	Provable bool `json:"provable"`
+}
+
+// preserve makes x's preservation record durable, if it is not yet.
+func (s *shard) preserve(id string, x *recovered) error {
+	n := AbandonRun{RunID: id, Tier: x.tier, Generation: x.meta.Gen.String()}
+	if _, err := s.e.snaps.Get(preservedKey(n)); err == nil {
+		return nil
+	} else if !errors.Is(err, blob.ErrNotFound) {
+		return err
+	}
+	data, err := json.Marshal(preservation{RunID: id, Tier: x.tier, Generation: n.Generation, AbandonedAt: x.abandonAt,
+		Snapshot: snapKey(id, x.meta.Gen), Blobs: runGroup(id, x.meta.Gen), Provable: !x.meta.Gen.legacy()})
+	if err != nil {
+		return err
+	}
+	return s.e.snaps.Put(preservedKey(n), data)
+}
+
+// legacyPreserved: gen is no generation, and a run of id without one was
+// abandoned in some tier. The keys of its snapshot and blobs are those of
+// every run of id without a generation: they are kept, whatever deletes
+// them (ADR 0095, decision 3).
+func (e *Engine) legacyPreserved(id string, gen runGen) (bool, error) {
+	if !gen.legacy() {
+		return false, nil
+	}
+	for t := TierFile; t < tierCount; t++ {
+		_, err := e.snaps.Get(preservedKey(AbandonRun{RunID: id, Tier: t, Generation: "legacy"}))
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, blob.ErrNotFound) {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+// releaseAbandoned stops keeping r's records (ADR 0095, decision 2).
+func (s *shard) releaseAbandoned(r *run) {
+	if i := slices.Index(s.abandoned, r); i >= 0 {
+		s.abandoned = slices.Delete(s.abandoned, i, i+1)
+	}
 }

@@ -36,6 +36,8 @@ type recovered struct {
 	// abandonAt: when it was abandoned (unix ms).
 	abandoned uint64
 	abandonAt int64
+	// preserveErr: writing its preservation record failed (ADR 0095).
+	preserveErr error
 }
 
 // cleanedUp: a cleanup record of the run follows its latest checkpoint
@@ -72,6 +74,9 @@ type recovery struct {
 	regen [tierCount]uint64
 	// picks: the runs of each id to abandon now, checked.
 	picks map[string][]*recovered
+	// superseded: abandoned runs a later run of their id followed in
+	// their log.
+	superseded map[string][]*recovered
 }
 
 // loadRecovery reads the shard's logs and done log, and checks the runs
@@ -79,6 +84,7 @@ type recovery struct {
 func (s *shard) loadRecovery() (*recovery, error) {
 	var order []string
 	seen := map[string]bool{}
+	superseded := map[string][]*recovered{}
 	cands := map[string][]*recovered{}
 	var first [tierCount]uint64 // first retained LSN per tier log
 	for t, l := range s.logs {
@@ -89,6 +95,12 @@ func (s *shard) loadRecovery() (*recovery, error) {
 		get := func(m *startMeta) *recovered {
 			s.e.observeCreationOrder(m.CreationOrder)
 			x := cur[m.RunID]
+			if x != nil && x.meta.Gen != m.Gen && x.abandoned != 0 {
+				// A later run of the id in this log (the abandoned one's
+				// answer expired): the abandoned one is not a candidate, but
+				// its notice and its records are still kept (ADR 0094, 0095).
+				superseded[m.RunID] = append(superseded[m.RunID], x)
+			}
 			if x == nil || x.meta.Gen != m.Gen {
 				x = &recovered{meta: m, tier: Tier(t)}
 				cur[m.RunID] = x
@@ -156,7 +168,7 @@ func (s *shard) loadRecovery() (*recovery, error) {
 			return nil, fmt.Errorf("done log: %w", err)
 		}
 	}
-	rc := &recovery{order: order, cands: cands, picks: map[string][]*recovered{}}
+	rc := &recovery{order: order, cands: cands, superseded: superseded, picks: map[string][]*recovered{}}
 	// Traces the feed's subscriptions have not acknowledged are produced
 	// again from the events (ADR 0034).
 	for t := range rc.regen {
@@ -200,6 +212,15 @@ func (s *shard) recover(rc *recovery) error {
 			}
 		}
 	}
+	// Preservation records first (ADR 0095): what they keep is not deleted
+	// by restoring or cleaning up another run of the id.
+	for _, id := range order {
+		for _, x := range append(slices.Clone(cands[id]), rc.superseded[id]...) {
+			if x.abandoned != 0 {
+				x.preserveErr = s.preserve(id, x)
+			}
+		}
+	}
 	// Runs found finished. Their snapshots and blobs are deleted only after
 	// any missing marker is durable (ADR 0027).
 	var unmarked []marker
@@ -220,7 +241,7 @@ func (s *shard) recover(rc *recovery) error {
 					}
 				}
 			}
-			if err := errors.Join(s.e.snaps.Delete(snapKey(id, x.meta.Gen)), s.e.deleteBlobs(id, x.meta.Gen)); err != nil {
+			if err := errors.Join(s.e.deleteSnap(id, x.meta.Gen), s.e.deleteBlobs(id, x.meta.Gen)); err != nil {
 				return fmt.Errorf("run %s: deleting what its cleanup left: %w", id, err)
 			}
 			return nil
@@ -329,7 +350,7 @@ func (s *shard) recover(rc *recovery) error {
 			}
 			s.pin(r)
 			del := func() {
-				err := errors.Join(s.e.snaps.Delete(snapKey(id, x.meta.Gen)), s.e.deleteBlobs(id, x.meta.Gen))
+				err := errors.Join(s.e.deleteSnap(id, x.meta.Gen), s.e.deleteBlobs(id, x.meta.Gen))
 				s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
 			}
 			var start func()
@@ -422,11 +443,16 @@ func (s *shard) recover(rc *recovery) error {
 			return fmt.Errorf("run %s: %w: several finished generations have no marker (%s)", id, errGenerationAmbiguous, strings.Join(names, ", "))
 		}
 		for _, x := range gone {
-			m, n := s.keepAbandoned(id, x, regen[x.tier], unmarked[marked:])
+			m, n := s.keepAbandoned(id, x, regen[x.tier], unmarked[marked:], false)
 			if m != nil {
 				unmarked = append(unmarked, *m)
 			}
 			if n != nil {
+				notices = append(notices, *n)
+			}
+		}
+		for _, x := range rc.superseded[id] {
+			if _, n := s.keepAbandoned(id, x, regen[x.tier], nil, true); n != nil {
 				notices = append(notices, *n)
 			}
 		}

@@ -511,8 +511,8 @@ func (d *Daemon) read(ctx context.Context, entries []engine.FeedEntry) (*batch, 
 		if ri == nil {
 			continue
 		}
-		if en.Trace.Kind == core.TrRunAbandoned && en.Generation != ri.gen {
-			continue // another run with this id was abandoned (ADR 0094)
+		if en.Trace.Kind == core.TrRunAbandoned && !d.abandonedIsOurs(ctx, ri, en) {
+			continue // another run with this id was abandoned, or which one cannot be told (ADR 0094)
 		}
 		evs, end := d.translate(ri, en.Trace, &b.w)
 		b.events = append(b.events, evs...)
@@ -813,4 +813,20 @@ func (d *Daemon) awaitStarted(ctx context.Context, exec, sid string) (*runInfo, 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// abandonedIsOurs: the notice that a run was abandoned (ADR 0094) is about
+// the run execution ri follows. A run without a generation cannot be told
+// from another one with its id by the notice: it is taken as ours only if
+// the engine answers for the id with an abandoned run without one. A notice
+// whose run cannot be told ends nothing.
+func (d *Daemon) abandonedIsOurs(ctx context.Context, ri *runInfo, en engine.FeedEntry) bool {
+	if en.Generation != "" {
+		return en.Generation == ri.gen
+	}
+	if ri.gen != "" {
+		return false
+	}
+	info, err := d.E.Get(ctx, en.RunID)
+	return err == nil && info.Generation == "" && info.ErrorCode == engine.ErrorCodeRunAbandoned
 }

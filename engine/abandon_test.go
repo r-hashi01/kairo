@@ -425,11 +425,12 @@ func TestAbandonNotExpiredFinishedGenerations(t *testing.T) {
 	}
 }
 
-// An abandoned run's records are kept: they say which generation its kept
-// snapshot and blobs belong to (ADR 0094, decision 6). It holds back no other run of its id: once
-// its answer expired, the id starts a new run, which answers after a
-// restart.
-func TestAbandonedRecordsAreKeptAndHoldNothingBack(t *testing.T) {
+// Once its preservation record is durable (and nothing else needs them),
+// an abandoned run's records are retired like any other's: the record says
+// which data is kept, and the data stays (ADR 0095). It holds back no other
+// run of its id: once its answer expired, the id starts a new run, which
+// answers after a restart.
+func TestAbandonedRecordsRetireOncePreserved(t *testing.T) {
 	st := newSharedStorage()
 	plantLost(t, st, "x", "", TierFile, runGen{1})
 	name := AbandonRun{RunID: "x", Tier: TierFile, Generation: runGen{1}.String()}
@@ -455,14 +456,24 @@ func TestAbandonedRecordsAreKeptAndHoldNothingBack(t *testing.T) {
 			t.Fatalf("%s: %+v", id, ri)
 		}
 	}
-	// Enough growth for many compaction checks: without its records kept,
-	// the abandoned run, in no run's way, would be retired first.
-	for i := range 100 {
+	for i := 0; recordsOf(t, st.sink("file-0"), "x") > 0; i++ {
+		if i == 500 {
+			t.Fatal("the abandoned run's records were not retired")
+		}
 		run(fmt.Sprintf("o%d", i))
 	}
-	if n := recordsOf(t, st.sink("file-0"), "x"); n == 0 || abandonRecords(t, st.sink("file-0"), "x") != 1 {
-		t.Fatalf("the abandoned run's records were retired (%d left)", n)
+	data, err := st.snaps.Get(preservedKey(name))
+	if err != nil {
+		t.Fatalf("its preservation record: %v", err)
 	}
+	var p preservation
+	if err := json.Unmarshal(data, &p); err != nil || p.RunID != "x" || p.Generation != name.Generation || !p.Provable || p.Blobs != runGroup("x", runGen{1}) {
+		t.Fatalf("its preservation record: %s %v", data, err)
+	}
+	if _, err := st.blobs.Get(runGroup("x", runGen{1}) + "/b"); err != nil {
+		t.Fatalf("its blob: %v, want it kept", err)
+	}
+	checkAbandoned(t, e, "x") // its marker answers, records or not
 	e.Close()
 
 	st.skew.Store(int64(25 * time.Hour)) // past its answer's TTL
@@ -681,6 +692,112 @@ func TestAbandonedRunWithItsMarkerKeepsItsResult(t *testing.T) {
 				return
 			}
 		}
+	}
+}
+
+// An abandoned run's records stay while the feed has not acknowledged its
+// notice, even once a later run of its id, in the same log, replaced it as
+// the id's run: its notice is produced again until then (ADR 0094,
+// decision 5).
+func TestAbandonNoticeOfASupersededRunUntilAcknowledged(t *testing.T) {
+	st := newSharedStorage()
+	feeds := []string{"f"}
+	e1, err := abandonEngine(t, st, feeds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := e1.Subscribe("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := submit(e1, SubmitRequest{Plan: "gate", Tenant: "t", Tier: tierPtr(TierFile), RunID: "before"}); err != nil {
+		t.Fatal(err)
+	}
+	ackAll(t, f, "before", 1)
+	e1.Close()
+	old := runGen{1}
+	plantLost(t, st, "x", "", TierFile, old)
+	e2, err := abandonEngine(t, st, feeds, AbandonRun{RunID: "x", Tier: TierFile, Generation: old.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2.Close() // the notice not acknowledged
+	st.skew.Store(int64(25 * time.Hour))
+	e3, err := abandonEngine(t, st, feeds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := e3.Submit(context.Background(), SubmitRequest{Plan: "gate", Tenant: "t", Tier: tierPtr(TierFile), RunID: "x"}); err != nil || r.Existing {
+		t.Fatalf("the id after its TTL: %+v %v", r, err)
+	}
+	e3.Close()
+	e4, err := abandonEngine(t, st, feeds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e4.Close()
+	f4, err := e4.Subscribe("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second) // bounds a skipped entry, measures nothing
+	defer cancel()
+	for {
+		es, err := f4.Next(ctx, 0)
+		if err != nil {
+			t.Fatalf("the earlier run's notice did not come again: %v", err)
+		}
+		for _, en := range es {
+			if en.RunID == "x" && en.Trace != nil && en.Trace.Kind == core.TrRunAbandoned {
+				if en.Generation != old.String() {
+					t.Fatalf("the notice: %+v", en)
+				}
+				return
+			}
+		}
+	}
+}
+
+// What a run without a generation abandoned left is kept: its keys are
+// those of every run of its id without one, so cleaning up another of them
+// does not delete it (ADR 0095, decision 3).
+func TestAbandonedLegacyDataIsNotCleanedUpByAnother(t *testing.T) {
+	st := newSharedStorage()
+	p := planOf(t, gatePlan)
+	plantLost(t, st, "x", "", TierFile, runGen{}) // abandoned below
+	// Another run of x without a generation, in the other tier, cleaned up.
+	m := &startMeta{RunID: "x", Plan: "gate", PlanHash: p.Hash, Tenant: "t", Tier: TierReplicated}
+	b := wal.Frame(nil, encodeCheckpoint(nil, m, 1))
+	b = wal.Frame(b, encodeCleanup(nil, "x", runGen{}))
+	if err := st.sink("replicated-0").Append(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.snaps.Put(snapKey("x", runGen{}), encodeSnapshot(1, core.NewState("x"))); err != nil {
+		t.Fatal(err)
+	}
+	e, err := abandonEngine(t, st, nil, AbandonRun{RunID: "x", Tier: TierFile, Generation: "legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if _, err := st.blobs.Get(runGroup("x", runGen{}) + "/b"); err != nil {
+		t.Fatalf("the blob: %v, want it kept", err)
+	}
+	if _, err := st.snaps.Get(snapKey("x", runGen{})); err != nil {
+		t.Fatalf("the snapshot: %v, want it kept", err)
+	}
+	data, _ := st.snaps.Get(preservedKey(AbandonRun{RunID: "x", Tier: TierFile, Generation: "legacy"}))
+	var pr preservation
+	if err := json.Unmarshal(data, &pr); err != nil || pr.Provable {
+		t.Fatalf("its preservation record: %s %v, want its data not provable", data, err)
+	}
+}
+
+// Without finished-run markers, an abandoned run could not answer: naming
+// one is refused before anything is logged.
+func TestAbandonNeedsMarkers(t *testing.T) {
+	if _, err := New(Config{Shards: 1, IdempotencyTTL: -1, Abandon: []AbandonRun{{RunID: "x", Tier: TierFile, Generation: "legacy"}}}); err == nil {
+		t.Fatal("New accepted Abandon without markers")
 	}
 }
 

@@ -1623,7 +1623,7 @@ func (s *shard) finish(r *run) {
 	// Its snapshot and blobs go only after its cleanup record is durable
 	// (ADR 0090).
 	del := func() {
-		err := errors.Join(s.e.deleteBlobs(id, gen), s.e.snaps.Delete(snapKey(id, gen)))
+		err := errors.Join(s.e.deleteBlobs(id, gen), s.e.deleteSnap(id, gen))
 		s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
 	}
 	job := func() { s.inbox.Push(msg{kind: mCleanup, run: r, after: del}) }
