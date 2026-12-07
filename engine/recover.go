@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"log"
 	"math"
+	"slices"
 
 	"github.com/r-hashi01/kairo/blob"
 	"github.com/r-hashi01/kairo/core"
@@ -140,6 +142,13 @@ func (s *shard) recover() error {
 			regen[t] = h.regenerateFrom(s.id, Tier(t))
 		}
 	}
+	// Traces produced again, pushed to the feed in the order of their log
+	// positions once every run is handled: a subscriber acknowledging an
+	// entry acknowledges every earlier position of its shard and tier, so
+	// one pushed after a later one would be skipped (ADR 0034). The runs to
+	// recover apply EvRecover after them: its traces have later positions.
+	var regenerated []regenTraces
+	var toRecover []*run
 	// markers: x may write or drop its id's marker. With several
 	// generations of an id, only the one the marker names may, or, if it
 	// names none of them, those with a generation (a run without one is
@@ -221,8 +230,8 @@ func (s *shard) recover() error {
 			if le.lsn >= regen[x.tier] {
 				var tr []core.Trace
 				_, tr, _ = core.ApplyTraced(p, st, le.ev, nil, nil)
-				s.feedTraces(&run{id: id, tier: x.tier}, le.lsn, tr)
 				if len(tr) > 0 {
+					regenerated = append(regenerated, regenTraces{r: &run{id: id, tier: x.tier}, lsn: le.lsn, tr: tr})
 					feedLast = le.lsn
 				}
 				continue
@@ -348,7 +357,7 @@ func (s *shard) recover() error {
 		}
 		s.e.adm.Readmit(r.tenant)
 		if !r.unreached {
-			s.event(r, core.Event{Kind: core.EvRecover})
+			toRecover = append(toRecover, r)
 		}
 		return nil
 	}
@@ -380,6 +389,15 @@ func (s *shard) recover() error {
 			return fmt.Errorf("run %s: %w: several finished generations have no marker", id, errGenerationAmbiguous)
 		}
 	}
+	slices.SortStableFunc(regenerated, func(a, b regenTraces) int {
+		return cmp.Or(cmp.Compare(a.r.tier, b.r.tier), cmp.Compare(a.lsn, b.lsn))
+	})
+	for _, g := range regenerated {
+		s.feedTraces(g.r, g.lsn, g.tr)
+	}
+	for _, r := range toRecover {
+		s.event(r, core.Event{Kind: core.EvRecover})
+	}
 	if len(unmarked) > 0 {
 		if err := s.writeMarkers(unmarked); err != nil {
 			return fmt.Errorf("done log: %w", err)
@@ -392,4 +410,11 @@ func (s *shard) recover() error {
 	s.flush()
 	s.rearm()
 	return nil
+}
+
+// regenTraces are the traces an event logged at lsn produced again for r.
+type regenTraces struct {
+	r   *run
+	lsn uint64
+	tr  []core.Trace
 }
