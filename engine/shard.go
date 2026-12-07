@@ -35,10 +35,17 @@ type shard struct {
 	inbox     *mpsc.Queue[msg]
 	runs      map[string]*run
 	pins      map[string]*run // finished runs whose snapshot is being deleted
-	wheel     *timerwheel.Wheel[timerRef]
-	timer     *time.Timer
-	armed     int64 // tick the OS timer is armed for, 0 if none
-	logs      [tierCount]*shardLog
+	// abandoned: runs an operator abandoned (ADR 0094), whose records are
+	// kept: they say which generation the kept snapshot and blobs belong to.
+	abandoned []*run
+	// ownLog: runs restored from their own records only (recovered.ownLog).
+	// They stay in memory and are not checkpointed: a snapshot of theirs
+	// would overwrite the one an abandoned run left under the same key.
+	ownLog map[*run]bool
+	wheel  *timerwheel.Wheel[timerRef]
+	timer  *time.Timer
+	armed  int64 // tick the OS timer is armed for, 0 if none
+	logs   [tierCount]*shardLog
 	// doneLog holds finished-run markers (ADR 0027); nil if disabled.
 	doneLog *doneLog
 	cmds    []core.Command
@@ -826,7 +833,7 @@ func (s *shard) answerInputs(r *run) {
 
 func (s *shard) info(r *run) RunInfo {
 	ri := RunInfo{RunID: r.id, Parent: r.parent, Workflow: r.workflow, Meta: r.meta, Plan: r.plan.Name, Tenant: r.tenant, Tier: r.tier,
-		Status: r.status.String(), Evicted: r.st == nil, Reviews: r.reviews, Waits: r.waits, creationOrder: r.creationOrder, gen: r.gen}
+		Status: r.status.String(), Evicted: r.st == nil, Reviews: r.reviews, Waits: r.waits, creationOrder: r.creationOrder, gen: r.gen, Generation: r.genString()}
 	ri.CreatedAt, ri.UpdatedAt = r.created, r.updated
 	if st := r.st; st != nil {
 		ri.Output, ri.Error, ri.Exceptions = st.Output, st.Error, int(st.Exceptions)
@@ -1403,6 +1410,15 @@ func (s *shard) pin(r *run) {
 	p.queued = r
 }
 
+// genString is r's generation as RunInfo.Generation and FeedEntry say it.
+// It is made when asked, not kept: every run would pay for it (ADR 0041).
+func (r *run) genString() string {
+	if r.gen.legacy() {
+		return ""
+	}
+	return r.gen.String()
+}
+
 func (r *run) pin() uint64 {
 	if r.cpRec == 0 {
 		return r.startLSN
@@ -1475,6 +1491,11 @@ func (s *shard) maybeCompact(l *shardLog) {
 			s.checkpointRecord(r, r.cpLSN, true) // evicted: log the checkpoint again, further ahead
 		}
 	}
+	for _, r := range s.abandoned {
+		if r.tier == l.tier {
+			bound = min(bound, r.pin())
+		}
+	}
 	// Finished runs whose snapshot is still being deleted keep their
 	// records, so a crash before the delete cannot resurrect them.
 	for _, r := range s.pins {
@@ -1494,7 +1515,7 @@ func (s *shard) maybeCompact(l *shardLog) {
 // so its old records can be retired. Only durable state is snapshotted.
 func (s *shard) checkpointLive(r *run) {
 	l := s.logFor(r)
-	if r.tier < TierFile || r.st == nil || r.writing || l == nil || l.durable < r.lastLSN || !s.feedOK(r) {
+	if r.tier < TierFile || r.st == nil || r.writing || l == nil || l.durable < r.lastLSN || !s.feedOK(r) || s.ownLog[r] {
 		return
 	}
 	r.writing, r.compactCP = true, true
@@ -1528,6 +1549,7 @@ func (s *shard) finish(r *run) {
 		s.forgetTree(r.id)
 	}
 	delete(s.runs, r.id)
+	delete(s.ownLog, r)
 	if _, ok := s.drives[r.id]; ok {
 		delete(s.drives, r.id)
 		s.e.notifyDrive()
@@ -1605,7 +1627,7 @@ func (s *shard) finish(r *run) {
 	// Its snapshot and blobs go only after its cleanup record is durable
 	// (ADR 0090).
 	del := func() {
-		err := errors.Join(s.e.deleteBlobs(id, gen), s.e.snaps.Delete(snapKey(id, gen)))
+		err := errors.Join(s.e.deleteBlobs(id, gen), s.e.deleteSnap(id, gen))
 		s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
 	}
 	job := func() { s.inbox.Push(msg{kind: mCleanup, run: r, after: del}) }
@@ -1669,7 +1691,7 @@ func (s *shard) forgetTree(id string) {
 // maybeEvict snapshots a run that is only waiting (timers far away,
 // signals, operator review) and drops its state from memory.
 func (s *shard) maybeEvict(r *run) {
-	if r.st == nil || r.done || s.e.cfg.EvictAfter < 0 || !r.st.Quiescent() || r.holds > 0 {
+	if r.st == nil || r.done || s.e.cfg.EvictAfter < 0 || !r.st.Quiescent() || r.holds > 0 || s.ownLog[r] {
 		return
 	}
 	next := int64(-1)

@@ -85,7 +85,9 @@ func (d *Daemon) translate(ri *runInfo, tr *core.Trace, w *writes) ([]LifecycleE
 		}
 		return []LifecycleEvent{{Type: "execution:started", ExecutionID: x.ID, WorkflowID: x.WorkflowID, At: iso(at),
 			Mode: x.Mode, HostMode: x.HostMode}}, nil
-	case core.TrRunEnd:
+	case core.TrRunEnd, core.TrRunAbandoned:
+		// An abandoned run (ADR 0094) ends with its notice, failed: no
+		// TrRunEnd follows.
 		status, typ := "completed", "execution:completed"
 		if tr.Status != "completed" {
 			status, typ = "failed", "execution:failed"

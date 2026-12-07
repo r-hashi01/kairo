@@ -25,6 +25,12 @@ const (
 	TrVarUpdate                       // Var, Loop (-1: a run variable), Output (the new value)
 	TrRunEnd                          // Status, Output, Err
 	TrNodeWait                        // Act, Node, StepID, Until, Meta: a step waits for its deadline (ADR 0045)
+	// TrRunAbandoned: an operator abandoned the run when its state could not
+	// be restored (ADR 0094). Status failed, ErrType the reason's code, Err.
+	// The engine produces it from the run's abandonment record, not from an
+	// event; the run's traces before it may be missing, and no TrRunEnd
+	// follows.
+	TrRunAbandoned
 )
 
 // Trace is one record of the feed. At is the time of the event applied.

@@ -52,9 +52,14 @@ func (c Cursor) after(d Cursor) bool {
 type FeedEntry struct {
 	Cursor Cursor
 	RunID  string
-	Trace  *core.Trace
-	StepID string // chunk
-	Chunk  []byte
+	// Generation is the run's generation (ADR 0092), for a trace: which run
+	// with this id it is about. Empty for a run without one, and for a
+	// chunk. A notice of an abandoned run (core.TrRunAbandoned) is about
+	// that generation only, not another run with its id (ADR 0094).
+	Generation string
+	Trace      *core.Trace
+	StepID     string // chunk
+	Chunk      []byte
 }
 
 var (
@@ -669,11 +674,12 @@ func (s *shard) feedTraces(r *run, lsn uint64, traces []core.Trace) {
 		c.LSN = lsn
 		s.feedLogged[r.tier] = max(s.feedLogged[r.tier], lsn)
 	}
+	gen := r.genString()
 	out := make([]FeedEntry, len(traces))
 	for i := range traces {
 		c.Seq = uint32(i)
 		t := traces[i]
-		out[i] = FeedEntry{Cursor: c, RunID: r.id, Trace: &t}
+		out[i] = FeedEntry{Cursor: c, RunID: r.id, Generation: gen, Trace: &t}
 	}
 	s.e.feed.q.Push(feedMsg{shard: s.id, entries: out})
 }

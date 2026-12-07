@@ -3,7 +3,6 @@ package engine
 import (
 	"errors"
 	"fmt"
-	"log"
 	"strings"
 
 	"github.com/r-hashi01/kairo/blob"
@@ -50,7 +49,7 @@ func (s *shard) resolveGenerations(id string, xs []*recovered) ([]*recovered, er
 	var where []string
 	legacy := 0
 	for _, x := range xs {
-		where = append(where, fmt.Sprintf("%s:%s", x.tier, x.meta.Gen))
+		where = append(where, x.name(id))
 		if x.meta.Gen.legacy() {
 			legacy++
 		}
@@ -62,7 +61,7 @@ func (s *shard) resolveGenerations(id string, xs []*recovered) ([]*recovered, er
 	var running []*recovered
 	unknown := 0
 	for _, x := range xs {
-		st, err := s.durableState(id, x)
+		st, _, err := s.durableState(id, x)
 		if err != nil {
 			return nil, err
 		}
@@ -87,47 +86,49 @@ func (s *shard) resolveGenerations(id string, xs []*recovered) ([]*recovered, er
 		if u.meta.Gen.legacy() {
 			return nil, fmt.Errorf("run %s: %w: a run without a generation is unfinished while a later one exists (%s)", id, errGenerationAmbiguous, found)
 		}
-		log.Printf("kairo: shard %d: run %s: recovering generation %s; earlier generations of this id are left as they are (%s)", s.id, id, u.meta.Gen, found)
 		return running, nil
 	}
 	return nil, fmt.Errorf("run %s: %w: several unfinished generations (%s)", id, errGenerationAmbiguous, found)
 }
 
 // durableState replays x without effects: its snapshot (its own
-// generation's) and the events after it say whether it finished.
-func (s *shard) durableState(id string, x *recovered) (genState, error) {
+// generation's) and the events after it say whether it finished. lastAt is
+// when it last changed, as recovery stamps its marker (markerDue).
+func (s *shard) durableState(id string, x *recovered) (st genState, lastAt int64, err error) {
 	if x.cleanedUp() {
-		return genFinished, nil // cleaned up: its state is no longer needed (ADR 0090)
+		return genFinished, 0, nil // cleaned up: its state is no longer needed (ADR 0090)
 	}
 	p, err := s.e.loadPlan(x.meta.Plan, x.meta.PlanHash)
 	if err != nil {
-		return 0, fmt.Errorf("run %s: load plan %s@%s: %w", id, x.meta.Plan, x.meta.PlanHash, err)
+		return 0, 0, fmt.Errorf("run %s: load plan %s@%s: %w", id, x.meta.Plan, x.meta.PlanHash, err)
 	}
 	if p == nil {
-		return 0, fmt.Errorf("run %s: %w: %s@%s", id, errPlanMissing, x.meta.Plan, x.meta.PlanHash)
+		return 0, 0, fmt.Errorf("run %s: %w: %s@%s", id, errPlanMissing, x.meta.Plan, x.meta.PlanHash)
 	}
-	st := core.NewState(id)
+	state := core.NewState(id)
 	var from uint64
 	haveSnap := false
-	if x.tier >= TierFile {
+	if x.tier >= TierFile && !x.ownLog {
 		if data, err := s.e.snaps.Get(snapKey(id, x.meta.Gen)); err == nil {
 			if lsn, snap, err := decodeSnapshot(data); err == nil {
-				st, from, haveSnap = snap, lsn, true
+				state, from, haveSnap = snap, lsn, true
 			}
 		} else if !errors.Is(err, blob.ErrNotFound) {
-			return 0, err
+			return 0, 0, err
 		}
 	}
 	if x.startLSN == 0 && !haveSnap {
-		return genUnknown, nil
+		return genUnknown, 0, nil
 	}
+	lastAt = x.meta.Updated
 	for _, le := range x.events {
 		if le.lsn > from {
-			core.Apply(p, st, le.ev, nil)
+			core.Apply(p, state, le.ev, nil)
+			lastAt = le.ev.At
 		}
 	}
-	if st.Status.Done() {
-		return genFinished, nil
+	if state.Status.Done() {
+		return genFinished, lastAt, nil
 	}
-	return genRunning, nil
+	return genRunning, lastAt, nil
 }

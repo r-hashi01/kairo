@@ -37,6 +37,10 @@ const (
 	// uses it is done (ADR 0090). Its snapshot and blobs go after it is
 	// durable.
 	recCleanup byte = 9
+	// recAbandon says an operator abandoned a run that stopped recovery
+	// (ADR 0094): it is not restored, and answers as failed for that reason.
+	// Binaries predating it reject it.
+	recAbandon byte = 10
 )
 
 var errBadRecord = errors.New("engine: bad log record")
@@ -170,6 +174,15 @@ func encodeCleanup(b []byte, runID string, g runGen) []byte {
 	b = append(b, recCleanup)
 	b = appendStr(b, runID)
 	return appendGen(b, g)
+}
+
+// encodeAbandon is the abandonment record of a run (ADR 0094): at is when
+// it was abandoned (unix ms).
+func encodeAbandon(b []byte, runID string, g runGen, at int64) []byte {
+	b = append(b, recAbandon)
+	b = appendStr(b, runID)
+	b = appendGen(b, g)
+	return binary.AppendVarint(b, at)
 }
 
 func encodeEvent(b []byte, runID string, ev *core.Event) []byte {
@@ -319,7 +332,8 @@ type record struct {
 	// cleanups: a checkpoint written by a version that writes cleanup
 	// records (recCheckpointV3, ADR 0090).
 	cleanups bool
-	gen      runGen // cleanup
+	gen      runGen // cleanup, abandon
+	at       int64  // abandon
 }
 
 func decodeMeta(r *rdr) *startMeta {
@@ -393,6 +407,10 @@ func decodeRecord(rec []byte) (record, error) {
 	case recCleanup:
 		out.runID = r.str()
 		out.gen = r.optGen()
+	case recAbandon:
+		out.runID = r.str()
+		out.gen = r.optGen()
+		out.at = r.i()
 	case recEvent, recEventV2:
 		out.runID = r.str()
 		e := &core.Event{}

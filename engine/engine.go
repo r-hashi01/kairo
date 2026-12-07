@@ -137,6 +137,14 @@ type Config struct {
 	// bounds the throughput. 0: FeedLimit/2; negative: never.
 	FeedHold int
 
+	// Abandon names runs that stop Start because their state cannot be
+	// restored, and that the operator gives up (ADR 0094). Start logs each
+	// one's abandonment before it goes on; from then on it is not restored,
+	// and answers as failed with ErrorCodeRunAbandoned, for IdempotencyTTL
+	// (not at all if markers are disabled). A named run that would be
+	// restored stops Start instead; one not found is logged.
+	Abandon []AbandonRun
+
 	// MaxDepth rejects runs nested deeper than this (a workflow called as a
 	// tool from a workflow ...); 0 means no limit.
 	MaxDepth int
@@ -246,6 +254,13 @@ type RunInfo struct {
 	// Trimmed: only the finished-run marker is left (ADR 0027); Status and
 	// FinishedAt are set, the output and other details are gone.
 	Trimmed bool `json:"trimmed,omitempty"`
+	// ErrorCode tells, in a stable form, why a failed run failed when the
+	// engine knows a reason callers branch on: ErrorCodeRunAbandoned.
+	ErrorCode string `json:"error_code,omitempty"`
+	// Generation tells which run with this id answers (ADR 0092): the one
+	// FeedEntry.Generation names. Empty for a run without one, or a marker
+	// written before generations.
+	Generation string `json:"generation,omitempty"`
 	// Exceptions counts steps that failed into their on_error strategy;
 	// Dify reports such a run as partial-succeeded (ADR 0030).
 	Exceptions int `json:"exceptions,omitempty"`
@@ -261,7 +276,7 @@ type RunInfo struct {
 	// creationOrder is store-local durable metadata used by Children and
 	// List (ADR 0083). It is deliberately not part of the public JSON API.
 	creationOrder int64
-	// gen is the run's generation (ADR 0092); not part of the API.
+	// gen is the run's generation (ADR 0092), as Generation says it.
 	gen runGen
 	// Input is the run's input, as it was submitted: given by GetInput
 	// only (for a run not finished), not by Get.
@@ -404,6 +419,17 @@ func New(cfg Config) (*Engine, error) {
 	}
 	if cfg.Observe == nil {
 		cfg.Observe = obs.Discard
+	}
+	for _, a := range cfg.Abandon {
+		if err := a.check(); err != nil {
+			return nil, err
+		}
+	}
+	if len(cfg.Abandon) > 0 && cfg.IdempotencyTTL < 0 {
+		// An abandoned run answers through its marker (ADR 0094, decision
+		// 4): without markers nothing would say how it ended, and a
+		// subscriber that looks the run up would never see it end.
+		return nil, errors.New("engine: Abandon needs finished-run markers (IdempotencyTTL must not be negative)")
 	}
 	e := &Engine{
 		cfg:          cfg,
@@ -580,8 +606,20 @@ func (e *Engine) Start() error {
 			s.feedBound = h.bounds[s.id]
 		}
 	}
-	for _, s := range e.shards {
-		if err := s.recover(); err != nil {
+	// Every shard's logs are read, and every run named to be abandoned is
+	// checked, before any shard logs an abandonment (ADR 0094).
+	rcs := make([]*recovery, len(e.shards))
+	for i, s := range e.shards {
+		rc, err := s.loadRecovery()
+		if err != nil {
+			return fmt.Errorf("shard %d: %w", s.id, err)
+		}
+		rcs[i] = rc
+	}
+	for i, s := range e.shards {
+		err := s.recover(rcs[i])
+		rcs[i] = nil // its records, decoded: not held while the next shard restores
+		if err != nil {
 			return fmt.Errorf("shard %d: %w", s.id, err)
 		}
 	}
@@ -804,6 +842,8 @@ type SubmitResult struct {
 	// Existing: the run id was already running or recently finished; no
 	// new run was started (the id is an idempotency key, ADR 0023).
 	Existing bool `json:"existing"`
+	// ErrorCode: the existing run failed for this reason (RunInfo.ErrorCode).
+	ErrorCode string `json:"error_code,omitempty"`
 }
 
 var (
@@ -870,7 +910,13 @@ func (e *Engine) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, e
 		return SubmitResult{}, fmt.Errorf("%w: %s", ErrTier, tier)
 	}
 	if req.RunID != "" {
-		return e.submitID(ctx, req, p, tier, req.RunID, false)
+		res, err := e.submitID(ctx, req, p, tier, req.RunID, false)
+		if err == nil && res.Existing {
+			if en, ok := e.marker(res.RunID); ok && en.abandoned {
+				res.ErrorCode = ErrorCodeRunAbandoned
+			}
+		}
+		return res, err
 	}
 	for range generatedRunIDAttempts {
 		id, err := e.newRunID()
@@ -1482,6 +1528,12 @@ func (e *Engine) trimmed(runID string) (RunInfo, bool, error) {
 		ri.Plan = "kairo.workflow"
 	}
 	ri.CreatedAt, ri.UpdatedAt = en.created, en.updated
+	if en.known && !en.run.legacy() {
+		ri.gen, ri.Generation = en.run, en.run.String()
+	}
+	if en.abandoned {
+		ri.Error, ri.ErrorCode = errRunAbandoned.Error(), ErrorCodeRunAbandoned
+	}
 	if en.kept {
 		if !en.known {
 			// Kept before generations: which run it belongs to cannot be

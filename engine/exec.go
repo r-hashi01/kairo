@@ -222,6 +222,9 @@ func (e *Engine) deleteBlobs(runID string, gen runGen) error {
 	if !ok {
 		return nil
 	}
+	if kept, err := e.legacyPreserved(runID, gen); kept || err != nil {
+		return err
+	}
 	if err := g.DeleteGroup(runGroup(runID, gen)); err != nil {
 		if errors.Is(err, blob.ErrNoGroups) {
 			return nil
@@ -229,6 +232,15 @@ func (e *Engine) deleteBlobs(runID string, gen runGen) error {
 		return err
 	}
 	return nil
+}
+
+// deleteSnap deletes a run's snapshot, unless it is kept for an abandoned
+// run without a generation (legacyPreserved).
+func (e *Engine) deleteSnap(runID string, gen runGen) error {
+	if kept, err := e.legacyPreserved(runID, gen); kept || err != nil {
+		return err
+	}
+	return e.snaps.Delete(snapKey(runID, gen))
 }
 
 // externalize stores out as a blob and returns the envelope that replaces

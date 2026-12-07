@@ -65,7 +65,16 @@ func Main(storage Storage) {
 		idemTTL      = flag.Duration("idempotency-ttl", 24*time.Hour, "how long finished run ids stay idempotency keys across restarts (negative disables)")
 		storeNS      = flag.String("store-namespace", "kairod", "with KAIRO_STORE: the namespace of this kairod's data in the database")
 		storeInsec   = flag.Bool("store-allow-insecure", false, "with KAIRO_STORE: allow a connection without verified TLS (tests and trusted local setups only)")
+		abandon      []engine.AbandonRun
 	)
+	flag.Func("abandon", "abandon a run that stops the start because its state cannot be restored, named as the error names it: <run id>@<tier>:<generation> (repeatable; ADR 0094)", func(v string) error {
+		a, err := engine.ParseAbandonRun(v)
+		if err != nil {
+			return err
+		}
+		abandon = append(abandon, a)
+		return nil
+	})
 	flag.Parse()
 	maxCallbackBody, err := httpaction.NormalizeMaxBody(*callbackMax)
 	if err != nil {
@@ -153,6 +162,7 @@ func Main(storage Storage) {
 		NoSync:         *noSync,
 		DefaultTier:    tier,
 		IdempotencyTTL: *idemTTL,
+		Abandon:        abandon,
 		Admission: sched.AdmissionConfig{
 			MaxActive: *maxActive, MaxQueued: *maxQueued,
 			MaxActivePerTenant: func(string) int { return *perTenant }, MaxStarting: *maxStarting,

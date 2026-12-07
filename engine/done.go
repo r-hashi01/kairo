@@ -21,10 +21,16 @@ import (
 // Marker version 2 adds kept (ADR 0050), version 3 adds parent (ADR 0067),
 // version 4 adds code-workflow listing metadata (ADR 0068), and version 5
 // adds the store-local creation ordinal (ADR 0083), and version 6 the run's
-// generation (ADR 0092). This version writes only version 6: binaries
-// predating generations reject it, and a marker of an earlier version is
-// known to come from before them.
-const markerVersion = 6
+// generation (ADR 0092). This version writes version 6 for every marker
+// but an abandoned run's: binaries predating generations reject it, and a
+// marker of an earlier version is known to come from before them.
+//
+// Version 7 adds abandoned (ADR 0094). Only the marker of an abandoned run
+// is written as version 7, so a done log without one is still read by
+// binaries predating abandonment.
+const markerVersion = 7
+
+const markerVersionGen = 6
 
 type marker struct {
 	runID         string
@@ -45,6 +51,9 @@ type marker struct {
 	// generations cannot say which run its kept output belongs to.
 	run   runGen
 	known bool
+	// abandoned: an operator abandoned the run when its state could not be
+	// restored (ADR 0094). Its status is failed.
+	abandoned bool
 }
 
 // keptKey is where a finished run's kept output is (ADR 0050). Not under
@@ -71,7 +80,12 @@ func keptKey(runID string, run runGen, known bool, gen uint64) string {
 
 var errBadMarker = errors.New("engine: malformed done-log record")
 
-func encodeMarker(b []byte, m marker) []byte { return encodeMarkerVersion(b, m, markerVersion) }
+func encodeMarker(b []byte, m marker) []byte {
+	if m.abandoned {
+		return encodeMarkerVersion(b, m, markerVersion)
+	}
+	return encodeMarkerVersion(b, m, markerVersionGen)
+}
 
 // encodeMarkerVersion writes m as version writes it; only tests write a
 // version other than markerVersion (to read markers of earlier versions).
@@ -105,6 +119,13 @@ func encodeMarkerVersion(b []byte, m marker, version byte) []byte {
 			b = append(b, 1)
 			b = append(b, m.run[:]...)
 		}
+	}
+	if version >= 7 {
+		var flags byte
+		if m.abandoned {
+			flags |= 1
+		}
+		b = append(b, flags)
 	}
 	return b
 }
@@ -190,6 +211,12 @@ func decodeMarker(rec []byte) (marker, error) {
 			return m, errBadMarker
 		}
 	}
+	if version >= 7 && ok1 && ok2 {
+		if len(rec) == 0 || rec[0]&^1 != 0 {
+			return m, errBadMarker
+		}
+		m.abandoned, rec = rec[0]&1 != 0, rec[1:]
+	}
 	if !ok1 || !ok2 || len(rec) != 0 {
 		return m, errBadMarker
 	}
@@ -210,6 +237,7 @@ type doneEntry struct {
 	gen           uint64 // see marker
 	run           runGen // see marker
 	known         bool   // see marker
+	abandoned     bool   // see marker
 }
 
 // doneIndex is written by the shard loop and read by Submit, Get and Wait.
@@ -302,7 +330,8 @@ func (e *Engine) marker(id string) (doneEntry, bool) {
 
 func doneFromMarker(m marker, lsn uint64) doneEntry {
 	return doneEntry{at: m.at, lsn: lsn, status: m.status, parent: m.parent, workflow: m.workflow, meta: m.meta,
-		creationOrder: m.creationOrder, created: m.created, updated: m.updated, kept: m.kept, gen: m.gen, run: m.run, known: m.known}
+		creationOrder: m.creationOrder, created: m.created, updated: m.updated, kept: m.kept, gen: m.gen, run: m.run, known: m.known,
+		abandoned: m.abandoned}
 }
 
 // addMarker logs a marker for a finished run; after runs once it is
