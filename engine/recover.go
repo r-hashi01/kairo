@@ -476,6 +476,15 @@ func (s *shard) recover(rc *recovery) error {
 	for _, r := range toRecover {
 		s.event(r, core.Event{Kind: core.EvRecover})
 	}
+	slices.SortStableFunc(regenerated, func(a, b regenTraces) int {
+		return cmp.Or(cmp.Compare(a.r.tier, b.r.tier), cmp.Compare(a.lsn, b.lsn))
+	})
+	for _, g := range regenerated {
+		s.feedTraces(g.r, g.lsn, g.tr)
+	}
+	for _, r := range toRecover {
+		s.event(r, core.Event{Kind: core.EvRecover})
+	}
 	if len(unmarked) > 0 {
 		if err := s.writeMarkers(unmarked); err != nil {
 			return fmt.Errorf("done log: %w", err)

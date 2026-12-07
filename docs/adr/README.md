@@ -99,5 +99,6 @@
 | [0092](0092-identify-run-incarnations-across-tiers.md) | 再利用される実行 ID の各世代を識別し、独立したログの順序から世代を推定しない | 承認 |
 | [0093](0093-a-failed-log-lane-holds-no-shared-admission.md) | ログが恒久的に失敗したレーンは止め、そのレーンの実行は共有の受付の枠を持たない | 承認 |
 | [0094](0094-abandon-only-named-runs-and-log-the-decision.md) | 起動を止めた実行は、運用者が名指ししたときだけ諦め、その判断を実行のログに残す | 承認（2026-12-07） |
+| [0095](0095-keep-what-abandoned-runs-left-apart-from-their-logs.md) | 諦めた世代が残したデータの所属は、確かめた削除が済むまで耐久化し、その実行のログの退役とは切り離す | 承認（2026-12-07） |
 
 0001〜0015 は v0 の実装時に下した判断を後からまとめて起票したもので、2026-10-01 に承認されました。
