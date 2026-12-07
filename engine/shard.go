@@ -123,7 +123,6 @@ type held struct {
 type run struct {
 	id            string
 	gen           runGen // ADR 0092; zero for a legacy run
-	genName       string // gen as RunInfo.Generation says it, made once (genString)
 	parent        string
 	workflow      string
 	meta          json.RawMessage
@@ -1407,13 +1406,13 @@ func (s *shard) pin(r *run) {
 	p.queued = r
 }
 
-// genString is r's generation as RunInfo.Generation and FeedEntry say it:
-// made once per run, not per trace (ADR 0041).
+// genString is r's generation as RunInfo.Generation and FeedEntry say it.
+// It is made when asked, not kept: every run would pay for it (ADR 0041).
 func (r *run) genString() string {
-	if r.genName == "" && !r.gen.legacy() {
-		r.genName = r.gen.String()
+	if r.gen.legacy() {
+		return ""
 	}
-	return r.genName
+	return r.gen.String()
 }
 
 func (r *run) pin() uint64 {
