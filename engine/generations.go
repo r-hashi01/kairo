@@ -3,7 +3,6 @@ package engine
 import (
 	"errors"
 	"fmt"
-	"log"
 	"strings"
 
 	"github.com/r-hashi01/kairo/blob"
@@ -50,7 +49,7 @@ func (s *shard) resolveGenerations(id string, xs []*recovered) ([]*recovered, er
 	var where []string
 	legacy := 0
 	for _, x := range xs {
-		where = append(where, fmt.Sprintf("%s:%s", x.tier, x.meta.Gen))
+		where = append(where, x.name(id))
 		if x.meta.Gen.legacy() {
 			legacy++
 		}
@@ -87,7 +86,6 @@ func (s *shard) resolveGenerations(id string, xs []*recovered) ([]*recovered, er
 		if u.meta.Gen.legacy() {
 			return nil, fmt.Errorf("run %s: %w: a run without a generation is unfinished while a later one exists (%s)", id, errGenerationAmbiguous, found)
 		}
-		log.Printf("kairo: shard %d: run %s: recovering generation %s; earlier generations of this id are left as they are (%s)", s.id, id, u.meta.Gen, found)
 		return running, nil
 	}
 	return nil, fmt.Errorf("run %s: %w: several unfinished generations (%s)", id, errGenerationAmbiguous, found)

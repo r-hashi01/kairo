@@ -164,7 +164,7 @@ func (f *feed) trim(p *partition) {
 			k := [2]int{e.cur.Shard, int(e.cur.Tier)}
 			f.pending[k] = e.cur
 		}
-		if e.ev.Kind == "run_end" {
+		if e.ev.Kind == "run_end" || e.ev.Kind == "run_abandoned" {
 			delete(p.plans, e.ev.Run)
 		}
 		if e.cur.LSN == 0 {
@@ -482,7 +482,7 @@ var kinds = map[core.TraceKind]string{
 	core.TrRunStart: "run_start", core.TrNodeStart: "node_start", core.TrNodeEnd: "node_end",
 	core.TrNodeSkip: "node_skip", core.TrNodeRetry: "node_retry", core.TrNodeReview: "node_review",
 	core.TrRoundStart: "round_start", core.TrRoundEnd: "round_end", core.TrVarUpdate: "var_update",
-	core.TrRunEnd: "run_end",
+	core.TrRunEnd: "run_end", core.TrRunAbandoned: "run_abandoned",
 }
 
 // PartitionState describes a partition with entries not yet acknowledged:

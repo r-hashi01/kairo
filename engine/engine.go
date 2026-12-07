@@ -137,6 +137,14 @@ type Config struct {
 	// bounds the throughput. 0: FeedLimit/2; negative: never.
 	FeedHold int
 
+	// Abandon names runs that stop Start because their state cannot be
+	// restored, and that the operator gives up (ADR 0094). Start logs each
+	// one's abandonment before it goes on; from then on it is not restored,
+	// and answers as failed with ErrorCodeRunAbandoned, for IdempotencyTTL
+	// (not at all if markers are disabled). A named run that would be
+	// restored stops Start instead; one not found is logged.
+	Abandon []AbandonRun
+
 	// MaxDepth rejects runs nested deeper than this (a workflow called as a
 	// tool from a workflow ...); 0 means no limit.
 	MaxDepth int
@@ -246,6 +254,9 @@ type RunInfo struct {
 	// Trimmed: only the finished-run marker is left (ADR 0027); Status and
 	// FinishedAt are set, the output and other details are gone.
 	Trimmed bool `json:"trimmed,omitempty"`
+	// ErrorCode tells, in a stable form, why a failed run failed when the
+	// engine knows a reason callers branch on: ErrorCodeRunAbandoned.
+	ErrorCode string `json:"error_code,omitempty"`
 	// Exceptions counts steps that failed into their on_error strategy;
 	// Dify reports such a run as partial-succeeded (ADR 0030).
 	Exceptions int `json:"exceptions,omitempty"`
@@ -404,6 +415,11 @@ func New(cfg Config) (*Engine, error) {
 	}
 	if cfg.Observe == nil {
 		cfg.Observe = obs.Discard
+	}
+	for _, a := range cfg.Abandon {
+		if err := a.check(); err != nil {
+			return nil, err
+		}
 	}
 	e := &Engine{
 		cfg:          cfg,
@@ -804,6 +820,8 @@ type SubmitResult struct {
 	// Existing: the run id was already running or recently finished; no
 	// new run was started (the id is an idempotency key, ADR 0023).
 	Existing bool `json:"existing"`
+	// ErrorCode: the existing run failed for this reason (RunInfo.ErrorCode).
+	ErrorCode string `json:"error_code,omitempty"`
 }
 
 var (
@@ -870,7 +888,13 @@ func (e *Engine) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, e
 		return SubmitResult{}, fmt.Errorf("%w: %s", ErrTier, tier)
 	}
 	if req.RunID != "" {
-		return e.submitID(ctx, req, p, tier, req.RunID, false)
+		res, err := e.submitID(ctx, req, p, tier, req.RunID, false)
+		if err == nil && res.Existing {
+			if en, ok := e.marker(res.RunID); ok && en.abandoned {
+				res.ErrorCode = ErrorCodeRunAbandoned
+			}
+		}
+		return res, err
 	}
 	for range generatedRunIDAttempts {
 		id, err := e.newRunID()
@@ -1482,6 +1506,9 @@ func (e *Engine) trimmed(runID string) (RunInfo, bool, error) {
 		ri.Plan = "kairo.workflow"
 	}
 	ri.CreatedAt, ri.UpdatedAt = en.created, en.updated
+	if en.abandoned {
+		ri.Error, ri.ErrorCode = errRunAbandoned.Error(), ErrorCodeRunAbandoned
+	}
 	if en.kept {
 		if !en.known {
 			// Kept before generations: which run it belongs to cannot be

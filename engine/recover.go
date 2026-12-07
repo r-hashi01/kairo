@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"strings"
 
 	"github.com/r-hashi01/kairo/blob"
 	"github.com/r-hashi01/kairo/core"
@@ -29,6 +30,10 @@ type recovered struct {
 	// record, 0 if none.
 	cleanups bool
 	cleanup  uint64
+	// abandoned: LSN of its abandonment record (ADR 0094), 0 if none;
+	// abandonAt: when it was abandoned (unix ms).
+	abandoned uint64
+	abandonAt int64
 }
 
 // cleanedUp: a cleanup record of the run follows its latest checkpoint
@@ -101,6 +106,10 @@ func (s *shard) recover() error {
 				if x := cur[r.runID]; x != nil && x.meta.Gen == r.gen {
 					x.cleanup = lsn
 				}
+			case recAbandon:
+				if x := cur[r.runID]; x != nil && x.meta.Gen == r.gen {
+					x.abandoned, x.abandonAt = lsn, r.at
+				}
 			case recEvent, recEventV2:
 				if x := cur[r.runID]; x != nil {
 					x.events = append(x.events, lsnEvent{lsn: lsn, ev: r.ev})
@@ -168,38 +177,14 @@ func (s *shard) recover() error {
 		if p == nil {
 			return fmt.Errorf("run %s: %w: %s@%s", id, errPlanMissing, x.meta.Plan, x.meta.PlanHash)
 		}
-		st := core.NewState(id)
-		var from uint64
-		haveSnap := false
-		var unreadable error // a snapshot that is there but cannot be read
-		if x.tier >= TierFile {
-			if data, err := s.e.snaps.Get(snapKey(id, x.meta.Gen)); err == nil {
-				if lsn, snap, err := decodeSnapshot(data); err == nil {
-					st, from, haveSnap = snap, lsn, true
-				} else {
-					unreadable = err
-				}
-			} else if err != blob.ErrNotFound {
-				return err
-			}
+		st, from, haveSnap, unreadable, err := s.readSnapshot(id, x)
+		if err != nil {
+			return err
 		}
-		if haveSnap && from < x.cpLSN {
-			// The log says a newer snapshot was stored. Snapshot writes only
-			// ever move forward, so this one was put back: refuse to run on
-			// state older than the log.
-			return fmt.Errorf("run %s: snapshot covers LSN %d but the log checkpointed LSN %d: %w", id, from, x.cpLSN, seal.ErrTampered)
+		if err := x.stateErr(id, from, haveSnap, unreadable); err != nil {
+			return err
 		}
 		if x.startLSN == 0 && !haveSnap {
-			// Its start record is retired, and no cleanup record says its
-			// state is no longer needed (ADR 0090).
-			switch {
-			case unreadable != nil:
-				// A snapshot is written whole and deleted whole: one that
-				// cannot be read is damage, whatever wrote the log.
-				return fmt.Errorf("run %s: %w: its snapshot cannot be read (%v); its records and blobs are kept", id, errRunStateLost, unreadable)
-			case x.cleanups:
-				return fmt.Errorf("run %s: %w: no snapshot and no cleanup record; its records and blobs are kept", id, errRunStateLost)
-			}
 			// Its checkpoint predates cleanup records: a run cleaned up and
 			// one that lost its snapshot look the same. It is not restored,
 			// as before, but its blobs are kept: a cleaned-up run has none
@@ -352,10 +337,56 @@ func (s *shard) recover() error {
 		}
 		return nil
 	}
+	named := map[string][]AbandonRun{}
+	for _, a := range s.e.cfg.Abandon {
+		if s.e.shardFor(a.RunID) == s {
+			named[a.RunID] = append(named[a.RunID], a)
+		}
+	}
+	for id, ns := range named {
+		if !seen[id] {
+			for _, n := range ns {
+				log.Printf("kairo: shard %d: run %s, named to be abandoned, is not in the logs", s.id, n)
+			}
+		}
+	}
+	// Abandonments first, once every name is checked: their records go to
+	// the logs directly, before restoring any run appends to them (ADR 0094,
+	// decision 3).
+	picks := map[string][]*recovered{}
 	for _, id := range order {
-		xs, err := s.resolveGenerations(id, cands[id])
+		pick, err := s.pickNamed(id, cands[id], named[id])
 		if err != nil {
 			return err
+		}
+		picks[id] = pick
+	}
+	for _, id := range order {
+		for _, x := range picks[id] {
+			if err := s.logAbandon(id, x); err != nil {
+				return err
+			}
+		}
+	}
+	for _, id := range order {
+		var live, gone []*recovered
+		for _, x := range cands[id] {
+			if x.abandoned != 0 {
+				gone = append(gone, x)
+			} else {
+				live = append(live, x)
+			}
+		}
+		xs, err := s.resolveGenerations(id, live)
+		if err != nil {
+			return err
+		}
+		if len(gone) > 0 && len(xs) > 0 && s.abandonedCurrent(id, gone, xs) {
+			log.Printf("kairo: shard %d: run %s: its current generation was abandoned; earlier generations of this id are left as they are", s.id, id)
+			xs = nil
+		}
+		if len(xs) == 1 && len(live) > 1 {
+			log.Printf("kairo: shard %d: run %s: recovering generation %s; earlier generations of this id are left as they are", s.id, id, xs[0].meta.Gen)
 		}
 		marked := len(unmarked)
 		owner := -1
@@ -377,7 +408,16 @@ func (s *shard) recover() error {
 		if len(unmarked)-marked > 1 {
 			// Finished generations of one id, each unmarked: which marker
 			// answers for the id cannot be told (ADR 0092).
-			return fmt.Errorf("run %s: %w: several finished generations have no marker", id, errGenerationAmbiguous)
+			var names []string
+			for _, x := range xs {
+				names = append(names, x.name(id))
+			}
+			return fmt.Errorf("run %s: %w: several finished generations have no marker (%s)", id, errGenerationAmbiguous, strings.Join(names, ", "))
+		}
+		for _, x := range gone {
+			if m := s.keepAbandoned(id, x, regen[x.tier], unmarked[marked:]); m != nil {
+				unmarked = append(unmarked, *m)
+			}
 		}
 	}
 	if len(unmarked) > 0 {
@@ -391,5 +431,53 @@ func (s *shard) recover() error {
 	}
 	s.flush()
 	s.rearm()
+	return nil
+}
+
+// readSnapshot reads x's snapshot: the state it holds and the LSN it
+// covers (a new state if there is none), or unreadable, if it is there but
+// cannot be read.
+func (s *shard) readSnapshot(id string, x *recovered) (st *core.State, from uint64, haveSnap bool, unreadable, err error) {
+	st = core.NewState(id)
+	if x.tier < TierFile {
+		return st, 0, false, nil, nil
+	}
+	data, err := s.e.snaps.Get(snapKey(id, x.meta.Gen))
+	if err == blob.ErrNotFound {
+		return st, 0, false, nil, nil
+	}
+	if err != nil {
+		return nil, 0, false, nil, err
+	}
+	lsn, snap, err := decodeSnapshot(data)
+	if err != nil {
+		return st, 0, false, err, nil
+	}
+	return snap, lsn, true, nil, nil
+}
+
+// stateErr says why x cannot be restored from its snapshot (from, haveSnap,
+// unreadable: readSnapshot) and records: errRunStateLost, or the snapshot
+// was put back (seal.ErrTampered). An operator may abandon such a run (ADR
+// 0094): the error names it as Config.Abandon takes it.
+func (x *recovered) stateErr(id string, from uint64, haveSnap bool, unreadable error) error {
+	if haveSnap && from < x.cpLSN {
+		// The log says a newer snapshot was stored. Snapshot writes only
+		// ever move forward, so this one was put back: refuse to run on
+		// state older than the log.
+		return fmt.Errorf("run %s: snapshot covers LSN %d but the log checkpointed LSN %d: %w", x.name(id), from, x.cpLSN, seal.ErrTampered)
+	}
+	if x.startLSN == 0 && !haveSnap {
+		// Its start record is retired, and no cleanup record says its
+		// state is no longer needed (ADR 0090).
+		switch {
+		case unreadable != nil:
+			// A snapshot is written whole and deleted whole: one that
+			// cannot be read is damage, whatever wrote the log.
+			return fmt.Errorf("run %s: %w: its snapshot cannot be read (%v); its records and blobs are kept", x.name(id), errRunStateLost, unreadable)
+		case x.cleanups:
+			return fmt.Errorf("run %s: %w: no snapshot and no cleanup record; its records and blobs are kept", x.name(id), errRunStateLost)
+		}
+	}
 	return nil
 }

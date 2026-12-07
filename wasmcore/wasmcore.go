@@ -187,17 +187,18 @@ type Command struct {
 }
 
 var traceKinds = map[core.TraceKind]string{
-	core.TrRunStart:   "run_start",
-	core.TrNodeStart:  "node_start",
-	core.TrNodeEnd:    "node_end",
-	core.TrNodeSkip:   "node_skip",
-	core.TrNodeRetry:  "node_retry",
-	core.TrNodeReview: "node_review",
-	core.TrRoundStart: "round_start",
-	core.TrRoundEnd:   "round_end",
-	core.TrVarUpdate:  "var_update",
-	core.TrRunEnd:     "run_end",
-	core.TrNodeWait:   "node_wait",
+	core.TrRunStart:     "run_start",
+	core.TrNodeStart:    "node_start",
+	core.TrNodeEnd:      "node_end",
+	core.TrNodeSkip:     "node_skip",
+	core.TrNodeRetry:    "node_retry",
+	core.TrNodeReview:   "node_review",
+	core.TrRoundStart:   "round_start",
+	core.TrRoundEnd:     "round_end",
+	core.TrVarUpdate:    "var_update",
+	core.TrRunEnd:       "run_end",
+	core.TrNodeWait:     "node_wait",
+	core.TrRunAbandoned: "run_abandoned",
 }
 
 // Trace is one record of what a transition did (core.Trace, ADR 0034).
