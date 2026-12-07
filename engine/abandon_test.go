@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/r-hashi01/kairo/blob"
 	"github.com/r-hashi01/kairo/core"
 	"github.com/r-hashi01/kairo/ir"
 	"github.com/r-hashi01/kairo/seal"
@@ -1036,5 +1038,76 @@ func TestParseAbandonRun(t *testing.T) {
 		if _, err := ParseAbandonRun(in); err == nil {
 			t.Fatalf("%q was accepted", in)
 		}
+	}
+}
+
+// failingPreservation is a snapshot store whose writes of preservation
+// records fail while fail is set.
+type failingPreservation struct {
+	blob.Store
+	fail atomic.Bool
+}
+
+func (s *failingPreservation) Put(key string, data []byte) error {
+	if s.fail.Load() && strings.HasPrefix(key, "abandoned/") {
+		return errors.New("preservation record write failed")
+	}
+	return s.Store.Put(key, data)
+}
+
+// A preservation record that cannot be written stops Start before any run
+// is cleaned up: the data it keeps would otherwise go with another run of
+// the id. The next Start writes it from the abandonment record already in
+// the log, with no name given (ADR 0095).
+func TestAbandonedDataKeptWhenItsPreservationRecordFails(t *testing.T) {
+	st := newSharedStorage()
+	snaps := &failingPreservation{Store: st.snaps}
+	st.snaps = snaps
+	p := planOf(t, gatePlan)
+	plantLost(t, st, "x", "", TierFile, runGen{}) // abandoned below
+	// Another run of x without a generation, in the other tier, cleaned up.
+	m := &startMeta{RunID: "x", Plan: "gate", PlanHash: p.Hash, Tenant: "t", Tier: TierReplicated}
+	b := wal.Frame(nil, encodeCheckpoint(nil, m, 1))
+	b = wal.Frame(b, encodeCleanup(nil, "x", runGen{}))
+	if err := st.sink("replicated-0").Append(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.snaps.Put(snapKey("x", runGen{}), encodeSnapshot(1, core.NewState("x"))); err != nil {
+		t.Fatal(err)
+	}
+	kept := func(when string) {
+		t.Helper()
+		if _, err := st.blobs.Get(runGroup("x", runGen{}) + "/b"); err != nil {
+			t.Fatalf("%s: the blob: %v, want it kept", when, err)
+		}
+		if _, err := st.snaps.Get(snapKey("x", runGen{})); err != nil {
+			t.Fatalf("%s: the snapshot: %v, want it kept", when, err)
+		}
+	}
+	name := AbandonRun{RunID: "x", Tier: TierFile, Generation: "legacy"}
+
+	snaps.fail.Store(true)
+	if e, err := abandonEngine(t, st, nil, name); err == nil {
+		e.Close()
+		t.Fatal("Start succeeded without the preservation record")
+	}
+	kept("after the failed Start")
+	if n := abandonRecords(t, st.sink("file-0"), "x"); n != 1 {
+		t.Fatalf("%d abandonment records, want 1", n)
+	}
+
+	snaps.fail.Store(false)
+	e, err := abandonEngine(t, st, nil)
+	if err != nil {
+		t.Fatalf("Start retrying the preservation record: %v", err)
+	}
+	defer e.Close()
+	kept("after the retry")
+	if _, err := st.snaps.Get(preservedKey(name)); err != nil {
+		t.Fatalf("the preservation record: %v", err)
+	}
+	checkAbandoned(t, e, "x")
+	if n := abandonRecords(t, st.sink("file-0"), "x"); n != 1 {
+		t.Fatalf("%d abandonment records, want 1", n)
 	}
 }

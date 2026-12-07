@@ -36,8 +36,6 @@ type recovered struct {
 	// abandonAt: when it was abandoned (unix ms).
 	abandoned uint64
 	abandonAt int64
-	// preserveErr: writing its preservation record failed (ADR 0095).
-	preserveErr error
 }
 
 // cleanedUp: a cleanup record of the run follows its latest checkpoint
@@ -213,11 +211,16 @@ func (s *shard) recover(rc *recovery) error {
 		}
 	}
 	// Preservation records first (ADR 0095): what they keep is not deleted
-	// by restoring or cleaning up another run of the id.
+	// by restoring or cleaning up another run of the id. One that cannot be
+	// written stops Start before any run is cleaned up; the next Start
+	// writes it from the abandonment record already logged.
 	for _, id := range order {
 		for _, x := range append(slices.Clone(cands[id]), rc.superseded[id]...) {
-			if x.abandoned != 0 {
-				x.preserveErr = s.preserve(id, x)
+			if x.abandoned == 0 {
+				continue
+			}
+			if err := s.preserve(id, x); err != nil {
+				return fmt.Errorf("run %s: writing its preservation record: %w", x.name(id), err)
 			}
 		}
 	}

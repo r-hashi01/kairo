@@ -339,14 +339,10 @@ func (s *shard) keepAbandoned(id string, x *recovered, regen uint64, pending []m
 			ErrType: ErrorCodeRunAbandoned, Err: errRunAbandoned.Error()}}
 		r.feedLSN = x.abandoned
 	}
-	// Its records are kept until its preservation record is durable and the
-	// feed acknowledged its notice; its answer, if it gives one, is durable
-	// in its marker before the loop starts (ADR 0095, decision 2).
-	if x.preserveErr != nil {
-		log.Printf("kairo: shard %d: run %s: writing its preservation record: %v; its records are kept", s.id, x.name(id), x.preserveErr)
-		s.abandoned = append(s.abandoned, r)
-		return mark, notice
-	}
+	// Its preservation record is durable (recover writes it first). Its
+	// records are kept until the feed acknowledged its notice; its answer,
+	// if it gives one, is durable in its marker before the loop starts
+	// (ADR 0095, decision 2).
 	if !s.feedOK(r) {
 		s.abandoned = append(s.abandoned, r)
 		s.waitFeed(r, func() { s.releaseAbandoned(r) })
