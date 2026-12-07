@@ -183,6 +183,19 @@ export interface DestinationLimits {
 
 /** The workflow ran into a call whose result kairo no longer keeps. */
 export class ResultLostError extends Error {}
+/** kairod's error_code of a run an operator abandoned (ADR 0094). */
+export const CODE_RUN_ABANDONED = 'run_abandoned';
+/**
+ * Whether e is a call or child workflow whose run an operator abandoned
+ * because kairod could not restore its state (ADR 0094): a CallError or a
+ * WorkflowError with code CODE_RUN_ABANDONED. It is neither a
+ * ResultLostError nor an ordinary failure, though kairod reports it trimmed
+ * and failed: real steps it had started may or may not have taken effect,
+ * and must be checked in the systems they act on. Nothing retries it.
+ */
+export function isRunAbandoned(e: unknown): boolean {
+	return (e instanceof CallError || e instanceof WorkflowError) && e.code === CODE_RUN_ABANDONED;
+}
 /**
  * The workflow was cancelled. A workflow function that ends with an error
  * whose causes reach a CancelledError (a cancelled call, wait or child
@@ -286,14 +299,17 @@ export class CallError extends Error {
 	readonly status: string;
 	/** The failure as recorded ("" when cancelled). */
 	readonly error: string;
+	/** kairod's error_code: CODE_RUN_ABANDONED for an abandoned run. */
+	readonly code: string;
 
-	constructor(runId: string, action: string, status: string, error = '') {
+	constructor(runId: string, action: string, status: string, error = '', code = '') {
 		const what = action ? `${runId} (${action})` : runId;
 		super(`call ${what} ${status}${error ? `: ${error}` : ''}`, status === 'cancelled' ? { cause: new CancelledError(`call ${runId} cancelled`) } : undefined);
 		this.runId = runId;
 		this.action = action;
 		this.status = status;
 		this.error = error;
+		this.code = code;
 	}
 }
 
@@ -305,11 +321,14 @@ export class WorkflowError extends Error {
 	override name = 'WorkflowError';
 	readonly id: string;
 	readonly error: string;
+	/** kairod's error_code: CODE_RUN_ABANDONED for an abandoned run. */
+	readonly code: string;
 
-	constructor(id: string, error: string, opts?: { cause?: unknown }) {
-		super(`workflow ${id} failed: ${error}`, opts);
+	constructor(id: string, error: string, opts?: { cause?: unknown; code?: string }) {
+		super(`workflow ${id} failed: ${error}`, opts?.cause !== undefined ? { cause: opts.cause } : undefined);
 		this.id = id;
 		this.error = error;
+		this.code = opts?.code ?? '';
 	}
 }
 
@@ -2057,9 +2076,7 @@ export class Kairo {
 				throw e;
 			}
 		}
-		if (r.trimmed) throw new ResultLostError(`call ${runId} finished, but kairo no longer keeps its result`);
-		if (r.status !== 'completed') throw new CallError(runId, calledAction(plan), r.status, r.error ?? '');
-		return r.output;
+		return callResult(runId, plan, r);
 	}
 
 	async childWorkflow(name: string, input: unknown, id: string, ctx: Context): Promise<unknown> {
@@ -2320,8 +2337,30 @@ function causedByCancellation(e: unknown): boolean {
 	return false;
 }
 
+/**
+ * What a finished call r returns. An abandoned run (kairod, ADR 0094) is
+ * told apart from a run whose result is no longer kept, though kairod
+ * reports it trimmed too.
+ * @internal
+ */
+export function callResult(runId: string, plan: string, r: RunInfo): unknown {
+	if (r.error_code === CODE_RUN_ABANDONED) throw new CallError(runId, calledAction(plan), r.status, r.error ?? '', CODE_RUN_ABANDONED);
+	if (r.trimmed) throw new ResultLostError(`call ${runId} finished, but kairo no longer keeps its result`);
+	if (r.status !== 'completed') throw new CallError(runId, calledAction(plan), r.status, r.error ?? '');
+	return r.output;
+}
+
+/**
+ * What a finished child workflow run returns (done).
+ * @internal
+ */
+export function workflowResult(id: string, info: RunInfo): unknown {
+	return done(id, info);
+}
+
 /** The result of a finished workflow run. */
 function done(id: string, info: RunInfo, cause?: unknown): unknown {
+	if (info.error_code === CODE_RUN_ABANDONED) throw new WorkflowError(id, `${info.status}: ${info.error ?? ''}`, { code: CODE_RUN_ABANDONED });
 	if (info.trimmed) throw new ResultLostError(`workflow ${id} finished, but kairo no longer keeps its result`);
 	if (info.status === 'cancelled') throw new CancelledError(`workflow ${id} cancelled`);
 	const out = (info.output as { payload?: { ok: boolean; value?: unknown; error?: string } } | undefined)?.payload;

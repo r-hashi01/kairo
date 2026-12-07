@@ -103,6 +103,9 @@ type CallError struct {
 	Action  string // the action called ("" for a wait)
 	Status  string // "failed" or "cancelled"
 	Message string
+	// Code is kairod's error_code: CodeRunAbandoned (errors.Is
+	// ErrRunAbandoned) for a run an operator abandoned.
+	Code string
 }
 
 func (e *CallError) Error() string {
@@ -119,6 +122,9 @@ func (e *CallError) Error() string {
 func (e *CallError) Unwrap() error {
 	if e.Status == "cancelled" {
 		return ErrCancelled
+	}
+	if e.Code == CodeRunAbandoned {
+		return ErrRunAbandoned
 	}
 	return nil
 }
@@ -1617,6 +1623,9 @@ func callWorkflow(fn workflowFn, c *Context, in json.RawMessage) (v any, err err
 
 // done is the result of a finished workflow run.
 func done(id string, ri RunInfo) (json.RawMessage, error) {
+	if ri.abandoned() {
+		return nil, &WorkflowError{ID: id, Message: ri.Status + ": " + ri.Error, Err: ErrRunAbandoned}
+	}
 	if ri.trimmed {
 		return nil, fmt.Errorf("workflow %s: %w", id, ErrResultLost)
 	}
@@ -1715,6 +1724,17 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in any, 
 			return nil, fmt.Errorf("call %s: %w", runID, ErrStopped)
 		}
 		return nil, err
+	}
+	return callResult(runID, plan, r)
+}
+
+// callResult is what a finished call r returns. An abandoned run (kairod,
+// ADR 0094) is told apart from a run whose result is no longer kept and
+// from an ordinary failure, though it is trimmed and failed too: nothing
+// is retried for it.
+func callResult(runID, plan string, r RunInfo) (json.RawMessage, error) {
+	if r.abandoned() {
+		return nil, &CallError{RunID: runID, Action: calledAction(plan), Status: r.Status, Message: r.Error, Code: r.ErrorCode}
 	}
 	if r.trimmed {
 		return nil, fmt.Errorf("call %s: %w", runID, ErrResultLost)

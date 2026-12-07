@@ -68,6 +68,19 @@ class ResultLostError(Exception):
     """The workflow ran into a call whose result kairo no longer keeps."""
 
 
+CODE_RUN_ABANDONED = "run_abandoned"
+"""kairod's error_code of a run an operator abandoned (ADR 0094)."""
+
+
+class RunAbandonedError(Exception):
+    """An operator abandoned the run because kairod could not restore its
+    state (ADR 0094). It is neither a ResultLostError nor an ordinary
+    failure, though kairod reports it trimmed and failed: real steps it had
+    started may or may not have taken effect, and must be checked in the
+    systems they act on. Nothing retries it. A call raises it as a
+    CallError too, a child workflow as a WorkflowError too."""
+
+
 class Cancelled(Exception):
     """The workflow was cancelled. A workflow function that ends with an
     exception that is, or whose __cause__ chain reaches, a Cancelled (a
@@ -173,17 +186,24 @@ class CallError(RuntimeError):
     run_id: the call's run. action: the action called ("" for a wait).
     status: "failed" or "cancelled". message: the failure as recorded."""
 
-    def __init__(self, run_id: str, action: str, status: str, message: str = "") -> None:
+    def __init__(self, run_id: str, action: str, status: str, message: str = "", code: str = "") -> None:
         what = f"{run_id} ({action})" if action else run_id
         super().__init__(f"call {what} {status}: {message}" if message else f"call {what} {status}")
         self.run_id = run_id
         self.action = action
         self.status = status
         self.message = message
+        # kairod's error_code: CODE_RUN_ABANDONED for an abandoned run.
+        self.code = code
 
 
 class _CancelledCall(CallError, Cancelled):
     """A call that was cancelled: caught as CallError or as Cancelled."""
+
+
+class _AbandonedCall(CallError, RunAbandonedError):
+    """A call whose run was abandoned: caught as CallError or as
+    RunAbandonedError."""
 
 
 def _caused_by_cancellation(e: BaseException | None) -> bool:
@@ -198,9 +218,11 @@ def _caused_by_cancellation(e: BaseException | None) -> bool:
     return False
 
 
-def _call_error(run_id: str, plan: str, status: str, message: str = "") -> CallError:
+def _call_error(run_id: str, plan: str, status: str, message: str = "", code: str = "") -> CallError:
     # The action a call's plan calls ("" for a wait).
     action = plan[len(PLAN_CALL) :] if plan.startswith(PLAN_CALL) else ""
+    if code == CODE_RUN_ABANDONED:
+        return _AbandonedCall(run_id, action, status, message, code)
     if status == "cancelled":
         return _CancelledCall(run_id, action, status, message)
     return CallError(run_id, action, status, message)
@@ -214,6 +236,15 @@ class WorkflowError(RuntimeError):
         super().__init__(f"workflow {id} failed: {message}")
         self.id = id
         self.message = message
+
+
+class _AbandonedWorkflow(WorkflowError, RunAbandonedError):
+    """A child workflow whose run was abandoned: caught as WorkflowError or
+    as RunAbandonedError."""
+
+
+def _abandoned(info: dict[str, Any]) -> bool:
+    return info.get("error_code") == CODE_RUN_ABANDONED
 
 
 def _now_ms() -> int:
@@ -2278,11 +2309,7 @@ class Kairo:
             # A call stopped for review waits for it (ADR 0058, 0066).
             wait_done = getattr(self.backend, "wait_done", None)
             r = await (wait_done or self.backend.wait)(run_id)
-        if r.get("trimmed"):
-            raise ResultLostError(f"call {run_id} finished, but kairo no longer keeps its result")
-        if r.get("status") != "completed":
-            raise _call_error(run_id, plan, str(r.get("status")), r.get("error") or "")
-        return r.get("output")
+        return _call_result(run_id, plan, r)
 
 
 def tick_handler(make: Callable[[], Awaitable[Kairo]]) -> Callable[..., Awaitable[dict[str, Any]]]:
@@ -2332,7 +2359,22 @@ def _duration_ms(d: str | None) -> int | None:
     return int(float(m.group(1)) * {"ms": 1, "s": 1000, "m": 60_000, "h": 3_600_000}[m.group(2)])
 
 
+def _call_result(run_id: str, plan: str, r: dict[str, Any]) -> Any:
+    """What a finished call r returns. An abandoned run (kairod, ADR 0094)
+    is told apart from a run whose result is no longer kept, though kairod
+    reports it trimmed too."""
+    if _abandoned(r):
+        raise _call_error(run_id, plan, str(r.get("status")), r.get("error") or "", CODE_RUN_ABANDONED)
+    if r.get("trimmed"):
+        raise ResultLostError(f"call {run_id} finished, but kairo no longer keeps its result")
+    if r.get("status") != "completed":
+        raise _call_error(run_id, plan, str(r.get("status")), r.get("error") or "")
+    return r.get("output")
+
+
 def _done(id: str, info: dict[str, Any], cause: BaseException | None = None) -> Any:
+    if _abandoned(info):
+        raise _AbandonedWorkflow(id, f"{info.get('status')}: {info.get('error', '')}")
     if info.get("trimmed"):
         raise ResultLostError(f"workflow {id} finished, but kairo no longer keeps its result")
     if info.get("status") == "cancelled":
