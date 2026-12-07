@@ -109,6 +109,12 @@ func (s *shard) pickNamed(id string, cands []*recovered, names []AbandonRun) ([]
 			pick = append(pick, cands[i])
 		}
 	}
+	// A kept run without a generation that needs the snapshot it shares
+	// with an abandoned one stops Start here, before anything is logged:
+	// recovery would restore it (wouldRecover, or xs below), and cannot.
+	if err := s.markOwnLog(id, cands, pick); err != nil {
+		return nil, err
+	}
 	if len(pick) == 0 {
 		return nil, nil
 	}
@@ -147,6 +153,13 @@ func (s *shard) pickNamed(id string, cands []*recovered, names []AbandonRun) ([]
 			return nil, fmt.Errorf("run %s: %w: the generations not named would still stop Start: %w", id, errAbandonNotStuck, err)
 		}
 		return pick, nil
+	}
+	for _, x := range xs {
+		if x.ownLog && !slices.Contains(pick, x) {
+			if err := s.stateErr(id, x); err != nil {
+				return nil, err
+			}
+		}
 	}
 	for _, x := range pick {
 		if !slices.Contains(xs, x) {
@@ -414,6 +427,49 @@ func (e *Engine) legacyPreserved(id string, gen runGen) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// markOwnLog marks the runs of id without a generation that share their
+// snapshot's key with one abandoned in another tier: in its logs, named in
+// pick, or before, with its records retired since (its preservation
+// record). Each is restored from its own records only (recovered.ownLog).
+func (s *shard) markOwnLog(id string, cands, pick []*recovered) error {
+	var abandoned [tierCount]bool
+	for _, x := range cands {
+		if x.meta.Gen.legacy() && (x.abandoned != 0 || slices.Contains(pick, x)) {
+			abandoned[x.tier] = true
+		}
+	}
+	for _, x := range cands {
+		if !x.meta.Gen.legacy() || x.tier < TierFile || x.cleanedUp() {
+			continue
+		}
+		for t := TierFile; t < tierCount && !x.ownLog; t++ {
+			if t == x.tier {
+				continue
+			}
+			if abandoned[t] {
+				x.ownLog = true
+				break
+			}
+			_, err := s.e.snaps.Get(preservedKey(AbandonRun{RunID: id, Tier: t, Generation: "legacy"}))
+			if err == nil {
+				x.ownLog = true
+			} else if !errors.Is(err, blob.ErrNotFound) {
+				return fmt.Errorf("run %s: reading preservation records: %w", x.name(id), err)
+			}
+		}
+		if x.ownLog && x.startLSN == 0 {
+			// Without that snapshot, nothing can be mistaken for its state:
+			// it is handled as any run with neither (stateErr).
+			_, err := s.e.snaps.Get(snapKey(id, x.meta.Gen))
+			if err != nil && !errors.Is(err, blob.ErrNotFound) {
+				return fmt.Errorf("run %s: reading its snapshot: %w", x.name(id), err)
+			}
+			x.sharedSnap = err == nil
+		}
+	}
+	return nil
 }
 
 // releaseAbandoned stops keeping r's records (ADR 0095, decision 2).

@@ -38,10 +38,14 @@ type shard struct {
 	// abandoned: runs an operator abandoned (ADR 0094), whose records are
 	// kept: they say which generation the kept snapshot and blobs belong to.
 	abandoned []*run
-	wheel     *timerwheel.Wheel[timerRef]
-	timer     *time.Timer
-	armed     int64 // tick the OS timer is armed for, 0 if none
-	logs      [tierCount]*shardLog
+	// ownLog: runs restored from their own records only (recovered.ownLog).
+	// They stay in memory and are not checkpointed: a snapshot of theirs
+	// would overwrite the one an abandoned run left under the same key.
+	ownLog map[*run]bool
+	wheel  *timerwheel.Wheel[timerRef]
+	timer  *time.Timer
+	armed  int64 // tick the OS timer is armed for, 0 if none
+	logs   [tierCount]*shardLog
 	// doneLog holds finished-run markers (ADR 0027); nil if disabled.
 	doneLog *doneLog
 	cmds    []core.Command
@@ -1511,7 +1515,7 @@ func (s *shard) maybeCompact(l *shardLog) {
 // so its old records can be retired. Only durable state is snapshotted.
 func (s *shard) checkpointLive(r *run) {
 	l := s.logFor(r)
-	if r.tier < TierFile || r.st == nil || r.writing || l == nil || l.durable < r.lastLSN || !s.feedOK(r) {
+	if r.tier < TierFile || r.st == nil || r.writing || l == nil || l.durable < r.lastLSN || !s.feedOK(r) || s.ownLog[r] {
 		return
 	}
 	r.writing, r.compactCP = true, true
@@ -1545,6 +1549,7 @@ func (s *shard) finish(r *run) {
 		s.forgetTree(r.id)
 	}
 	delete(s.runs, r.id)
+	delete(s.ownLog, r)
 	if _, ok := s.drives[r.id]; ok {
 		delete(s.drives, r.id)
 		s.e.notifyDrive()
@@ -1686,7 +1691,7 @@ func (s *shard) forgetTree(id string) {
 // maybeEvict snapshots a run that is only waiting (timers far away,
 // signals, operator review) and drops its state from memory.
 func (s *shard) maybeEvict(r *run) {
-	if r.st == nil || r.done || s.e.cfg.EvictAfter < 0 || !r.st.Quiescent() || r.holds > 0 {
+	if r.st == nil || r.done || s.e.cfg.EvictAfter < 0 || !r.st.Quiescent() || r.holds > 0 || s.ownLog[r] {
 		return
 	}
 	next := int64(-1)

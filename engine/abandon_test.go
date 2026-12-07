@@ -1111,3 +1111,147 @@ func TestAbandonedDataKeptWhenItsPreservationRecordFails(t *testing.T) {
 		t.Fatalf("%d abandonment records, want 1", n)
 	}
 }
+
+// plantLegacyCheckpoint writes, to tier's log, a run of the gate plan
+// without a generation whose start record is retired, and its snapshot
+// (snap/<id>, the key every run of id without a generation has) holding
+// state at lsn.
+func plantLegacyCheckpoint(t *testing.T, st *sharedStorage, id string, tier Tier, lsn uint64, state *core.State) {
+	t.Helper()
+	p := planOf(t, gatePlan)
+	m := &startMeta{RunID: id, Plan: "gate", PlanHash: p.Hash, Tenant: "t", Tier: tier}
+	if err := st.sink(fmt.Sprintf("%s-0", tier)).Append(wal.Frame(nil, encodeCheckpoint(nil, m, lsn))); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.snaps.Put(snapKey(id, runGen{}), encodeSnapshot(lsn, state)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// gateState is the gate plan's state for id after start, and after its
+// signal if signalled.
+func gateState(t *testing.T, id string, signalled bool) *core.State {
+	t.Helper()
+	p := planOf(t, gatePlan)
+	s := core.NewState(id)
+	evs := []*core.Event{{Kind: core.EvStart, At: 1, Data: json.RawMessage(`{}`)}}
+	if signalled {
+		evs = append(evs, &core.Event{Kind: core.EvSignal, At: 2, Name: "go", Data: json.RawMessage(`1`)})
+	}
+	for _, ev := range evs {
+		if _, err := core.Apply(p, s, ev, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
+// Two runs of x without a generation share snap/x. The file one, abandoned,
+// left a finished state there; the replicated one, kept, waits for its
+// signal in its own log. It is restored from its log alone, not from the
+// abandoned run's snapshot, and does not overwrite that snapshot
+// afterwards (ADR 0095).
+func TestKeptLegacyRunIsNotRestoredFromAnAbandonedOnesSnapshot(t *testing.T) {
+	st := newSharedStorage()
+	plantLegacyCheckpoint(t, st, "x", TierFile, 50, gateState(t, "x", true))
+	plantWaiting(t, st, "x", TierReplicated, runGen{})
+	preserved, err := st.snaps.Get(snapKey("x", runGen{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := st.config()
+	c.EvictAfter = time.Millisecond
+	c.Abandon = []AbandonRun{{RunID: "x", Tier: TierFile, Generation: "legacy"}}
+	e := newEngine(t, c)
+	mustPlan(t, e, gatePlan)
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if ri, err := e.Get(context.Background(), "x"); err != nil || ri.Status != "running" || ri.ErrorCode != "" {
+		t.Fatalf("Get x: %+v %v, want the kept run, still waiting", ri, err)
+	}
+	// Another run evicted: a run that may be evicted has been by then.
+	rt := TierReplicated
+	if _, err := e.Submit(context.Background(), SubmitRequest{Plan: "gate", Tenant: "t", Tier: &rt, RunID: "y"}); err != nil {
+		t.Fatal(err)
+	}
+	ry, err := e.Get(context.Background(), "y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { _, err := st.snaps.Get("snap/y#" + ry.Generation); return err == nil })
+	if data, err := st.snaps.Get(snapKey("x", runGen{})); err != nil || string(data) != string(preserved) {
+		t.Fatalf("snap/x: %v, changed: %v; want the abandoned run's, as it was", err, string(data) != string(preserved))
+	}
+	// Restarted without the name: the same, whether the abandoned run's
+	// records are still there or retired (its preservation record says it).
+	e.Close()
+	if e, err = abandonEngine(t, st, nil); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	defer e.Close()
+	if ri, err := e.Get(context.Background(), "x"); err != nil || ri.Status != "running" {
+		t.Fatalf("Get x after a restart: %+v %v, want the kept run, still waiting", ri, err)
+	}
+	e.Signal("x", "go", json.RawMessage(`1`))
+	if ri := wait(t, e, "x"); ri.Status != "completed" {
+		t.Fatalf("the kept run: %+v", ri)
+	}
+	if data, err := st.snaps.Get(snapKey("x", runGen{})); err != nil || string(data) != string(preserved) {
+		t.Fatalf("snap/x after the kept run finished: %v, changed: %v", err, string(data) != string(preserved))
+	}
+}
+
+// The kept run without a generation needs the snapshot it shares with the
+// one named to be abandoned: whose state that is cannot be told. Start stops
+// before the abandonment is logged; naming both abandons both.
+func TestKeptLegacyRunNeedingTheSharedSnapshotStopsStart(t *testing.T) {
+	st := newSharedStorage()
+	plantLegacyCheckpoint(t, st, "x", TierReplicated, 50, gateState(t, "x", false))
+	plantLost(t, st, "x", "", TierFile, runGen{})
+	file := AbandonRun{RunID: "x", Tier: TierFile, Generation: "legacy"}
+	repl := AbandonRun{RunID: "x", Tier: TierReplicated, Generation: "legacy"}
+	if e, err := abandonEngine(t, st, nil, file); !errors.Is(err, errRunStateLost) || !strings.Contains(fmt.Sprint(err), repl.String()) {
+		if e != nil {
+			e.Close()
+		}
+		t.Fatalf("Start naming %s: %v, want errRunStateLost naming %s", file, err, repl)
+	}
+	if n := abandonRecords(t, st.sink("file-0"), "x"); n != 0 {
+		t.Fatalf("%d abandonment records, want none", n)
+	}
+	e, err := abandonEngine(t, st, nil, file, repl)
+	if err != nil {
+		t.Fatalf("Start naming both: %v", err)
+	}
+	defer e.Close()
+	checkAbandoned(t, e, "x")
+	if _, err := st.snaps.Get(snapKey("x", runGen{})); err != nil {
+		t.Fatalf("snap/x: %v, want it kept", err)
+	}
+}
+
+// The kept run without a generation needs no snapshot: an old engine
+// cleaned it up before cleanup records, and none is left to mistake for its
+// state. Naming the other one is accepted, as without the shared key.
+func TestKeptLegacyRunWithoutTheSharedSnapshotDoesNotStopStart(t *testing.T) {
+	st := newSharedStorage()
+	plantLost(t, st, "x", "", TierFile, runGen{})
+	p := planOf(t, gatePlan)
+	m := &startMeta{RunID: "x", Plan: "gate", PlanHash: p.Hash, Tenant: "t", Tier: TierReplicated}
+	b := encodeCheckpoint(nil, m, 1)
+	b[0] = recCheckpoint // the checkpoint record from before cleanup records
+	b = b[:len(b)-1]
+	if err := st.sink("replicated-0").Append(wal.Frame(nil, b)); err != nil {
+		t.Fatal(err)
+	}
+	e, err := abandonEngine(t, st, nil, AbandonRun{RunID: "x", Tier: TierFile, Generation: "legacy"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	e.Close()
+	if n := abandonRecords(t, st.sink("file-0"), "x"); n != 1 {
+		t.Fatalf("%d abandonment records, want 1", n)
+	}
+}

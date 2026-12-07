@@ -36,6 +36,12 @@ type recovered struct {
 	// abandonAt: when it was abandoned (unix ms).
 	abandoned uint64
 	abandonAt int64
+	// ownLog: it has no generation, and one of its id without one, in
+	// another tier, is abandoned: their snapshots share a key, so whose
+	// state is there cannot be told. It is restored from its own records
+	// only, and never writes a snapshot (ADR 0095). sharedSnap: its start
+	// record is retired and that shared snapshot is there.
+	ownLog, sharedSnap bool
 }
 
 // cleanedUp: a cleanup record of the run follows its latest checkpoint
@@ -348,9 +354,9 @@ func (s *shard) recover(rc *recovery) error {
 			// Its snapshot and blobs go once its cleanup record is durable
 			// (ADR 0090), after the feed has acknowledged its traces (ADR
 			// 0034); its records stay (pinned) until they are gone.
-			r := &run{id: id, gen: x.meta.Gen, tier: x.tier, done: true, lastLSN: last, startLSN: x.startLSN, feedLSN: feedLast,
-				cpLSN: x.cpLSN, cpRec: x.cpRec}
-			if x.cpRec > 0 {
+			r := &run{id: id, gen: x.meta.Gen, tier: x.tier, done: true, lastLSN: last, startLSN: x.startLSN, feedLSN: feedLast}
+			if x.cpRec > 0 && !x.ownLog {
+				r.cpLSN, r.cpRec = x.cpLSN, x.cpRec
 				for _, le := range x.events {
 					if le.lsn > x.cpLSN {
 						r.postSnap = le.lsn
@@ -385,7 +391,12 @@ func (s *shard) recover(rc *recovery) error {
 			s.e.addRecoveredChild(r.parent, r.id, false)
 			r.unreached = true
 		}
-		if x.cpRec > 0 {
+		if x.ownLog {
+			if s.ownLog == nil {
+				s.ownLog = map[*run]bool{}
+			}
+			s.ownLog[r] = true
+		} else if x.cpRec > 0 {
 			r.cpLSN, r.cpRec = x.cpLSN, x.cpRec
 			for _, le := range x.events {
 				if le.lsn > x.cpLSN {
@@ -476,15 +487,6 @@ func (s *shard) recover(rc *recovery) error {
 	for _, r := range toRecover {
 		s.event(r, core.Event{Kind: core.EvRecover})
 	}
-	slices.SortStableFunc(regenerated, func(a, b regenTraces) int {
-		return cmp.Or(cmp.Compare(a.r.tier, b.r.tier), cmp.Compare(a.lsn, b.lsn))
-	})
-	for _, g := range regenerated {
-		s.feedTraces(g.r, g.lsn, g.tr)
-	}
-	for _, r := range toRecover {
-		s.event(r, core.Event{Kind: core.EvRecover})
-	}
 	if len(unmarked) > 0 {
 		if err := s.writeMarkers(unmarked); err != nil {
 			return fmt.Errorf("done log: %w", err)
@@ -504,7 +506,7 @@ func (s *shard) recover(rc *recovery) error {
 // cannot be read.
 func (s *shard) readSnapshot(id string, x *recovered) (st *core.State, from uint64, haveSnap bool, unreadable, err error) {
 	st = core.NewState(id)
-	if x.tier < TierFile {
+	if x.tier < TierFile || x.ownLog {
 		return st, 0, false, nil, nil
 	}
 	data, err := s.e.snaps.Get(snapKey(id, x.meta.Gen))
@@ -526,6 +528,9 @@ func (s *shard) readSnapshot(id string, x *recovered) (st *core.State, from uint
 // was put back (seal.ErrTampered). An operator may abandon such a run (ADR
 // 0094): the error names it as Config.Abandon takes it.
 func (x *recovered) stateErr(id string, from uint64, haveSnap bool, unreadable error) error {
+	if x.ownLog && x.sharedSnap && x.startLSN == 0 && !x.cleanedUp() {
+		return fmt.Errorf("run %s: %w: its start record is retired, and its snapshot shares its key with an abandoned run without a generation: whose state it holds cannot be told; its records are kept", x.name(id), errRunStateLost)
+	}
 	if haveSnap && from < x.cpLSN {
 		// The log says a newer snapshot was stored. Snapshot writes only
 		// ever move forward, so this one was put back: refuse to run on

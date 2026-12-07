@@ -108,7 +108,7 @@ func (s *shard) durableState(id string, x *recovered) (st genState, lastAt int64
 	state := core.NewState(id)
 	var from uint64
 	haveSnap := false
-	if x.tier >= TierFile {
+	if x.tier >= TierFile && !x.ownLog {
 		if data, err := s.e.snaps.Get(snapKey(id, x.meta.Gen)); err == nil {
 			if lsn, snap, err := decodeSnapshot(data); err == nil {
 				state, from, haveSnap = snap, lsn, true
