@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -75,7 +76,8 @@ func TestLeftoverBlobsDeletedOnRecovery(t *testing.T) {
 	if err := e2.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Get(leftover); err == nil {
-		t.Fatal("leftover blob of a finished run survived recovery")
-	}
+	// Deleted during Start if the first engine's cleanup record was
+	// durable; else by the cleanup recovery starts for the run, after Start
+	// returns (ADR 0090).
+	waitFor(t, func() bool { _, err := st.Get(leftover); return errors.Is(err, blob.ErrNotFound) })
 }
