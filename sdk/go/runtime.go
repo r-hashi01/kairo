@@ -44,7 +44,10 @@ type RunInfo struct {
 	Input  json.RawMessage `json:"input,omitempty"`
 	Output json.RawMessage `json:"output,omitempty"`
 	Error  string          `json:"error,omitempty"`
-	Parent string          `json:"parent,omitempty"`
+	// ErrorCode is kairod's stable reason of a failure callers branch on:
+	// CodeRunAbandoned (ADR 0094). Empty otherwise.
+	ErrorCode string `json:"error_code,omitempty"`
+	Parent    string `json:"parent,omitempty"`
 	// Workflow names a workflow run's workflow; Meta is what it was started
 	// with (WithMeta). Created and Updated: when the run started and last
 	// changed (ADR 0059).
@@ -61,6 +64,10 @@ type RunInfo struct {
 // Finished reports whether the run is over (completed, failed or
 // cancelled).
 func (r RunInfo) Finished() bool { return doneStatus[r.Status] }
+
+// abandoned: an operator abandoned the run (ADR 0094). Its result is no
+// longer kept either, but that is not why it ended.
+func (r RunInfo) abandoned() bool { return r.ErrorCode == CodeRunAbandoned }
 
 func info(row *RunRow) RunInfo {
 	var version string
