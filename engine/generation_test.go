@@ -312,6 +312,8 @@ func TestBothFinishedGenerationsKeepTheLaterMarker(t *testing.T) {
 // (ADR 0092).
 func TestPreGenerationMarkerOutputThatCannotBeKeptAgainIsUnverified(t *testing.T) {
 	st := newSharedStorage()
+	groups := &groupWatch{Store: st.blobs, deleted: map[string]bool{}}
+	st.blobs = groups
 	start := func() *Engine {
 		c := st.config()
 		c.BlobThreshold = 32
@@ -335,6 +337,9 @@ func TestPreGenerationMarkerOutputThatCannotBeKeptAgainIsUnverified(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The run's blobs left behind would let the restart keep the output
+	// again from them: close only once they are deleted.
+	waitFor(t, func() bool { return groups.wasDeleted(runGroup("k", en.run)) })
 	e1.Close()
 	// As if the marker and the kept output were written before generations.
 	st.mu.Lock()
@@ -353,6 +358,29 @@ func TestPreGenerationMarkerOutputThatCannotBeKeptAgainIsUnverified(t *testing.T
 	if ri, err := e2.Get(context.Background(), "k"); !errors.Is(err, ErrKeptOutputUnverified) {
 		t.Fatalf("after a restart: %+v %v, want ErrKeptOutputUnverified", ri, err)
 	}
+}
+
+// groupWatch records the blob groups whose deletion has returned.
+type groupWatch struct {
+	blob.Store
+	mu      sync.Mutex
+	deleted map[string]bool
+}
+
+func (g *groupWatch) DeleteGroup(group string) error {
+	err := g.Store.(blob.Grouper).DeleteGroup(group)
+	if err == nil {
+		g.mu.Lock()
+		g.deleted[group] = true
+		g.mu.Unlock()
+	}
+	return err
+}
+
+func (g *groupWatch) wasDeleted(group string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.deleted[group]
 }
 
 // The key of an output kept for a run without a generation, since
