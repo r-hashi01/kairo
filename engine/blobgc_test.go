@@ -61,13 +61,17 @@ func TestLeftoverBlobsDeletedOnRecovery(t *testing.T) {
 	e1.Start()
 	id, _ := submit(e1, SubmitRequest{Plan: "big", Tenant: "t", Tier: &ft})
 	e1.Signal(id, "go", nil)
-	wait(t, e1, id)
-	en, _ := e1.marker(id)
+	// The generation Wait answers with: the marker may not be in memory
+	// yet right after it (ADR 0092).
+	g := wait(t, e1, id).gen
+	if g.legacy() {
+		t.Fatal("the run has no generation")
+	}
 	e1.Close()
 	// Simulate the crash: the run's blob is still there, in its
 	// generation's group (ADR 0092).
 	st, _ := blob.NewDir(dir+"/blobs", true)
-	leftover := runGroup(id, en.run) + "/sha256:leftover"
+	leftover := runGroup(id, g) + "/sha256:leftover"
 	st.Put(leftover, []byte("x"))
 
 	e2 := newEngine(t, Config{Shards: 1, DataDir: dir, NoSync: true})
