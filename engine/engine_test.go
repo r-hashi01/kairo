@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -754,11 +755,35 @@ func TestIdleEngineDoesNotWake(t *testing.T) {
 	}
 }
 
+// waitingRunMemoryChild marks the test process that TestWaitingRunMemory
+// starts to measure in.
+const waitingRunMemoryChild = "KAIRO_WAITING_RUN_MEMORY_CHILD"
+
 // Memory of a waiting run. Eviction is disabled here: this is the in-memory
 // cost; evicted runs cost only their snapshot bytes.
+//
+// It is measured in a test process of its own. In one shared with the other
+// tests, heap that they still held when the measurement began (after a GC)
+// can be freed during it, and the difference is then not the runs' (issue
+// #179). A heap that shrank anyway is reported as a measurement that does
+// not hold, not as a cost.
 func TestWaitingRunMemory(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
+	}
+	if os.Getenv(waitingRunMemoryChild) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestWaitingRunMemory$", "-test.count=1", "-test.v")
+		cmd.Env = append(os.Environ(), waitingRunMemoryChild+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("measuring in a process of its own: %v\n%s", err, out)
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.Contains(line, "heap per waiting run") {
+				t.Log(strings.TrimSpace(line))
+			}
+		}
+		return
 	}
 	for _, evict := range []time.Duration{-1, time.Millisecond} {
 		t.Run(fmt.Sprint("evict=", evict > 0), func(t *testing.T) {
@@ -785,8 +810,12 @@ func TestWaitingRunMemory(t *testing.T) {
 			})
 			runtime.GC()
 			runtime.ReadMemStats(&m1)
-			per := float64(m1.HeapAlloc-m0.HeapAlloc) / n
-			t.Logf("heap per waiting run: %.0f bytes", per)
+			before, after := m0.HeapAlloc, m1.HeapAlloc
+			if after < before {
+				t.Fatalf("the measurement does not hold: the heap shrank while %d runs waited (HeapAlloc before=%d, after=%d)", n, before, after)
+			}
+			per := float64(after-before) / n
+			t.Logf("heap per waiting run: %.0f bytes (HeapAlloc before=%d, after=%d)", per, before, after)
 			if per > 20*1024 {
 				t.Fatalf("waiting run costs %.0f bytes (> 20 KB)", per)
 			}
