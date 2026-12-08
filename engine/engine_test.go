@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -755,38 +756,56 @@ func TestIdleEngineDoesNotWake(t *testing.T) {
 	}
 }
 
-// waitingRunMemoryChild marks the test process that TestWaitingRunMemory
-// starts to measure in.
+// waitingRunMemoryChild marks the test process that a case of
+// TestWaitingRunMemory starts to measure in.
 const waitingRunMemoryChild = "KAIRO_WAITING_RUN_MEMORY_CHILD"
+
+// measureInOwnProcess runs test case t, a subtest of TestWaitingRunMemory,
+// alone in a test process of its own, and logs its measurement here. The
+// process is given a time limit, so that one that hangs does not hold the
+// test run.
+func measureInOwnProcess(t *testing.T) {
+	const limit = 5 * time.Minute
+	ctx, cancel := context.WithTimeout(context.Background(), limit+30*time.Second)
+	defer cancel()
+	parent, sub, _ := strings.Cut(t.Name(), "/")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+regexp.QuoteMeta(parent)+"$/^"+regexp.QuoteMeta(sub)+"$",
+		"-test.count=1", "-test.v", "-test.timeout="+limit.String())
+	cmd.Env = append(os.Environ(), waitingRunMemoryChild+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("measuring in a process of its own: %v\n%s", err, out)
+	}
+	n := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.Contains(line, "heap per waiting run") {
+			t.Log(strings.TrimSpace(line))
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("the process of its own made %d measurements, not 1:\n%s", n, out)
+	}
+}
 
 // Memory of a waiting run. Eviction is disabled here: this is the in-memory
 // cost; evicted runs cost only their snapshot bytes.
 //
-// It is measured in a test process of its own. In one shared with the other
-// tests, heap that they still held when the measurement began (after a GC)
-// can be freed during it, and the difference is then not the runs' (issue
-// #179). A heap that shrank anyway is reported as a measurement that does
-// not hold, not as a cost.
+// Each case is measured in a test process of its own. In one shared with the
+// other tests, heap that they still held when the measurement began (after a
+// GC) can be freed during it, and the difference is then not the runs'
+// (issue #179). A heap that shrank anyway is reported as a measurement that
+// does not hold, not as a cost.
 func TestWaitingRunMemory(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
-	if os.Getenv(waitingRunMemoryChild) == "" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestWaitingRunMemory$", "-test.count=1", "-test.v")
-		cmd.Env = append(os.Environ(), waitingRunMemoryChild+"=1")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("measuring in a process of its own: %v\n%s", err, out)
-		}
-		for _, line := range strings.Split(string(out), "\n") {
-			if strings.Contains(line, "heap per waiting run") {
-				t.Log(strings.TrimSpace(line))
-			}
-		}
-		return
-	}
 	for _, evict := range []time.Duration{-1, time.Millisecond} {
 		t.Run(fmt.Sprint("evict=", evict > 0), func(t *testing.T) {
+			if os.Getenv(waitingRunMemoryChild) == "" {
+				measureInOwnProcess(t)
+				return
+			}
 			e := newEngine(t, Config{Shards: 4, EvictAfter: evict})
 			defer e.Close()
 			mustPlan(t, e, `{"name":"w","root":{"kind":"seq","nodes":[
