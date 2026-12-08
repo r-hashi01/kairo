@@ -215,9 +215,20 @@ type Notifier interface {
 // errors, not storage failures, and pass through unchanged.
 type retryStore struct{ Store }
 
+// storeRetry marks a failed Store operation for workflow replay. One that
+// failed after its ctx ended failed for that: it returns ctx's error, not a
+// mark. A driver need not wrap ctx's error in its own (pgx mid-write says
+// "write failed: ... i/o timeout"), and a drive stopping with its process
+// would otherwise be handed over to nobody for a lease period, so that the
+// process of the same name, opened again, could not take it up (issue #178).
 func storeRetry(ctx context.Context, err error) error {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, ErrParentUnavailable) || errors.Is(err, errChildrenUnsettled) || retryWorkflow(err) {
+	if err == nil || errors.Is(err, ErrParentUnavailable) || errors.Is(err, errChildrenUnsettled) || retryWorkflow(err) {
+		return err
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
 	return RetryWorkflow(fmt.Errorf("kairo: store: %w", err))
