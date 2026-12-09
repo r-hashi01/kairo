@@ -22,6 +22,14 @@ func TestEncryptedConformance(t *testing.T) {
 	blobtest.Run(t, blob.Encrypted(blob.NewMem(), keys(t)), blobtest.Options{ArbitraryNames: true})
 }
 
+func TestEncryptedDirConformance(t *testing.T) {
+	d, err := blob.NewDir(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobtest.Run(t, blob.Encrypted(d, keys(t)), blobtest.Options{ArbitraryNames: true})
+}
+
 func TestEncryptedHidesAndAuthenticates(t *testing.T) {
 	inner := blob.NewMem()
 	s := blob.Encrypted(inner, keys(t))

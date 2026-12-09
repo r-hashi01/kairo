@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -38,6 +39,22 @@ type Grouper interface {
 	// + "/" before returning for a durable store.
 	DeleteGroup(group string) error
 }
+
+// GroupLister is implemented by stores that can list the objects of a
+// group (ADR 0096): the engine lists the data whose run is unknown object
+// by object, each by a name and its content. ListGroup calls fn for each
+// object of group (GroupOf of its key is group; not the objects of a group
+// under it, such as run/a/b for run/a), in a stable order, with a name
+// that identifies the object in the store while it is there (not its key:
+// a store may keep only a hash of the key) and its content as the store
+// holds it (sealed, in an encrypted store). A group with no objects calls
+// fn for none.
+type GroupLister interface {
+	ListGroup(group string, fn func(name string, stored []byte) error) error
+}
+
+// ErrNoListing: the store cannot list a group's objects.
+var ErrNoListing = errors.New("blob: store does not list a group's objects")
 
 // RunGroup is the group of a run's blobs.
 func RunGroup(runID string) string { return "run/" + runID }
@@ -117,6 +134,29 @@ func (s *Mem) DeleteGroup(group string) error {
 	return nil
 }
 
+// ListGroup lists group's objects by their keys.
+func (s *Mem) ListGroup(group string, fn func(name string, stored []byte) error) error {
+	s.mu.Lock()
+	var keys []string
+	for k := range s.m {
+		if g, ok := GroupOf(k); ok && g == group {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	data := make([][]byte, len(keys))
+	for i, k := range keys {
+		data[i] = append([]byte(nil), s.m[k]...)
+	}
+	s.mu.Unlock()
+	for i, k := range keys {
+		if err := fn(k, data[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Mem) Len() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -179,6 +219,35 @@ func (s *Dir) DeleteGroup(group string) error {
 	}
 	if err := s.dirSync(filepath.Dir(d)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	return nil
+}
+
+// ListGroup lists group's objects by their file names (hashes of their
+// keys), in order.
+func (s *Dir) ListGroup(group string, fn func(name string, stored []byte) error) error {
+	d := s.groupDir(group)
+	entries, err := os.ReadDir(d)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, en := range entries {
+		if en.IsDir() || strings.HasPrefix(en.Name(), ".tmp-") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(d, en.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // deleted meanwhile
+		}
+		if err != nil {
+			return err
+		}
+		if err := fn(en.Name(), data); err != nil {
+			return err
+		}
 	}
 	return nil
 }

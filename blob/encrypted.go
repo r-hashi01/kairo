@@ -54,6 +54,20 @@ func (s *encStore) DeleteGroup(group string) error {
 	return g.DeleteGroup("run/" + hg[2:])
 }
 
+// ListGroup lists group's objects by their names in the inner store, with
+// their sealed content: neither key is recovered.
+func (s *encStore) ListGroup(group string, fn func(name string, stored []byte) error) error {
+	l, ok := s.inner.(GroupLister)
+	if !ok {
+		return ErrNoListing
+	}
+	hg, err := seal.Name(s.keys, group)
+	if err != nil {
+		return err
+	}
+	return l.ListGroup("run/"+hg[2:], fn)
+}
+
 func (s *encStore) Put(key string, data []byte) error {
 	name, err := s.storedName(key)
 	if err != nil {

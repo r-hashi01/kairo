@@ -90,6 +90,16 @@ func (s *fenceStore) Delete(key string) error {
 	return err
 }
 
+// ListGroup lists the group's objects, if the store can (ADR 0096). It
+// changes nothing: no fence to check.
+func (s *fenceStore) ListGroup(group string, fn func(name string, stored []byte) error) error {
+	l, ok := s.Store.(blob.GroupLister)
+	if !ok {
+		return blob.ErrNoListing
+	}
+	return l.ListGroup(group, fn)
+}
+
 func (s *fenceStore) DeleteGroup(group string) error {
 	g, ok := s.Store.(blob.Grouper)
 	if !ok {

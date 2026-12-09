@@ -651,6 +651,20 @@ func (e *Engine) Start() error {
 		}
 		rcs[i] = rc
 	}
+	// What every shard keeps is noted, with the named runs it found: a run
+	// whose snapshot's key is that of data kept for another run is marked,
+	// then the names are checked (ADR 0096).
+	e.keepNamed(rcs)
+	for i, s := range e.shards {
+		if err := s.markSharedKeys(rcs[i]); err != nil {
+			return fmt.Errorf("shard %d: %w", s.id, err)
+		}
+	}
+	for i, s := range e.shards {
+		if err := s.pickAll(rcs[i]); err != nil {
+			return fmt.Errorf("shard %d: %w", s.id, err)
+		}
+	}
 	for i, s := range e.shards {
 		err := s.recover(rcs[i])
 		rcs[i] = nil // its records, decoded: not held while the next shard restores
@@ -1612,6 +1626,9 @@ func (e *Engine) deleteKept(r keptRef) error {
 	if !r.known {
 		log.Printf("kairo: run %s: an output kept before run generations is left in place (kept/%s/%d)", r.id, r.id, r.gen)
 		return nil
+	}
+	if e.protects(storeBlobs, keptKey(r.id, r.run, r.known, r.gen), false) {
+		return nil // kept for another run with the same key (ADR 0096)
 	}
 	if err := e.blobs.Delete(keptKey(r.id, r.run, r.known, r.gen)); err != nil && !errors.Is(err, blob.ErrNotFound) {
 		log.Printf("kairo: run %s: deleting its kept output: %v", r.id, err)

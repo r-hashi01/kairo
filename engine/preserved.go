@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/r-hashi01/kairo/blob"
@@ -44,11 +45,28 @@ type preservedCatalog struct {
 	// logs. Their data is not deleted yet: the next Start would write
 	// their preservation records again from those records.
 	inLog map[string]bool
+	// unattributed: the data whose run is unknown, by unattributedEntry.id
+	// (ADR 0096); found: what this Start found, to be recorded.
+	unattributed map[string]unattributedEntry
+	found        []unattributedEntry
+	// keep: objects and groups (by unattributedEntry.id) found this Start
+	// to be kept, before their records are written, with the runs (owner)
+	// they are kept for: data whose run is unknown, and the data of runs
+	// to be abandoned. See protects.
+	keep map[string]map[string]bool
+	// index is what protects looks keys up in, built from the records and
+	// keep when stale is set (they changed).
+	index atomic.Pointer[protectIndex]
+	stale atomic.Bool
 }
 
+// catalogVersion 2 adds the data whose run is unknown (ADR 0096).
+const catalogVersion = 2
+
 type catalogFile struct {
-	Version int            `json:"version"`
-	Entries []preservation `json:"entries"`
+	Version      int                 `json:"version"`
+	Entries      []preservation      `json:"entries"`
+	Unattributed []unattributedEntry `json:"unattributed,omitempty"`
 }
 
 func (p preservation) name() AbandonRun {
@@ -100,7 +118,8 @@ func (e *Engine) loadCatalog() error {
 	if c.loaded {
 		return nil
 	}
-	c.entries, c.inLog = map[string]preservation{}, map[string]bool{}
+	c.entries, c.inLog, c.unattributed, c.keep = map[string]preservation{}, map[string]bool{}, map[string]unattributedEntry{}, map[string]map[string]bool{}
+	c.stale.Store(true)
 	data, err := e.snaps.Get(preservedCatalogKey)
 	if errors.Is(err, blob.ErrNotFound) {
 		c.loaded = true
@@ -113,21 +132,28 @@ func (e *Engine) loadCatalog() error {
 	if err := json.Unmarshal(data, &f); err != nil {
 		return fmt.Errorf("reading the catalog of preservation records: %w", err)
 	}
-	if f.Version != 1 {
+	if f.Version != 1 && f.Version != catalogVersion {
 		return fmt.Errorf("reading the catalog of preservation records: version %d is not known to this engine", f.Version)
 	}
 	for _, p := range f.Entries {
 		c.entries[p.name().String()] = p
 	}
+	for _, u := range f.Unattributed {
+		c.unattributed[u.id()] = u
+	}
 	c.loaded = true
 	return nil
 }
 
-// saveCatalog replaces the catalog with entries (c.mu held).
-func (e *Engine) saveCatalog(entries map[string]preservation) error {
-	f := catalogFile{Version: 1, Entries: make([]preservation, 0, len(entries))}
+// saveCatalog replaces the catalog with entries and unattributed (c.mu
+// held).
+func (e *Engine) saveCatalog(entries map[string]preservation, unattributed map[string]unattributedEntry) error {
+	f := catalogFile{Version: catalogVersion, Entries: make([]preservation, 0, len(entries))}
 	for _, name := range slices.Sorted(maps.Keys(entries)) {
 		f.Entries = append(f.Entries, entries[name])
+	}
+	for _, id := range slices.Sorted(maps.Keys(unattributed)) {
+		f.Unattributed = append(f.Unattributed, unattributed[id])
 	}
 	data, err := json.Marshal(f)
 	if err != nil {
@@ -147,10 +173,11 @@ func (e *Engine) catalogAdd(p preservation) error {
 	}
 	next := maps.Clone(c.entries)
 	next[name] = p
-	if err := e.saveCatalog(next); err != nil {
+	if err := e.saveCatalog(next, c.unattributed); err != nil {
 		return err
 	}
 	c.entries = next
+	c.stale.Store(true)
 	return nil
 }
 
@@ -164,10 +191,11 @@ func (e *Engine) catalogRemove(name string) error {
 	}
 	next := maps.Clone(c.entries)
 	delete(next, name)
-	if err := e.saveCatalog(next); err != nil {
+	if err := e.saveCatalog(next, c.unattributed); err != nil {
 		return err
 	}
 	c.entries = next
+	c.stale.Store(true)
 	return nil
 }
 
@@ -306,6 +334,13 @@ func (e *Engine) checkDelete(n AbandonRun) (p preservation, del bool, err error)
 	gen, ok := genOf(p.Generation)
 	if !ok || p.Snapshot != snapKey(p.RunID, gen) || p.Blobs != runGroup(p.RunID, gen) {
 		return p, false, fmt.Errorf("its record names keys that are not its generation's (snapshot %q, blobs %q)", p.Snapshot, p.Blobs)
+	}
+	// Its snapshot and group delete only its own: nothing kept for another
+	// run at those keys, or under its group (which a group delete takes in
+	// some stores).
+	owner := runOwner(p.RunID, p.Generation)
+	if e.keptBesides(storeSnapshots, p.Snapshot, false, owner) || e.keptBesides(storeBlobs, p.Blobs, true, owner) {
+		return p, false, fmt.Errorf("deleting its snapshot %q or its blob group %q would delete data kept for another run", p.Snapshot, p.Blobs)
 	}
 	if inLog {
 		log.Printf("kairo: run %s: its data is kept: its records are still in its log; name it again at a Start after they retire", n)

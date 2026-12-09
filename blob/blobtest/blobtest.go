@@ -76,6 +76,79 @@ func Run(t *testing.T, s blob.Store, o Options) {
 	if g, ok := s.(blob.Grouper); ok {
 		groups(t, s, g)
 	}
+	if l, ok := s.(blob.GroupLister); ok {
+		listing(t, s, l)
+	}
+}
+
+// listing: ListGroup lists exactly the group's objects, each once, by
+// names that stay the same while they are there (ADR 0096).
+func listing(t *testing.T, s blob.Store, l blob.GroupLister) {
+	list := func() map[string][]byte {
+		t.Helper()
+		got := map[string][]byte{}
+		err := l.ListGroup(blob.RunGroup("listed"), func(name string, stored []byte) error {
+			if _, dup := got[name]; dup {
+				t.Errorf("%s listed twice", name)
+			}
+			got[name] = append([]byte(nil), stored...)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ListGroup: %v", err)
+		}
+		return got
+	}
+	if got := list(); len(got) != 0 {
+		t.Fatalf("an empty group lists %d objects", len(got))
+	}
+	in := []string{blob.RunGroup("listed") + "/a", blob.RunGroup("listed") + "/b"}
+	// Not the group's: another group, a group under it (a run whose id
+	// starts with "listed/"), and an object of no group.
+	others := []string{blob.RunGroup("listed-not") + "/c", blob.RunGroup("listed/x") + "/y", "snap/listed"}
+	for _, k := range append(in, others...) {
+		if err := s.Put(k, []byte(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := list()
+	if len(first) != 2 {
+		t.Fatalf("the group lists %d objects, want 2", len(first))
+	}
+	second := list()
+	for name, stored := range first {
+		if again, ok := second[name]; !ok || !bytes.Equal(again, stored) {
+			t.Errorf("%s is not listed the same way twice", name)
+		}
+	}
+	// Put again with other content: listed by the same name, with what it
+	// holds now.
+	if err := s.Put(in[1], []byte("changed")); err != nil {
+		t.Fatal(err)
+	}
+	third := list()
+	if len(third) != 2 {
+		t.Fatalf("after a replace, the group lists %d objects, want 2", len(third))
+	}
+	changed := 0
+	for name, stored := range third {
+		before, ok := first[name]
+		if !ok {
+			t.Fatalf("%s: a new name after a replace", name)
+		}
+		if !bytes.Equal(before, stored) {
+			changed++
+		}
+	}
+	if changed != 1 {
+		t.Fatalf("%d objects listed with other content after one replace, want 1", changed)
+	}
+	if err := s.Delete(in[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := list(); len(got) != 1 {
+		t.Fatalf("after a delete, the group lists %d objects, want 1", len(got))
+	}
 }
 
 // groups: DeleteGroup removes exactly the group's objects (ADR 0024).
