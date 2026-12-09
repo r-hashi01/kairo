@@ -75,9 +75,32 @@ func retireX(t *testing.T, st *sharedStorage, e *Engine) {
 	}
 }
 
-// xData says which of x's kept snapshot, blob and preservation record are
-// there.
-func xData(t *testing.T, st *sharedStorage) (snap, blobs, record bool) {
+// catalogEntry reads n's record from the catalog in st.
+func catalogEntry(t *testing.T, st *sharedStorage, n AbandonRun) (preservation, bool) {
+	t.Helper()
+	data, err := st.snaps.Get(preservedCatalogKey)
+	if errors.Is(err, blob.ErrNotFound) {
+		return preservation{}, false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f catalogFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range f.Entries {
+		if p.name() == n {
+			return p, true
+		}
+	}
+	return preservation{}, false
+}
+
+// xData says which of x's kept snapshot and blob are there, whether its
+// record is in the catalog, and whether a record of its own (as written
+// before the catalog) is.
+func xData(t *testing.T, st *sharedStorage) (snap, blobs, listed, old bool) {
 	t.Helper()
 	there := func(s blob.Store, key string) bool {
 		_, err := s.Get(key)
@@ -86,8 +109,29 @@ func xData(t *testing.T, st *sharedStorage) (snap, blobs, record bool) {
 		}
 		return err == nil
 	}
+	_, listed = catalogEntry(t, st, preservedName())
 	return there(st.snaps, snapKey("x", preservedGen)), there(st.blobs, runGroup("x", preservedGen)+"/b"),
-		there(st.snaps, preservedKey(preservedName()))
+		listed, there(st.snaps, preservedKey(preservedName()))
+}
+
+// asBeforeTheCatalog leaves x's record as an engine before the catalog
+// wrote it: an object of its own, and no catalog.
+func asBeforeTheCatalog(t *testing.T, st *sharedStorage) {
+	t.Helper()
+	p, ok := catalogEntry(t, st, preservedName())
+	if !ok {
+		t.Fatal("x is not in the catalog")
+	}
+	data, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.snaps.Put(preservedKey(preservedName()), data); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.snaps.Delete(preservedCatalogKey); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func listed(e *Engine) []string {
@@ -115,6 +159,10 @@ func TestPreservedListsAnAbandonedRun(t *testing.T) {
 		p.Blobs != runGroup("x", preservedGen) || p.AbandonedAt.IsZero() {
 		t.Fatalf("listed %+v", p)
 	}
+	// The catalog is where the record is: none is written of its own.
+	if _, _, listed, old := xData(t, st); !listed || old {
+		t.Fatalf("in the catalog %v, of its own %v; want the catalog only", listed, old)
+	}
 }
 
 // Its data is kept while its records are in its log: the next Start would
@@ -127,8 +175,8 @@ func TestDeletePreservedWaitsForTheRecordsToRetire(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	if snap, blobs, record := xData(t, st); !snap || !blobs || !record {
-		t.Fatalf("snapshot %v blob %v record %v, want all kept", snap, blobs, record)
+	if snap, blobs, listed, _ := xData(t, st); !snap || !blobs || !listed {
+		t.Fatalf("snapshot %v blob %v record %v, want all kept", snap, blobs, listed)
 	}
 	if got := listed(e); len(got) != 1 {
 		t.Fatalf("listed %v, want x", got)
@@ -155,8 +203,8 @@ func TestDeletePreservedAfterTheRecordsRetire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap, blobs, record := xData(t, st); snap || blobs || record {
-		t.Fatalf("snapshot %v blob %v record %v, want all deleted", snap, blobs, record)
+	if snap, blobs, listed, old := xData(t, st); snap || blobs || listed || old {
+		t.Fatalf("snapshot %v blob %v record %v (of its own %v), want all deleted", snap, blobs, listed, old)
 	}
 	if got := listed(e); len(got) != 0 {
 		t.Fatalf("listed %v, want nothing", got)
@@ -210,14 +258,15 @@ func (s *failingStep) DeleteGroup(group string) error {
 func TestDeletePreservedGoesOnAfterAFailure(t *testing.T) {
 	for _, c := range []struct {
 		name               string
+		old                bool // x's record was written before the catalog
 		snap               bool // the step is the snapshot store's
 		what               func(op, key string) bool
-		snapKept, blobKept bool // after the failure (the record is kept)
+		snapKept, blobKept bool // after the failure (the catalog keeps x)
 	}{
-		{"blobs", false, func(op, key string) bool { return op == "group" && key == runGroup("x", preservedGen) }, true, true},
-		{"snapshot", true, func(op, key string) bool { return op == "delete" && key == snapKey("x", preservedGen) }, true, false},
-		{"record", true, func(op, key string) bool { return op == "delete" && key == preservedKey(preservedName()) }, false, false},
-		{"catalog", true, func(op, key string) bool { return op == "put" && key == preservedCatalogKey }, false, false},
+		{"blobs", false, false, func(op, key string) bool { return op == "group" && key == runGroup("x", preservedGen) }, true, true},
+		{"snapshot", false, true, func(op, key string) bool { return op == "delete" && key == snapKey("x", preservedGen) }, true, false},
+		{"record of its own", true, true, func(op, key string) bool { return op == "delete" && key == preservedKey(preservedName()) }, false, false},
+		{"catalog", false, true, func(op, key string) bool { return op == "put" && key == preservedCatalogKey }, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			st := newSharedStorage()
@@ -228,6 +277,13 @@ func TestDeletePreservedGoesOnAfterAFailure(t *testing.T) {
 			}
 			retireX(t, st, e)
 			e.Close()
+			names := func(c *Config) { c.DeletePreserved = []AbandonRun{preservedName()} }
+			if c.old {
+				asBeforeTheCatalog(t, st)
+				names = func(c *Config) {
+					c.DeletePreserved, c.ImportPreserved = []AbandonRun{preservedName()}, []AbandonRun{preservedName()}
+				}
+			}
 
 			f := &failingStep{what: c.what}
 			if c.snap {
@@ -235,7 +291,6 @@ func TestDeletePreservedGoesOnAfterAFailure(t *testing.T) {
 			} else {
 				f.Store, st.blobs = st.blobs, f
 			}
-			names := func(c *Config) { c.DeletePreserved = []AbandonRun{preservedName()} }
 			f.fail.Store(true)
 			e, err = preservedStart(t, st, names)
 			if err == nil {
@@ -245,9 +300,9 @@ func TestDeletePreservedGoesOnAfterAFailure(t *testing.T) {
 			if !strings.Contains(err.Error(), "deleting its preserved data") {
 				t.Fatalf("Start: %v, want it stopped deleting x's data", err)
 			}
-			snap, blobs, record := xData(t, st)
-			if snap != c.snapKept || blobs != c.blobKept || !record && c.name != "catalog" {
-				t.Fatalf("after the failure: snapshot %v blob %v record %v", snap, blobs, record)
+			snap, blobs, inCatalog, old := xData(t, st)
+			if snap != c.snapKept || blobs != c.blobKept || !inCatalog || old != c.old {
+				t.Fatalf("after the failure: snapshot %v blob %v in the catalog %v of its own %v", snap, blobs, inCatalog, old)
 			}
 			f.fail.Store(false)
 			e, err = preservedStart(t, st, nil)
@@ -263,8 +318,8 @@ func TestDeletePreservedGoesOnAfterAFailure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if snap, blobs, record := xData(t, st); snap || blobs || record {
-				t.Fatalf("snapshot %v blob %v record %v, want all deleted", snap, blobs, record)
+			if snap, blobs, listed, old := xData(t, st); snap || blobs || listed || old {
+				t.Fatalf("snapshot %v blob %v record %v (of its own %v), want all deleted", snap, blobs, listed, old)
 			}
 			e.Close()
 			e, err = preservedStart(t, st, func(c *Config) { c.ImportPreserved = []AbandonRun{preservedName()} })
@@ -276,6 +331,63 @@ func TestDeletePreservedGoesOnAfterAFailure(t *testing.T) {
 				t.Fatalf("listed %v, want nothing", got)
 			}
 		})
+	}
+}
+
+// Every name is checked before anything is deleted: a record whose keys
+// are not its generation's stops Start, and the data of the names before
+// it is kept.
+func TestDeletePreservedChecksEveryNameFirst(t *testing.T) {
+	st := newSharedStorage()
+	y := AbandonRun{RunID: "y", Tier: TierFile, Generation: runGen{2}.String()}
+	plantLost(t, st, "x", "", TierFile, preservedGen)
+	plantLost(t, st, "y", "", TierFile, runGen{2})
+	e, err := preservedStart(t, st, func(c *Config) { c.Abandon = []AbandonRun{preservedName(), y} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.snaps.Put(snapKey("x", preservedGen), []byte("kept snapshot")); err != nil {
+		t.Fatal(err)
+	}
+	retireX(t, st, e)
+	for i := 0; recordsOf(t, st.sink("file-0"), "y") > 0; i++ {
+		if i == 50 {
+			t.Fatal("y's records were not retired")
+		}
+		retireX(t, st, e)
+	}
+	e.Close()
+	// y's record names a snapshot of another generation.
+	data, err := st.snaps.Get(preservedCatalogKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f catalogFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		t.Fatal(err)
+	}
+	for i := range f.Entries {
+		if f.Entries[i].RunID == "y" {
+			f.Entries[i].Snapshot = snapKey("y", runGen{3})
+		}
+	}
+	if data, err = json.Marshal(f); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.snaps.Put(preservedCatalogKey, data); err != nil {
+		t.Fatal(err)
+	}
+
+	e, err = preservedStart(t, st, func(c *Config) { c.DeletePreserved = []AbandonRun{preservedName(), y} })
+	if err == nil {
+		e.Close()
+		t.Fatal("Start deleted with a record whose keys are not its generation's")
+	}
+	if !strings.Contains(err.Error(), "no preserved data is deleted") {
+		t.Fatalf("Start: %v", err)
+	}
+	if snap, blobs, listed, _ := xData(t, st); !snap || !blobs || !listed {
+		t.Fatalf("x: snapshot %v blob %v record %v, want all kept", snap, blobs, listed)
 	}
 }
 
@@ -299,8 +411,8 @@ func TestDeletePreservedKeepsAllWhereBlobsCannotBeDeleted(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	if snap, blobs, record := xData(t, st); !snap || !blobs || !record {
-		t.Fatalf("snapshot %v blob %v record %v, want all kept", snap, blobs, record)
+	if snap, blobs, listed, _ := xData(t, st); !snap || !blobs || !listed {
+		t.Fatalf("snapshot %v blob %v record %v, want all kept", snap, blobs, listed)
 	}
 	if got := listed(e); len(got) != 1 {
 		t.Fatalf("listed %v, want x", got)
@@ -320,10 +432,7 @@ func TestImportPreservedRecordWhoseLogRetired(t *testing.T) {
 	}
 	retireX(t, st, e)
 	e.Close()
-	// As before the catalog: the record alone.
-	if err := st.snaps.Delete(preservedCatalogKey); err != nil {
-		t.Fatal(err)
-	}
+	asBeforeTheCatalog(t, st)
 
 	e, err = preservedStart(t, st, nil)
 	if err != nil {
@@ -370,9 +479,7 @@ func TestImportPreservedRecordWhoseLogRetired(t *testing.T) {
 func TestPreservedRecordListedFromItsLog(t *testing.T) {
 	st := newSharedStorage()
 	abandonX(t, st)
-	if err := st.snaps.Delete(preservedCatalogKey); err != nil {
-		t.Fatal(err)
-	}
+	asBeforeTheCatalog(t, st)
 	e, err := preservedStart(t, st, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -414,8 +521,7 @@ type takenFor struct {
 }
 
 func (s takenFor) refuse(key string) bool {
-	if s.taken.Load() && (key == snapKey("x", preservedGen) || key == preservedKey(preservedName()) ||
-		key == preservedCatalogKey || key == runGroup("x", preservedGen)) {
+	if s.taken.Load() && (key == snapKey("x", preservedGen) || key == preservedCatalogKey || key == runGroup("x", preservedGen)) {
 		s.refused.Add(1)
 		return true
 	}
@@ -470,7 +576,46 @@ func TestDeletePreservedOnlyByTheOwner(t *testing.T) {
 	if refused.Load() == 0 {
 		t.Fatal("nothing was refused")
 	}
-	if snap, blobs, record := xData(t, st); !snap || !blobs || !record {
-		t.Fatalf("snapshot %v blob %v record %v, want all kept", snap, blobs, record)
+	if snap, blobs, listed, _ := xData(t, st); !snap || !blobs || !listed {
+		t.Fatalf("snapshot %v blob %v record %v, want all kept", snap, blobs, listed)
+	}
+}
+
+// A record written before the catalog, not listed, still keeps the data of
+// a run without a generation from another run's cleanup.
+func TestRecordBeforeTheCatalogStillKeepsLegacyData(t *testing.T) {
+	st := newSharedStorage()
+	p := planOf(t, gatePlan)
+	m := &startMeta{RunID: "x", Plan: "gate", PlanHash: p.Hash, Tenant: "t", Tier: TierReplicated}
+	b := wal.Frame(nil, encodeCheckpoint(nil, m, 1))
+	b = wal.Frame(b, encodeCleanup(nil, "x", runGen{}))
+	if err := st.sink("replicated-0").Append(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.snaps.Put(snapKey("x", runGen{}), []byte("kept snapshot")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.blobs.Put(runGroup("x", runGen{})+"/b", []byte("kept")); err != nil {
+		t.Fatal(err)
+	}
+	legacy := AbandonRun{RunID: "x", Tier: TierFile, Generation: "legacy"}
+	data, err := json.Marshal(preservation{RunID: "x", Tier: TierFile, Generation: "legacy", AbandonedAt: 1,
+		Snapshot: snapKey("x", runGen{}), Blobs: runGroup("x", runGen{})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.snaps.Put(preservedKey(legacy), data); err != nil {
+		t.Fatal(err)
+	}
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if _, err := st.blobs.Get(runGroup("x", runGen{}) + "/b"); err != nil {
+		t.Fatalf("the blob: %v, want it kept", err)
+	}
+	if _, err := st.snaps.Get(snapKey("x", runGen{})); err != nil {
+		t.Fatalf("the snapshot: %v, want it kept", err)
 	}
 }

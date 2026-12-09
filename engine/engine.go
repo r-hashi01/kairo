@@ -154,8 +154,11 @@ type Config struct {
 	// DeletePreserved names abandoned runs with a generation whose kept
 	// snapshot and blobs Start deletes, once the run's records have
 	// retired from its log (ADR 0094, decision 6; ADR 0095, decision 4).
-	// Their preservation records go last, so a Start that fails midway
-	// leaves them listed, and the next Start with the same names goes on.
+	// Every name's record is checked to prove whose data its keys hold
+	// before anything is deleted; one that does not stops Start with
+	// nothing deleted. Their preservation records go last, so a Start that
+	// fails midway leaves them listed, and the next Start with the same
+	// names goes on.
 	// A run whose records are still in the log is kept, and logged, as is
 	// one whose blob store cannot delete groups; one already deleted is
 	// logged. A run without a generation cannot be named: its data's run

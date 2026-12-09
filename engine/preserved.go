@@ -14,17 +14,19 @@ import (
 	"github.com/r-hashi01/kairo/blob"
 )
 
-// The catalog of preservation records (ADR 0095). A preservation record is
-// an object of the snapshot store, at preservedKey; the stores do not list
-// their keys (a directory names its files by the keys' hashes; encryption
-// hides the keys), so the records are also kept, whole, in one object at a
-// known key, replaced atomically. Preserved lists them from there.
+// The catalog of preservation records (ADR 0095): the records, whole, in
+// one object of the snapshot store at a known key, replaced atomically.
+// The stores do not list their keys (a directory names its files by the
+// keys' hashes; encryption hides the keys); Preserved lists the records
+// from here. A record is written here only. Engines before the catalog
+// wrote each record as its own object, at preservedKey: those are read to
+// keep the data they keep, and to be added here.
 //
 // Only the store's owner changes it, during Start, under mu. A record is
-// added after the object is written, and removed only once the run's data
-// and the object are deleted: a Start stopped midway leaves either the
-// object to add again, or the entry to delete again, never an entry whose
-// object a later import would bring back after its data went.
+// removed only once the run's data, and the object of a record written
+// before the catalog, are deleted: a Start stopped midway leaves the entry
+// to delete again, never an object that a later import would bring back
+// after its data went.
 //
 // Records written before the catalog was kept are added when the run's
 // abandonment record is read from its log, or when an operator names the
@@ -176,8 +178,34 @@ func (e *Engine) markInLog(n AbandonRun) {
 	c.mu.Unlock()
 }
 
-// readPreservation reads the preservation record of n; ok is false if
-// there is none.
+// listed says whether the catalog has n's record.
+func (e *Engine) listed(n AbandonRun) bool {
+	c := &e.catalog
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.entries[n.String()]
+	return ok
+}
+
+// hasPreservation says whether n has a preservation record: in the
+// catalog, or, written before the catalog was kept, at preservedKey (read
+// so that data such a record keeps is kept, listed or not).
+func (e *Engine) hasPreservation(n AbandonRun) (bool, error) {
+	if e.listed(n) {
+		return true, nil
+	}
+	_, err := e.snaps.Get(preservedKey(n))
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, blob.ErrNotFound) {
+		return false, nil
+	}
+	return false, err
+}
+
+// readPreservation reads the preservation record of n written before the
+// catalog was kept; ok is false if there is none.
 func (e *Engine) readPreservation(n AbandonRun) (p preservation, ok bool, err error) {
 	data, err := e.snaps.Get(preservedKey(n))
 	if errors.Is(err, blob.ErrNotFound) {
@@ -196,18 +224,38 @@ func (e *Engine) readPreservation(n AbandonRun) (p preservation, ok bool, err er
 }
 
 // applyPreservedNames imports and deletes as Config.ImportPreserved and
-// Config.DeletePreserved name, after every shard is recovered. A store
-// error stops Start: what was done stays done, and the next Start with the
-// same names goes on from there.
+// Config.DeletePreserved name, after every shard is recovered. Every name
+// to delete is checked before anything is deleted: a record that does not
+// prove whose data its keys hold stops Start with nothing deleted. A store
+// error stops Start: what was done stays done, and the next Start with
+// the same names goes on from there.
 func (e *Engine) applyPreservedNames() error {
 	for _, n := range slices.Concat(e.cfg.ImportPreserved, e.cfg.DeletePreserved) {
 		if err := e.importPreserved(n); err != nil {
 			return fmt.Errorf("run %s: importing its preservation record: %w", n, err)
 		}
 	}
+	var todo []preservation
 	for _, n := range e.cfg.DeletePreserved {
-		if err := e.deletePreserved(n); err != nil {
-			return fmt.Errorf("run %s: deleting its preserved data: %w", n, err)
+		p, del, err := e.checkDelete(n)
+		if err != nil {
+			return fmt.Errorf("run %s: no preserved data is deleted: %w", n, err)
+		}
+		if del {
+			todo = append(todo, p)
+		}
+	}
+	for _, p := range todo {
+		kept, err := e.deletePreserved(p)
+		if err != nil {
+			return fmt.Errorf("run %s: deleting its preserved data: %w", p.name(), err)
+		}
+		if kept {
+			// The blob store cannot delete groups: nothing is deleted.
+			for _, p := range todo {
+				log.Printf("kairo: run %s: its data is kept: the blob store cannot delete the group %s", p.name(), p.Blobs)
+			}
+			return nil
 		}
 	}
 	return nil
@@ -238,11 +286,10 @@ func (e *Engine) importPreserved(n AbandonRun) error {
 	return nil
 }
 
-// deletePreserved deletes the blobs and the snapshot kept for n, then its
-// preservation record, then its entry in the catalog: each step only after
-// the one before it is durable (ADR 0095, decision 4). The entry is the
-// record's copy; the keys are checked to be those of its generation.
-func (e *Engine) deletePreserved(n AbandonRun) error {
+// checkDelete says whether the data kept for n is to be deleted now, and
+// returns its record. An error says the record does not prove whose data
+// its keys hold.
+func (e *Engine) checkDelete(n AbandonRun) (p preservation, del bool, err error) {
 	name := n.String()
 	c := &e.catalog
 	c.mu.Lock()
@@ -252,42 +299,49 @@ func (e *Engine) deletePreserved(n AbandonRun) error {
 	switch {
 	case !listed:
 		log.Printf("kairo: run %s: nothing kept for it to delete (never abandoned, or its data was deleted)", n)
-		return nil
+		return p, false, nil
 	case !p.Provable:
-		return fmt.Errorf("its record does not prove whose data its keys hold: it is not deleted by name (ADR 0095, decision 3)")
-	case inLog:
-		log.Printf("kairo: run %s: its data is kept: its records are still in its log; name it again at a Start after they retire", n)
-		return nil
+		return p, false, fmt.Errorf("its record does not prove whose data its keys hold: it is not deleted by name (ADR 0095, decision 3)")
 	}
 	gen, ok := genOf(p.Generation)
 	if !ok || p.Snapshot != snapKey(p.RunID, gen) || p.Blobs != runGroup(p.RunID, gen) {
-		return fmt.Errorf("its record names keys that are not its generation's (snapshot %q, blobs %q)", p.Snapshot, p.Blobs)
+		return p, false, fmt.Errorf("its record names keys that are not its generation's (snapshot %q, blobs %q)", p.Snapshot, p.Blobs)
 	}
-	// The blobs first: a store that cannot delete groups is found before
-	// anything is deleted, and the data is kept whole.
+	if inLog {
+		log.Printf("kairo: run %s: its data is kept: its records are still in its log; name it again at a Start after they retire", n)
+		return p, false, nil
+	}
+	return p, true, nil
+}
+
+// deletePreserved deletes the blobs and the snapshot kept for the run of
+// p, then the record written before the catalog was kept, if any, then
+// its entry in the catalog: each step only after the one before it is
+// durable (ADR 0095, decision 4). kept: the blob store cannot delete
+// groups, and nothing was deleted (the blobs go first).
+func (e *Engine) deletePreserved(p preservation) (kept bool, err error) {
+	n := p.name()
 	g, ok := e.blobs.(blob.Grouper)
 	if !ok {
-		log.Printf("kairo: run %s: its data is kept: the blob store cannot delete the group %s", n, p.Blobs)
-		return nil
+		return true, nil
 	}
 	if err := g.DeleteGroup(p.Blobs); err != nil {
 		if errors.Is(err, blob.ErrNoGroups) {
-			log.Printf("kairo: run %s: its data is kept: the blob store cannot delete the group %s", n, p.Blobs)
-			return nil
+			return true, nil
 		}
-		return err
+		return false, err
 	}
 	if err := e.snaps.Delete(p.Snapshot); err != nil && !errors.Is(err, blob.ErrNotFound) {
-		return err
+		return false, err
 	}
 	if err := e.snaps.Delete(preservedKey(n)); err != nil && !errors.Is(err, blob.ErrNotFound) {
-		return err
+		return false, err
 	}
-	if err := e.catalogRemove(name); err != nil {
-		return err
+	if err := e.catalogRemove(n.String()); err != nil {
+		return false, err
 	}
 	log.Printf("kairo: run %s: its kept snapshot and blobs are deleted, and its preservation record with them", n)
-	return nil
+	return false, nil
 }
 
 // genOf is the generation that text names; ok is false for "legacy" or
