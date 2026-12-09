@@ -37,11 +37,13 @@ type recovered struct {
 	abandoned uint64
 	abandonAt int64
 	// ownLog: it has no generation, and one of its id without one, in
-	// another tier, is abandoned: their snapshots share a key, so whose
-	// state is there cannot be told. It is restored from its own records
-	// only, and never writes a snapshot (ADR 0095). sharedSnap: its start
-	// record is retired and that shared snapshot is there.
+	// another tier, is abandoned, or its snapshot's key is that of data
+	// kept for another run (sharedWith, ADR 0096): whose state is at that
+	// key cannot be told. It is restored from its own records only, and
+	// never writes a snapshot (ADR 0095). sharedSnap: its start record is
+	// retired and that shared snapshot is there.
 	ownLog, sharedSnap bool
+	sharedWith         string
 }
 
 // cleanedUp: a cleanup record of the run follows its latest checkpoint
@@ -192,6 +194,25 @@ func (s *shard) loadRecovery() (*recovery, error) {
 			rc.regen[t] = h.regenerateFrom(s.id, Tier(t))
 		}
 	}
+	// The data of the runs abandoned before, still in the logs, is kept
+	// from any shard's cleanup from here on, by its keys (protects).
+	for _, id := range order {
+		for _, x := range slices.Concat(cands[id], superseded[id]) {
+			if x.abandoned != 0 {
+				s.e.keepRunData(id, x.meta.Gen)
+			}
+		}
+	}
+	return rc, nil
+}
+
+// pickAll checks the runs named to be abandoned, after every shard has
+// read its logs and marked its runs whose keys are shared (markSharedKeys).
+func (s *shard) pickAll(rc *recovery) error {
+	order, cands, seen := rc.order, rc.cands, map[string]bool{}
+	for _, id := range order {
+		seen[id] = true
+	}
 	named := map[string][]AbandonRun{}
 	for _, a := range s.e.cfg.Abandon {
 		if s.e.shardFor(a.RunID) == s {
@@ -208,20 +229,24 @@ func (s *shard) loadRecovery() (*recovery, error) {
 	for _, id := range order {
 		pick, err := s.pickNamed(id, cands[id], named[id])
 		if err != nil {
-			return nil, err
+			return err
 		}
 		rc.picks[id] = pick
-	}
-	// The data of the runs abandoned now, or before, is kept from any
-	// shard's cleanup from here on, by its keys (protects).
-	for _, id := range order {
-		for _, x := range slices.Concat(cands[id], superseded[id], rc.picks[id]) {
-			if x.abandoned != 0 || slices.Contains(rc.picks[id], x) {
-				s.e.keepRunData(id, x.meta.Gen)
+		for _, x := range pick {
+			s.e.keepRunData(id, x.meta.Gen)
+		}
+		// A run whose snapshot's key is kept for another, not named, that
+		// would need that snapshot stops Start before any abandonment is
+		// logged (markSharedKeys).
+		for _, x := range cands[id] {
+			if x.sharedWith != "" && !slices.Contains(pick, x) {
+				if err := s.stateErr(id, x); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	return rc, nil
+	return nil
 }
 
 // recover logs the abandonments rc checked, then restores the shard's runs.
@@ -556,7 +581,11 @@ func (s *shard) readSnapshot(id string, x *recovered) (st *core.State, from uint
 // 0094): the error names it as Config.Abandon takes it.
 func (x *recovered) stateErr(id string, from uint64, haveSnap bool, unreadable error) error {
 	if x.ownLog && x.sharedSnap && x.startLSN == 0 && !x.cleanedUp() {
-		return fmt.Errorf("run %s: %w: its start record is retired, and its snapshot shares its key with an abandoned run without a generation: whose state it holds cannot be told; its records are kept", x.name(id), errRunStateLost)
+		with := "an abandoned run without a generation"
+		if x.sharedWith != "" {
+			with = "data kept for run " + x.sharedWith
+		}
+		return fmt.Errorf("run %s: %w: its start record is retired, and its snapshot shares its key with %s: whose state it holds cannot be told; its records are kept", x.name(id), errRunStateLost, with)
 	}
 	if haveSnap && from < x.cpLSN {
 		// The log says a newer snapshot was stored. Snapshot writes only

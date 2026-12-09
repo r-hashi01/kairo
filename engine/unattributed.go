@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/r-hashi01/kairo/blob"
 )
@@ -43,10 +44,11 @@ const (
 )
 
 type unattributedEntry struct {
-	Reason string `json:"reason"`
-	RunID  string `json:"run_id"`
-	Tier   string `json:"tier,omitempty"`
-	Store  string `json:"store"`
+	Reason     string `json:"reason"`
+	RunID      string `json:"run_id"`
+	Generation string `json:"generation,omitempty"` // "" for none
+	Tier       string `json:"tier,omitempty"`
+	Store      string `json:"store"`
 	// Key is the object's key, or, if Group, the group's.
 	Key     string `json:"key"`
 	Group   bool   `json:"group,omitempty"`
@@ -93,43 +95,138 @@ func (e *Engine) noteUnattributed(u unattributedEntry) {
 	c := &e.catalog
 	c.mu.Lock()
 	c.found = append(c.found, u)
-	c.keep[u.id()] = true
+	c.keepFor(u.id(), u.owner())
 	c.mu.Unlock()
 }
 
 // keepRunData notes that the snapshot and blobs of id's generation gen are
-// to be kept (a run to be abandoned), before its preservation record is
-// written.
+// to be kept for that run (to be abandoned), before its preservation
+// record is written.
 func (e *Engine) keepRunData(id string, gen runGen) {
 	c := &e.catalog
 	c.mu.Lock()
-	c.keep[storeSnapshots+":"+snapKey(id, gen)] = true
-	c.keep[storeBlobs+":"+runGroup(id, gen)] = true
+	owner := runOwner(id, gen.String())
+	c.keepFor(storeSnapshots+":"+snapKey(id, gen), owner)
+	c.keepFor(storeBlobs+":"+runGroup(id, gen), owner)
 	c.mu.Unlock()
 }
 
-// protects says whether the object, or group, at key in store holds data
-// that is kept: recorded in the catalog (data whose run is unknown, or the
-// data of an abandoned run), or found to be kept this Start. It matches the
-// key itself, not the run asking: keys of different runs can be the same
-// (the run without a generation "x#<g>" and the run "x" of generation g),
-// so a run's cleanup deletes nothing that is kept for another (ADR 0095,
-// 0096). Each shard's loadRecovery notes what it finds before any shard
-// cleans up.
-func (e *Engine) protects(store, key string) bool {
+// keepFor notes that the object or group id is kept for owner (c.mu held).
+func (c *preservedCatalog) keepFor(id, owner string) {
+	if c.keep[id] == nil {
+		c.keep[id] = map[string]bool{}
+	}
+	c.keep[id][owner] = true
+	c.stale.Store(true)
+}
+
+// runOwner names the run data is kept for: its id and generation text.
+func runOwner(id, gen string) string { return id + "@" + gen }
+
+func (u unattributedEntry) owner() string {
+	gen := u.Generation
+	if gen == "" {
+		gen = "legacy"
+	}
+	return runOwner(u.RunID, gen)
+}
+
+// protectIndex looks up the kept objects and groups by their keys.
+type protectIndex struct {
+	owners map[storeKey][]string // the runs each is kept for
+	blobs  []string              // the keys kept in the blob store, in order
+}
+
+type storeKey struct{ store, key string }
+
+// protectIndex returns the index, built again if the records changed.
+func (e *Engine) protectIndex() *protectIndex {
 	c := &e.catalog
+	if idx := c.index.Load(); idx != nil && !c.stale.Load() {
+		return idx
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	id := store + ":" + key
-	if _, ok := c.unattributed[id]; ok || c.keep[id] {
-		return true
+	if idx := c.index.Load(); idx != nil && !c.stale.Load() {
+		return idx
+	}
+	c.stale.Store(false)
+	idx := &protectIndex{owners: map[storeKey][]string{}}
+	add := func(k storeKey, owner string) {
+		if !slices.Contains(idx.owners[k], owner) {
+			idx.owners[k] = append(idx.owners[k], owner)
+		}
 	}
 	for _, p := range c.entries {
-		if store == storeSnapshots && p.Snapshot == key || store == storeBlobs && p.Blobs == key {
+		owner := runOwner(p.RunID, p.Generation)
+		add(storeKey{storeSnapshots, p.Snapshot}, owner)
+		add(storeKey{storeBlobs, p.Blobs}, owner)
+	}
+	for _, u := range c.unattributed {
+		add(storeKey{u.Store, u.Key}, u.owner())
+	}
+	for id, owners := range c.keep {
+		store, key, _ := strings.Cut(id, ":")
+		for owner := range owners {
+			add(storeKey{store, key}, owner)
+		}
+	}
+	for k := range idx.owners {
+		if k.store == storeBlobs {
+			idx.blobs = append(idx.blobs, k.key)
+		}
+	}
+	slices.Sort(idx.blobs)
+	c.index.Store(idx)
+	return idx
+}
+
+// protects says whether deleting the object, or the group, at key in
+// store would delete data that is kept: recorded in the catalog (data
+// whose run is unknown, or the data of an abandoned run), or found to be
+// kept this Start. It matches the keys themselves, not the run asking:
+// keys of different runs can be the same (the run without a generation
+// "x#<g>" and the run "x" of generation g), so a run's cleanup deletes
+// nothing kept for another (ADR 0095, 0096). A group's delete takes, in
+// some stores, the groups under it as well (run/a takes run/a/b): it is
+// kept if anything kept is in or under it. Each shard's loadRecovery notes
+// what it finds before any shard cleans up. A lookup does not grow with
+// the number of records beyond a binary search (ADR 0041).
+func (e *Engine) protects(store, key string, group bool) bool {
+	idx := e.protectIndex()
+	if len(idx.owners) == 0 {
+		return false
+	}
+	if _, ok := idx.owners[storeKey{store, key}]; ok {
+		return true
+	}
+	if !group || store != storeBlobs {
+		return false
+	}
+	// The first key after key itself: one under it ("key/...") sorts
+	// right after key and its other extensions that sort before "/".
+	i, _ := slices.BinarySearch(idx.blobs, key)
+	for ; i < len(idx.blobs) && strings.HasPrefix(idx.blobs[i], key); i++ {
+		if k := idx.blobs[i]; len(k) > len(key) && k[len(key)] == '/' {
 			return true
+		}
+		if k := idx.blobs[i]; len(k) > len(key) && k[len(key)] > '/' {
+			break
 		}
 	}
 	return false
+}
+
+// keptForOthers returns the runs, other than owner, that the object at key
+// in store is kept for.
+func (e *Engine) keptForOthers(store, key, owner string) []string {
+	var out []string
+	for _, o := range e.protectIndex().owners[storeKey{store, key}] {
+		if o != owner {
+			out = append(out, o)
+		}
+	}
+	return out
 }
 
 // recordUnattributed adds to the catalog what recovery found and it does
@@ -152,6 +249,7 @@ func (e *Engine) recordUnattributed() error {
 		return fmt.Errorf("recording the data whose run is unknown: %w", err)
 	}
 	c.unattributed = next
+	c.stale.Store(true)
 	return nil
 }
 
@@ -249,8 +347,60 @@ func (s *shard) noteUncleaned(read, replaced []*recovered) error {
 				return fmt.Errorf("run %s: reading its snapshot: %w", x.name(id), err)
 			}
 		}
-		s.e.noteUnattributed(unattributedEntry{Reason: reasonCleanupUnverified, RunID: id, Tier: x.tier.String(),
-			Store: storeBlobs, Key: runGroup(id, x.meta.Gen), Group: true, FoundAt: s.now})
+		u := unattributedEntry{Reason: reasonCleanupUnverified, RunID: id, Tier: x.tier.String(),
+			Store: storeBlobs, Key: runGroup(id, x.meta.Gen), Group: true, FoundAt: s.now}
+		if !x.meta.Gen.legacy() {
+			u.Generation = x.meta.Gen.String()
+		}
+		s.e.noteUnattributed(u)
 	}
 	return nil
+}
+
+// markSharedKeys marks the runs to restore whose snapshot's key is that of
+// data kept for another run (ADR 0096): the run without a generation
+// "x#<g>" and the run "x" of generation g have the same keys. Such a run is
+// restored from its own records only, and never writes a snapshot, as one
+// that shares its key with an abandoned sibling (ADR 0095); if it would
+// need that snapshot, Start stops before any abandonment is logged
+// (stateErr). Every shard has noted what it keeps (loadRecovery) before
+// any marks.
+func (s *shard) markSharedKeys(rc *recovery) error {
+	for _, id := range rc.order {
+		for _, x := range rc.cands[id] {
+			if x.tier < TierFile || x.cleanedUp() || x.abandoned != 0 {
+				continue
+			}
+			others := s.e.keptForOthers(storeSnapshots, snapKey(id, x.meta.Gen), runOwner(id, x.meta.Gen.String()))
+			if len(others) == 0 {
+				continue
+			}
+			x.ownLog, x.sharedWith = true, others[0]
+			if x.startLSN == 0 {
+				_, err := s.e.snaps.Get(snapKey(id, x.meta.Gen))
+				if err != nil && !errors.Is(err, blob.ErrNotFound) {
+					return fmt.Errorf("run %s: reading its snapshot: %w", x.name(id), err)
+				}
+				x.sharedSnap = err == nil
+			}
+		}
+	}
+	return nil
+}
+
+// keepNamed notes the data of the runs named to be abandoned as kept for
+// them, before any shard reads its logs: a run of another shard with the
+// same keys is then not restored from it.
+func (e *Engine) keepNamed() {
+	for _, a := range e.cfg.Abandon {
+		gen := runGen{}
+		if a.Generation != "legacy" {
+			g, ok := genOf(a.Generation)
+			if !ok {
+				continue // checked by New
+			}
+			gen = g
+		}
+		e.keepRunData(a.RunID, gen)
+	}
 }

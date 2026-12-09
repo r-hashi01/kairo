@@ -644,12 +644,26 @@ func (e *Engine) Start() error {
 	// Every shard's logs are read, and every run named to be abandoned is
 	// checked, before any shard logs an abandonment (ADR 0094).
 	rcs := make([]*recovery, len(e.shards))
+	e.keepNamed()
 	for i, s := range e.shards {
 		rc, err := s.loadRecovery()
 		if err != nil {
 			return fmt.Errorf("shard %d: %w", s.id, err)
 		}
 		rcs[i] = rc
+	}
+	// What every shard keeps is noted: a run whose snapshot's key is that
+	// of data kept for another run is marked, then the names are checked
+	// (ADR 0096).
+	for i, s := range e.shards {
+		if err := s.markSharedKeys(rcs[i]); err != nil {
+			return fmt.Errorf("shard %d: %w", s.id, err)
+		}
+	}
+	for i, s := range e.shards {
+		if err := s.pickAll(rcs[i]); err != nil {
+			return fmt.Errorf("shard %d: %w", s.id, err)
+		}
 	}
 	for i, s := range e.shards {
 		err := s.recover(rcs[i])
@@ -1613,7 +1627,7 @@ func (e *Engine) deleteKept(r keptRef) error {
 		log.Printf("kairo: run %s: an output kept before run generations is left in place (kept/%s/%d)", r.id, r.id, r.gen)
 		return nil
 	}
-	if e.protects(storeBlobs, keptKey(r.id, r.run, r.known, r.gen)) {
+	if e.protects(storeBlobs, keptKey(r.id, r.run, r.known, r.gen), false) {
 		return nil // kept for another run with the same key (ADR 0096)
 	}
 	if err := e.blobs.Delete(keptKey(r.id, r.run, r.known, r.gen)); err != nil && !errors.Is(err, blob.ErrNotFound) {

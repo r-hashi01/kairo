@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/r-hashi01/kairo/blob"
@@ -49,9 +50,14 @@ type preservedCatalog struct {
 	unattributed map[string]unattributedEntry
 	found        []unattributedEntry
 	// keep: objects and groups (by unattributedEntry.id) found this Start
-	// to be kept, before their records are written: data whose run is
-	// unknown, and the data of runs to be abandoned. See protects.
-	keep map[string]bool
+	// to be kept, before their records are written, with the runs (owner)
+	// they are kept for: data whose run is unknown, and the data of runs
+	// to be abandoned. See protects.
+	keep map[string]map[string]bool
+	// index is what protects looks keys up in, built from the records and
+	// keep when stale is set (they changed).
+	index atomic.Pointer[protectIndex]
+	stale atomic.Bool
 }
 
 // catalogVersion 2 adds the data whose run is unknown (ADR 0096).
@@ -112,7 +118,8 @@ func (e *Engine) loadCatalog() error {
 	if c.loaded {
 		return nil
 	}
-	c.entries, c.inLog, c.unattributed, c.keep = map[string]preservation{}, map[string]bool{}, map[string]unattributedEntry{}, map[string]bool{}
+	c.entries, c.inLog, c.unattributed, c.keep = map[string]preservation{}, map[string]bool{}, map[string]unattributedEntry{}, map[string]map[string]bool{}
+	c.stale.Store(true)
 	data, err := e.snaps.Get(preservedCatalogKey)
 	if errors.Is(err, blob.ErrNotFound) {
 		c.loaded = true
@@ -170,6 +177,7 @@ func (e *Engine) catalogAdd(p preservation) error {
 		return err
 	}
 	c.entries = next
+	c.stale.Store(true)
 	return nil
 }
 
@@ -187,6 +195,7 @@ func (e *Engine) catalogRemove(name string) error {
 		return err
 	}
 	c.entries = next
+	c.stale.Store(true)
 	return nil
 }
 

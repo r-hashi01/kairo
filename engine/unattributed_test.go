@@ -1,9 +1,13 @@
 package engine
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -325,10 +329,173 @@ func TestPreservedDataProtectedByItsKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	if !e.protects(storeSnapshots, snapKey("x", g)) || !e.protects(storeBlobs, runGroup("x", g)) {
+	if !e.protects(storeSnapshots, snapKey("x", g), false) || !e.protects(storeBlobs, runGroup("x", g), true) {
 		t.Fatal("the abandoned run's keys are not kept from the run with the same keys")
 	}
-	if e.protects(storeBlobs, runGroup("x", runGen{8})) {
+	if e.protects(storeBlobs, runGroup("x", runGen{8}), true) {
 		t.Fatal("another generation's group is kept")
+	}
+}
+
+// A run's group delete takes, in some stores, the groups under it: the run
+// without a generation "parent" does not delete, with its group, the kept
+// blobs of the run "parent/child" (run/parent/child is under run/parent).
+func TestUnattributedChildGroupNotDeletedWithItsParent(t *testing.T) {
+	st := newSharedStorage()
+	plantUncleaned(t, st, "parent/child")
+	plantWaiting(t, st, "parent", TierFile, runGen{})
+	snaps := &seenDeletes{Store: st.snaps, keys: map[string]bool{}}
+	st.snaps = snaps
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := unattributed(t, e)["blobs:"+runGroup("parent/child", runGen{})]; !ok {
+		t.Fatal("run/parent/child is not listed")
+	}
+	e.Signal("parent", "go", json.RawMessage(`1`))
+	if ri := wait(t, e, "parent"); ri.Status != "completed" {
+		t.Fatalf("parent: %+v", ri)
+	}
+	waitFor(t, func() bool { return snaps.seen(snapKey("parent", runGen{})) })
+	e.Close()
+	for _, name := range []string{"a", "b"} {
+		if _, err := st.blobs.Get(runGroup("parent/child", runGen{}) + "/" + name); err != nil {
+			t.Fatalf("the kept blob %s: %v", name, err)
+		}
+	}
+}
+
+// abandonLegacyWithSnapshot abandons the run without a generation id, and
+// puts a snapshot at its key, kept for it.
+func abandonLegacyWithSnapshot(t *testing.T, st *sharedStorage, id string) []byte {
+	t.Helper()
+	plantLost(t, st, id, "", TierFile, runGen{})
+	e, err := preservedStart(t, st, func(c *Config) {
+		c.Abandon = []AbandonRun{{RunID: id, Tier: TierFile, Generation: "legacy"}}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	kept := []byte("the abandoned run's snapshot")
+	if err := st.snaps.Put(snapKey(id, runGen{}), kept); err != nil {
+		t.Fatal(err)
+	}
+	return kept
+}
+
+// The run "x" of generation g, whose snapshot's key is that of the
+// abandoned run without a generation "x#<g>", is restored from its own
+// records, and never writes a snapshot over the kept one.
+func TestRunWithAKeptKeyDoesNotWriteItsSnapshot(t *testing.T) {
+	st := newSharedStorage()
+	g := runGen{7}
+	kept := abandonLegacyWithSnapshot(t, st, "x#"+g.String())
+	plantWaiting(t, st, "x", TierFile, g)
+	e, err := preservedStart(t, st, func(c *Config) { c.EvictAfter = time.Millisecond })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if ri, err := e.Get(context.Background(), "x"); err != nil || ri.Status != "running" {
+		t.Fatalf("Get x: %+v %v, want it waiting", ri, err)
+	}
+	// Another run evicted: a run that may be evicted has been by then.
+	ft := TierFile
+	if _, err := e.Submit(context.Background(), SubmitRequest{Plan: "gate", Tenant: "t", Tier: &ft, RunID: "y"}); err != nil {
+		t.Fatal(err)
+	}
+	ry, err := e.Get(context.Background(), "y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { _, err := st.snaps.Get("snap/y#" + ry.Generation); return err == nil })
+	if data, err := st.snaps.Get(snapKey("x", g)); err != nil || !bytes.Equal(data, kept) {
+		t.Fatalf("snap/x#g: %q %v, want the abandoned run's", data, err)
+	}
+	e.Signal("x", "go", json.RawMessage(`1`))
+	if ri := wait(t, e, "x"); ri.Status != "completed" {
+		t.Fatalf("x: %+v", ri)
+	}
+	if data, err := st.snaps.Get(snapKey("x", g)); err != nil || !bytes.Equal(data, kept) {
+		t.Fatalf("snap/x#g after x finished: %q %v", data, err)
+	}
+}
+
+// Such a run that would need the snapshot at that key stops Start before
+// any abandonment is logged: whose state it holds cannot be told. Naming
+// it to be abandoned too lets Start go on.
+func TestRunNeedingAKeptKeysSnapshotStopsStart(t *testing.T) {
+	st := newSharedStorage()
+	g := runGen{7}
+	abandonLegacyWithSnapshot(t, st, "x#"+g.String())
+	plantLost(t, st, "x", "", TierFile, g) // its start record retired
+	plantLost(t, st, "z", "", TierFile, runGen{9})
+	z := AbandonRun{RunID: "z", Tier: TierFile, Generation: runGen{9}.String()}
+	_, err := preservedStart(t, st, func(c *Config) { c.Abandon = []AbandonRun{z} })
+	if !errors.Is(err, errRunStateLost) || !strings.Contains(err.Error(), "data kept for run x#") {
+		t.Fatalf("Start: %v, want x stopped for its snapshot's key", err)
+	}
+	if n := abandonRecords(t, st.sink("file-0"), "z"); n != 0 {
+		t.Fatalf("%d abandonment records of z, want none", n)
+	}
+	x := AbandonRun{RunID: "x", Tier: TierFile, Generation: g.String()}
+	e, err := preservedStart(t, st, func(c *Config) { c.Abandon = []AbandonRun{z, x} })
+	if err != nil {
+		t.Fatalf("Start naming x too: %v", err)
+	}
+	e.Close()
+}
+
+// The lookup a run's cleanup makes does not grow with the records (ADR
+// 0041): an index by key, built once after they change.
+func BenchmarkProtects(b *testing.B) {
+	for _, n := range []int{0, 10_000} {
+		b.Run(fmt.Sprint("records=", n), func(b *testing.B) {
+			e := &Engine{}
+			c := &e.catalog
+			c.entries, c.unattributed, c.keep = map[string]preservation{}, map[string]unattributedEntry{}, map[string]map[string]bool{}
+			for i := 0; i < n; i++ {
+				id := fmt.Sprintf("abandoned-%d", i)
+				c.entries[id] = preservation{RunID: id, Tier: TierFile, Generation: "legacy", Snapshot: snapKey(id, runGen{}), Blobs: runGroup(id, runGen{})}
+			}
+			c.stale.Store(true)
+			group, snap := runGroup("finished", runGen{1}), snapKey("finished", runGen{1})
+			e.protects(storeBlobs, group, true) // the index, built
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if e.protects(storeBlobs, group, true) || e.protects(storeSnapshots, snap, false) {
+					b.Fatal("kept")
+				}
+			}
+		})
+	}
+}
+
+// A group is kept if anything kept is in or under it, not if a key merely
+// starts with its name.
+func TestProtectsGroupsUnderIt(t *testing.T) {
+	for _, c := range []struct {
+		kept []string
+		want bool
+	}{
+		{[]string{"run/a#x", "run/a-x"}, false},
+		{[]string{"run/a#x", "run/a-x", "run/a/b"}, true},
+		{[]string{"run/a"}, true},
+		{[]string{"run/ab/c"}, false},
+		{[]string{"run/a/b/c"}, true},
+	} {
+		e := &Engine{}
+		cat := &e.catalog
+		cat.entries, cat.unattributed, cat.keep = map[string]preservation{}, map[string]unattributedEntry{}, map[string]map[string]bool{}
+		for _, k := range c.kept {
+			cat.keep[storeBlobs+":"+k] = map[string]bool{"other@legacy": true}
+		}
+		cat.stale.Store(true)
+		if got := e.protects(storeBlobs, "run/a", true); got != c.want {
+			t.Errorf("kept %v: protects run/a = %v, want %v", c.kept, got, c.want)
+		}
 	}
 }
