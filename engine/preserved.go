@@ -48,6 +48,10 @@ type preservedCatalog struct {
 	// (ADR 0096); found: what this Start found, to be recorded.
 	unattributed map[string]unattributedEntry
 	found        []unattributedEntry
+	// keep: objects and groups (by unattributedEntry.id) found this Start
+	// to be kept, before their records are written: data whose run is
+	// unknown, and the data of runs to be abandoned. See protects.
+	keep map[string]bool
 }
 
 // catalogVersion 2 adds the data whose run is unknown (ADR 0096).
@@ -108,7 +112,7 @@ func (e *Engine) loadCatalog() error {
 	if c.loaded {
 		return nil
 	}
-	c.entries, c.inLog, c.unattributed = map[string]preservation{}, map[string]bool{}, map[string]unattributedEntry{}
+	c.entries, c.inLog, c.unattributed, c.keep = map[string]preservation{}, map[string]bool{}, map[string]unattributedEntry{}, map[string]bool{}
 	data, err := e.snaps.Get(preservedCatalogKey)
 	if errors.Is(err, blob.ErrNotFound) {
 		c.loaded = true

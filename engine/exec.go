@@ -225,6 +225,9 @@ func (e *Engine) deleteBlobs(runID string, gen runGen) error {
 	if kept, err := e.legacyPreserved(runID, gen); kept || err != nil {
 		return err
 	}
+	if e.protects(storeBlobs, runGroup(runID, gen)) {
+		return nil // kept for another run with the same key (ADR 0096)
+	}
 	if err := g.DeleteGroup(runGroup(runID, gen)); err != nil {
 		if errors.Is(err, blob.ErrNoGroups) {
 			return nil
@@ -239,6 +242,9 @@ func (e *Engine) deleteBlobs(runID string, gen runGen) error {
 func (e *Engine) deleteSnap(runID string, gen runGen) error {
 	if kept, err := e.legacyPreserved(runID, gen); kept || err != nil {
 		return err
+	}
+	if e.protects(storeSnapshots, snapKey(runID, gen)) {
+		return nil // kept for another run with the same key (ADR 0096)
 	}
 	return e.snaps.Delete(snapKey(runID, gen))
 }

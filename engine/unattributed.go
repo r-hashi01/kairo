@@ -93,7 +93,43 @@ func (e *Engine) noteUnattributed(u unattributedEntry) {
 	c := &e.catalog
 	c.mu.Lock()
 	c.found = append(c.found, u)
+	c.keep[u.id()] = true
 	c.mu.Unlock()
+}
+
+// keepRunData notes that the snapshot and blobs of id's generation gen are
+// to be kept (a run to be abandoned), before its preservation record is
+// written.
+func (e *Engine) keepRunData(id string, gen runGen) {
+	c := &e.catalog
+	c.mu.Lock()
+	c.keep[storeSnapshots+":"+snapKey(id, gen)] = true
+	c.keep[storeBlobs+":"+runGroup(id, gen)] = true
+	c.mu.Unlock()
+}
+
+// protects says whether the object, or group, at key in store holds data
+// that is kept: recorded in the catalog (data whose run is unknown, or the
+// data of an abandoned run), or found to be kept this Start. It matches the
+// key itself, not the run asking: keys of different runs can be the same
+// (the run without a generation "x#<g>" and the run "x" of generation g),
+// so a run's cleanup deletes nothing that is kept for another (ADR 0095,
+// 0096). Each shard's loadRecovery notes what it finds before any shard
+// cleans up.
+func (e *Engine) protects(store, key string) bool {
+	c := &e.catalog
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id := store + ":" + key
+	if _, ok := c.unattributed[id]; ok || c.keep[id] {
+		return true
+	}
+	for _, p := range c.entries {
+		if store == storeSnapshots && p.Snapshot == key || store == storeBlobs && p.Blobs == key {
+			return true
+		}
+	}
+	return false
 }
 
 // recordUnattributed adds to the catalog what recovery found and it does
@@ -196,16 +232,22 @@ func objectOf(id string, data []byte) UnattributedObject {
 // told, and their blobs are kept (ADR 0090, decision 3). Every run read
 // is looked at, before recovery drops any for a later run of its id or
 // another generation: the checkpoint of one dropped still retires.
-func (s *shard) noteUncleaned(read []*recovered) error {
-	for _, x := range read {
+//
+// replaced are runs a later start record of their id, in the same log,
+// replaced: never restored, whatever snapshot is at their key now (the
+// later run's, if it has the same key).
+func (s *shard) noteUncleaned(read, replaced []*recovered) error {
+	for i, x := range slices.Concat(read, replaced) {
 		if x.tier < TierFile || x.startLSN != 0 || x.cpRec == 0 || x.cleanups || x.cleanedUp() || x.abandoned != 0 {
 			continue
 		}
 		id := x.meta.RunID
-		if _, err := s.e.snaps.Get(snapKey(id, x.meta.Gen)); err == nil {
-			continue // its state is there: restored, or it stops Start
-		} else if !errors.Is(err, blob.ErrNotFound) {
-			return fmt.Errorf("run %s: reading its snapshot: %w", x.name(id), err)
+		if i < len(read) {
+			if _, err := s.e.snaps.Get(snapKey(id, x.meta.Gen)); err == nil {
+				continue // its state is there: restored, or it stops Start
+			} else if !errors.Is(err, blob.ErrNotFound) {
+				return fmt.Errorf("run %s: reading its snapshot: %w", x.name(id), err)
+			}
 		}
 		s.e.noteUnattributed(unattributedEntry{Reason: reasonCleanupUnverified, RunID: id, Tier: x.tier.String(),
 			Store: storeBlobs, Key: runGroup(id, x.meta.Gen), Group: true, FoundAt: s.now})

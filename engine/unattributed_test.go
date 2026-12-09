@@ -3,7 +3,9 @@ package engine
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -231,5 +233,102 @@ func TestUnattributedRecordsAnUncleanedRunAnotherRunOfItsIDHides(t *testing.T) {
 				t.Fatalf("listed %+v %v", d, ok)
 			}
 		})
+	}
+}
+
+// seenDeletes notes the keys deleted from a store.
+type seenDeletes struct {
+	blob.Store
+	mu   sync.Mutex
+	keys map[string]bool
+}
+
+func (s *seenDeletes) Delete(key string) error {
+	err := s.Store.Delete(key)
+	s.mu.Lock()
+	s.keys[key] = true
+	s.mu.Unlock()
+	return err
+}
+
+func (s *seenDeletes) seen(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.keys[key]
+}
+
+// Data kept for a run without a generation is matched by its key, not its
+// run: the run "x" of generation g has the same blob group as the run
+// without a generation "x#<g>", and its cleanup does not delete the kept
+// blobs.
+func TestUnattributedBlobsNotDeletedByARunWithTheSameKey(t *testing.T) {
+	st := newSharedStorage()
+	g := runGen{7}
+	legacyID := "x#" + g.String()
+	plantUncleaned(t, st, legacyID)
+	if runGroup(legacyID, runGen{}) != runGroup("x", g) {
+		t.Fatal("the keys are not the same")
+	}
+	plantWaiting(t, st, "x", TierFile, g)
+	snaps := &seenDeletes{Store: st.snaps, keys: map[string]bool{}}
+	st.snaps = snaps
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, ok := unattributed(t, e)["blobs:"+runGroup("x", g)]; !ok || len(d.Objects) != 2 {
+		t.Fatalf("listed %+v %v", d, ok)
+	}
+	e.Signal("x", "go", json.RawMessage(`1`))
+	if ri := wait(t, e, "x"); ri.Status != "completed" {
+		t.Fatalf("x: %+v", ri)
+	}
+	// x's cleanup deletes its blobs, then its snapshot.
+	waitFor(t, func() bool { return snaps.seen(snapKey("x", g)) })
+	e.Close()
+	for _, name := range []string{"a", "b"} {
+		if _, err := st.blobs.Get(runGroup(legacyID, runGen{}) + "/" + name); err != nil {
+			t.Fatalf("the kept blob %s: %v", name, err)
+		}
+	}
+}
+
+// A run from before cleanup records that a later start of its id replaced
+// in the same log is recorded: the later run's records do not hide it.
+func TestUnattributedRecordsAnUncleanedRunALaterStartReplaced(t *testing.T) {
+	st := newSharedStorage()
+	plantUncleaned(t, st, "o")
+	plantWaiting(t, st, "o", TierFile, runGen{}) // a later run of o, without a generation
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	d, ok := unattributed(t, e)["blobs:"+runGroup("o", runGen{})]
+	if !ok || d.Reason != reasonCleanupUnverified || len(d.Objects) != 2 {
+		t.Fatalf("listed %+v %v", d, ok)
+	}
+}
+
+// The data of an abandoned run is matched by its keys too: the run "x" of
+// generation g does not delete what is kept for the abandoned run without
+// a generation "x#<g>", whose keys are the same.
+func TestPreservedDataProtectedByItsKeys(t *testing.T) {
+	st := newSharedStorage()
+	g := runGen{7}
+	legacyID := "x#" + g.String()
+	plantLost(t, st, legacyID, "", TierFile, runGen{})
+	e, err := preservedStart(t, st, func(c *Config) {
+		c.Abandon = []AbandonRun{{RunID: legacyID, Tier: TierFile, Generation: "legacy"}}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if !e.protects(storeSnapshots, snapKey("x", g)) || !e.protects(storeBlobs, runGroup("x", g)) {
+		t.Fatal("the abandoned run's keys are not kept from the run with the same keys")
+	}
+	if e.protects(storeBlobs, runGroup("x", runGen{8})) {
+		t.Fatal("another generation's group is kept")
 	}
 }

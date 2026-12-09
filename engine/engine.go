@@ -1613,6 +1613,9 @@ func (e *Engine) deleteKept(r keptRef) error {
 		log.Printf("kairo: run %s: an output kept before run generations is left in place (kept/%s/%d)", r.id, r.id, r.gen)
 		return nil
 	}
+	if e.protects(storeBlobs, keptKey(r.id, r.run, r.known, r.gen)) {
+		return nil // kept for another run with the same key (ADR 0096)
+	}
 	if err := e.blobs.Delete(keptKey(r.id, r.run, r.known, r.gen)); err != nil && !errors.Is(err, blob.ErrNotFound) {
 		log.Printf("kairo: run %s: deleting its kept output: %v", r.id, err)
 		return err

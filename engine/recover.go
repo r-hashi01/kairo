@@ -91,6 +91,7 @@ func (s *shard) loadRecovery() (*recovery, error) {
 	superseded := map[string][]*recovered{}
 	cands := map[string][]*recovered{}
 	var read []*recovered       // every run read, before any is dropped
+	var replaced []*recovered   // runs a later start of their id replaced in the same log
 	var first [tierCount]uint64 // first retained LSN per tier log
 	for t, l := range s.logs {
 		if l == nil {
@@ -128,8 +129,13 @@ func (s *shard) loadRecovery() (*recovery, error) {
 			switch r.kind {
 			case recStart, recInitialStart:
 				// A start record begins a new run even if an earlier run
-				// used the same id: forget that run's records.
+				// used the same id: forget that run's records, after noting
+				// what it was (ADR 0096: its checkpoint may be evidence).
 				x := get(r.meta)
+				if x.cpRec != 0 || x.startLSN != 0 {
+					earlier := *x
+					replaced = append(replaced, &earlier)
+				}
 				*x = recovered{meta: r.meta, tier: Tier(t), startLSN: lsn}
 				for _, ev := range r.events {
 					x.events = append(x.events, lsnEvent{lsn: lsn, ev: ev})
@@ -169,7 +175,7 @@ func (s *shard) loadRecovery() (*recovery, error) {
 		l.lsn, l.durable, l.retired = next-1, next-1, first[t]
 	}
 	s.now = s.e.cfg.Now().UnixMilli()
-	if err := s.noteUncleaned(read); err != nil {
+	if err := s.noteUncleaned(read, replaced); err != nil {
 		return nil, err
 	}
 	if s.doneLog != nil {
@@ -205,6 +211,15 @@ func (s *shard) loadRecovery() (*recovery, error) {
 			return nil, err
 		}
 		rc.picks[id] = pick
+	}
+	// The data of the runs abandoned now, or before, is kept from any
+	// shard's cleanup from here on, by its keys (protects).
+	for _, id := range order {
+		for _, x := range slices.Concat(cands[id], superseded[id], rc.picks[id]) {
+			if x.abandoned != 0 || slices.Contains(rc.picks[id], x) {
+				s.e.keepRunData(id, x.meta.Gen)
+			}
+		}
 	}
 	return rc, nil
 }
