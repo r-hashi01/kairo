@@ -111,6 +111,29 @@ func listing(t *testing.T, s blob.Store, l blob.GroupLister) {
 			t.Fatal(err)
 		}
 	}
+	// A large object (split into parts by SQL stores) is listed whole: its
+	// content as stored is not shorter than what was put (sealing adds).
+	bigKey := blob.RunGroup("listed") + "/big"
+	big := bytes.Repeat([]byte("0123456789abcdef"), 220_000) // 3.5 MB
+	if err := s.Put(bigKey, big); err != nil {
+		t.Fatal(err)
+	}
+	withBig := list()
+	if len(withBig) != 3 {
+		t.Fatalf("the group with a large object lists %d objects, want 3", len(withBig))
+	}
+	bigListed := false
+	for _, stored := range withBig {
+		if len(stored) >= len(big) {
+			bigListed = true
+		}
+	}
+	if !bigListed {
+		t.Fatal("the large object is not listed whole")
+	}
+	if err := s.Delete(bigKey); err != nil {
+		t.Fatal(err)
+	}
 	first := list()
 	if len(first) != 2 {
 		t.Fatalf("the group lists %d objects, want 2", len(first))
