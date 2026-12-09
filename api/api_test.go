@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/r-hashi01/kairo/blob"
 	"github.com/r-hashi01/kairo/engine"
 	"github.com/r-hashi01/kairo/ir"
 	opmetrics "github.com/r-hashi01/kairo/metrics"
@@ -159,5 +161,47 @@ func TestFencedIsUnavailable(t *testing.T) {
 	fail(w, http.StatusBadRequest, fmt.Errorf("submit: %w", engine.ErrFenced))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status %d, want 503", w.Code)
+	}
+}
+
+// GET /v1/preserved lists the data kept for abandoned runs, by the names
+// that -delete-preserved takes.
+func TestPreservedList(t *testing.T) {
+	snaps := blob.NewMem()
+	gen := "01" + strings.Repeat("0", 30)
+	name := "x@file:" + gen
+	record := `{"run_id":"x","tier":"file","generation":"` + gen + `","abandoned_at":1700000000000,"snapshot":"snap/x#` + gen + `","blobs":"run/x#` + gen + `","provable":true}`
+	if err := snaps.Put("abandoned/"+name, []byte(record)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := engine.ParseAbandonRun(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := engine.New(engine.Config{Shards: 1, NoSync: true, Snapshots: snaps, Blobs: blob.NewMem(), ImportPreserved: []engine.AbandonRun{n}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	(&API{E: e}).Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/preserved", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Preserved []struct {
+			Run          string `json:"run"`
+			Provable     bool   `json:"provable"`
+			RecordsInLog bool   `json:"records_in_log"`
+		} `json:"preserved"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Preserved) != 1 || got.Preserved[0].Run != name || !got.Preserved[0].Provable || got.Preserved[0].RecordsInLog {
+		t.Fatalf("listed %s", w.Body.String())
 	}
 }

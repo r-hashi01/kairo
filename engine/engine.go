@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -144,6 +145,25 @@ type Config struct {
 	// (not at all if markers are disabled). A named run that would be
 	// restored stops Start instead; one not found is logged.
 	Abandon []AbandonRun
+	// ImportPreserved names abandoned runs whose preservation records
+	// (ADR 0095) Start adds to the catalog that Preserved lists, if the
+	// records are there: records written before the catalog was kept,
+	// whose runs' logs have retired since. A name with no record is
+	// logged.
+	ImportPreserved []AbandonRun
+	// DeletePreserved names abandoned runs with a generation whose kept
+	// snapshot and blobs Start deletes, once the run's records have
+	// retired from its log (ADR 0094, decision 6; ADR 0095, decision 4).
+	// Every name's record is checked to prove whose data its keys hold
+	// before anything is deleted; one that does not stops Start with
+	// nothing deleted. Their preservation records go last, so a Start that
+	// fails midway leaves them listed, and the next Start with the same
+	// names goes on.
+	// A run whose records are still in the log is kept, and logged, as is
+	// one whose blob store cannot delete groups; one already deleted is
+	// logged. A run without a generation cannot be named: its data's run
+	// is unknown.
+	DeletePreserved []AbandonRun
 
 	// MaxDepth rejects runs nested deeper than this (a workflow called as a
 	// tool from a workflow ...); 0 means no limit.
@@ -371,6 +391,8 @@ type Engine struct {
 	driveChanged chan struct{}
 	quietID      atomic.Uint64
 	randomMu     sync.Mutex
+	// catalog lists the preservation records (ADR 0095); see preserved.go.
+	catalog preservedCatalog
 }
 
 const maxCreationOrder int64 = 1<<53 - 1
@@ -420,9 +442,14 @@ func New(cfg Config) (_ *Engine, retErr error) {
 	if cfg.Observe == nil {
 		cfg.Observe = obs.Discard
 	}
-	for _, a := range cfg.Abandon {
+	for _, a := range slices.Concat(cfg.Abandon, cfg.ImportPreserved, cfg.DeletePreserved) {
 		if err := a.check(); err != nil {
 			return nil, err
+		}
+	}
+	for _, a := range cfg.DeletePreserved {
+		if a.Generation == "legacy" {
+			return nil, fmt.Errorf("engine: %s cannot be named to delete: a run without a generation shares its keys with every run of its id without one, so whose data they hold is unknown (ADR 0095, decision 3)", a)
 		}
 	}
 	if len(cfg.Abandon) > 0 && cfg.IdempotencyTTL < 0 {
@@ -603,6 +630,9 @@ func (e *Engine) Start() error {
 	if err := e.Fenced(); err != nil {
 		return err
 	}
+	if err := e.loadCatalog(); err != nil {
+		return err
+	}
 	if h := e.feed; h != nil {
 		if err := h.load(); err != nil {
 			return err
@@ -627,6 +657,11 @@ func (e *Engine) Start() error {
 		if err != nil {
 			return fmt.Errorf("shard %d: %w", s.id, err)
 		}
+	}
+	// Every shard's logs are read: which abandoned runs' records are still
+	// there is known.
+	if err := e.applyPreservedNames(); err != nil {
+		return err
 	}
 	if h := e.feed; h != nil {
 		for _, s := range e.shards {

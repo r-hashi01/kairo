@@ -464,13 +464,9 @@ func TestAbandonedRecordsRetireOncePreserved(t *testing.T) {
 		}
 		run(fmt.Sprintf("o%d", i))
 	}
-	data, err := st.snaps.Get(preservedKey(name))
-	if err != nil {
-		t.Fatalf("its preservation record: %v", err)
-	}
-	var p preservation
-	if err := json.Unmarshal(data, &p); err != nil || p.RunID != "x" || p.Generation != name.Generation || !p.Provable || p.Blobs != runGroup("x", runGen{1}) {
-		t.Fatalf("its preservation record: %s %v", data, err)
+	p, ok := catalogEntry(t, st, name)
+	if !ok || p.RunID != "x" || p.Generation != name.Generation || !p.Provable || p.Blobs != runGroup("x", runGen{1}) {
+		t.Fatalf("its preservation record: %+v %v", p, ok)
 	}
 	if _, err := st.blobs.Get(runGroup("x", runGen{1}) + "/b"); err != nil {
 		t.Fatalf("its blob: %v, want it kept", err)
@@ -788,10 +784,8 @@ func TestAbandonedLegacyDataIsNotCleanedUpByAnother(t *testing.T) {
 	if _, err := st.snaps.Get(snapKey("x", runGen{})); err != nil {
 		t.Fatalf("the snapshot: %v, want it kept", err)
 	}
-	data, _ := st.snaps.Get(preservedKey(AbandonRun{RunID: "x", Tier: TierFile, Generation: "legacy"}))
-	var pr preservation
-	if err := json.Unmarshal(data, &pr); err != nil || pr.Provable {
-		t.Fatalf("its preservation record: %s %v, want its data not provable", data, err)
+	if pr, ok := catalogEntry(t, st, AbandonRun{RunID: "x", Tier: TierFile, Generation: "legacy"}); !ok || pr.Provable {
+		t.Fatalf("its preservation record: %+v %v, want its data not provable", pr, ok)
 	}
 }
 
@@ -1049,7 +1043,7 @@ type failingPreservation struct {
 }
 
 func (s *failingPreservation) Put(key string, data []byte) error {
-	if s.fail.Load() && strings.HasPrefix(key, "abandoned/") {
+	if s.fail.Load() && strings.HasPrefix(key, "abandoned") { // the catalog, or a record of its own
 		return errors.New("preservation record write failed")
 	}
 	return s.Store.Put(key, data)
@@ -1103,8 +1097,8 @@ func TestAbandonedDataKeptWhenItsPreservationRecordFails(t *testing.T) {
 	}
 	defer e.Close()
 	kept("after the retry")
-	if _, err := st.snaps.Get(preservedKey(name)); err != nil {
-		t.Fatalf("the preservation record: %v", err)
+	if _, ok := catalogEntry(t, st, name); !ok {
+		t.Fatal("the preservation record is not in the catalog")
 	}
 	checkAbandoned(t, e, "x")
 	if n := abandonRecords(t, st.sink("file-0"), "x"); n != 1 {

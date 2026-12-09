@@ -2,7 +2,6 @@ package engine
 
 import (
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -45,6 +44,19 @@ type AbandonRun struct {
 }
 
 func (a AbandonRun) String() string { return a.RunID + "@" + a.Tier.String() + ":" + a.Generation }
+
+// MarshalText writes the form String gives.
+func (a AbandonRun) MarshalText() ([]byte, error) { return []byte(a.String()), nil }
+
+// UnmarshalText reads the form String gives.
+func (a *AbandonRun) UnmarshalText(b []byte) error {
+	r, err := ParseAbandonRun(string(b))
+	if err != nil {
+		return err
+	}
+	*a = r
+	return nil
+}
 
 // ParseAbandonRun reads the form AbandonRun.String writes.
 func ParseAbandonRun(s string) (AbandonRun, error) {
@@ -393,20 +405,26 @@ type preservation struct {
 	Provable bool `json:"provable"`
 }
 
-// preserve makes x's preservation record durable, if it is not yet.
+// preserve makes x's preservation record durable, if it is not yet: an
+// entry in the catalog, which is where the records are (preserved.go). A
+// record written before the catalog was kept, at preservedKey, is added
+// to it. x's abandonment record is in its log: its data is not deleted by
+// this Start.
 func (s *shard) preserve(id string, x *recovered) error {
 	n := AbandonRun{RunID: id, Tier: x.tier, Generation: x.meta.Gen.String()}
-	if _, err := s.e.snaps.Get(preservedKey(n)); err == nil {
+	s.e.markInLog(n)
+	if s.e.listed(n) {
 		return nil
-	} else if !errors.Is(err, blob.ErrNotFound) {
-		return err
 	}
-	data, err := json.Marshal(preservation{RunID: id, Tier: x.tier, Generation: n.Generation, AbandonedAt: x.abandonAt,
-		Snapshot: snapKey(id, x.meta.Gen), Blobs: runGroup(id, x.meta.Gen), Provable: !x.meta.Gen.legacy()})
+	p, ok, err := s.e.readPreservation(n)
 	if err != nil {
 		return err
 	}
-	return s.e.snaps.Put(preservedKey(n), data)
+	if !ok {
+		p = preservation{RunID: id, Tier: x.tier, Generation: n.Generation, AbandonedAt: x.abandonAt,
+			Snapshot: snapKey(id, x.meta.Gen), Blobs: runGroup(id, x.meta.Gen), Provable: !x.meta.Gen.legacy()}
+	}
+	return s.e.catalogAdd(p)
 }
 
 // legacyPreserved: gen is no generation, and a run of id without one was
@@ -418,12 +436,8 @@ func (e *Engine) legacyPreserved(id string, gen runGen) (bool, error) {
 		return false, nil
 	}
 	for t := TierFile; t < tierCount; t++ {
-		_, err := e.snaps.Get(preservedKey(AbandonRun{RunID: id, Tier: t, Generation: "legacy"}))
-		if err == nil {
-			return true, nil
-		}
-		if !errors.Is(err, blob.ErrNotFound) {
-			return false, err
+		if ok, err := e.hasPreservation(AbandonRun{RunID: id, Tier: t, Generation: "legacy"}); ok || err != nil {
+			return ok, err
 		}
 	}
 	return false, nil
@@ -452,12 +466,11 @@ func (s *shard) markOwnLog(id string, cands, pick []*recovered) error {
 				x.ownLog = true
 				break
 			}
-			_, err := s.e.snaps.Get(preservedKey(AbandonRun{RunID: id, Tier: t, Generation: "legacy"}))
-			if err == nil {
-				x.ownLog = true
-			} else if !errors.Is(err, blob.ErrNotFound) {
+			ok, err := s.e.hasPreservation(AbandonRun{RunID: id, Tier: t, Generation: "legacy"})
+			if err != nil {
 				return fmt.Errorf("run %s: reading preservation records: %w", x.name(id), err)
 			}
+			x.ownLog = ok
 		}
 		if x.ownLog && x.startLSN == 0 {
 			// Without that snapshot, nothing can be mistaken for its state:
