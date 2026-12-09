@@ -4,6 +4,7 @@
 // the events, replace the state and arm or disarm timers.
 
 import type { CoreEvent } from './core.ts';
+import { PgLiveness, SQLiteLiveness, type Liveness } from './liveness.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readdir, realpath, rm, rmdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -114,6 +115,12 @@ export interface Changes<T> {
 	result: T;
 }
 
+/** A run of a tree and its events (Store.tree, ADR 0088). */
+export interface TreeRun {
+	run: RunRow;
+	events: CoreEvent[];
+}
+
 export interface SharedRateRequest {
 	destination: string;
 	requestsPerMinute?: number;
@@ -159,6 +166,14 @@ export interface Store {
 	/** Ends owner's leases now (a process that knows its earlier self stopped). */
 	expireLeases(owner: string, now: number): Promise<void>;
 	/**
+	 * What tells owners' liveness (ADR 0086), if this store can: a process
+	 * holds its mark while it lives, and a gone owner's leases are taken up
+	 * without waiting for them to expire. Absent: by time only.
+	 */
+	liveness?(): Liveness | undefined;
+	/** Owners of leases not expired at now (ADR 0086). */
+	leaseOwners?(now: number): Promise<string[]>;
+	/**
 	 * Calls settled with the id of each run that settles in any process
 	 * (Changes.notify), until the returned function is called. Absent:
 	 * runs settled in other processes are not heard of.
@@ -173,6 +188,13 @@ export interface Store {
 	endDrive(run: string, owner: string, token: number, now: number, resume: boolean): Promise<void>;
 	/** Root runs (no parent) in creation order (ADR 0059). */
 	list(f: ListFilter): Promise<RunRow[]>;
+	/**
+	 * Run id and every run under it, each with its events in the order
+	 * recorded, read in one read-only transaction (ADR 0088): the root
+	 * first, then the others in creation order. Undefined if id is absent.
+	 * Absent: this store cannot read runs' events.
+	 */
+	tree?(id: string): Promise<TreeRun[] | undefined>;
 	/** Optional capability for ADR 0078 shared destination limits. */
 	admitDestination?(request: SharedRateRequest): Promise<number>;
 	pruneDestinationRates?(limit: number): Promise<number>;
@@ -189,6 +211,8 @@ export function retryingStore(store: Store): Store {
 		get(target, prop) {
 			const value = Reflect.get(target, prop, target) as unknown;
 			if (typeof value !== 'function') return value;
+			// Not a store operation: what tells liveness (ADR 0086), as it is.
+			if (prop === 'liveness') return value.bind(target);
 			return async (...given: unknown[]) => {
 				const args = [...given];
 				let callbackError: unknown;
@@ -373,6 +397,24 @@ const IS_ROOT = (p: string, id: string, at: string) =>
 const TREE = (p: string, root: string) =>
 	`WITH RECURSIVE tree(id) AS (SELECT ${root} UNION SELECT r.id FROM ${p}run r JOIN tree t ON r.parent = t.id) SELECT id FROM tree`;
 
+/** The queries of Store.tree: the tree's runs, and their events in order. */
+const TREE_RUNS = (p: string, ph: string) => `SELECT ${RUN_COLS} FROM ${p}run WHERE id IN (${TREE(p, ph)}) ORDER BY ${RUN_ORDER}`;
+const TREE_EVENTS = (p: string, ph: string) => `SELECT run, seq, body FROM ${p}event WHERE run IN (${TREE(p, ph)}) ORDER BY run, seq`;
+
+/** Store.tree's result from the rows read: the root first. */
+function treeRuns(id: string, runs: any[], events: any[]): TreeRun[] | undefined {
+	const byRun = new Map<string, CoreEvent[]>();
+	for (const e of events) {
+		let list = byRun.get(e.run);
+		if (!list) byRun.set(e.run, (list = []));
+		list.push(JSON.parse(e.body) as CoreEvent);
+	}
+	const out = runs.map((r) => ({ run: runRow(r)!, events: byRun.get(r.id) ?? [] }));
+	const i = out.findIndex((t) => t.run.id === id);
+	if (i < 0) return undefined;
+	return [out[i]!, ...out.slice(0, i), ...out.slice(i + 1)];
+}
+
 function checkPrefix(p: string): string {
 	if (!/^[a-z][a-z0-9_]{0,30}$/.test(p)) throw new Error(`table prefix ${p}: letters, digits and _ only`);
 	return p;
@@ -404,14 +446,28 @@ export class SQLiteStore implements Store {
 		const sqlite = 'node:sqlite';
 		const { DatabaseSync } = (await import(sqlite)) as any;
 		this.db = new DatabaseSync(this.path);
+		// First, so every statement after it (WAL included) waits for another
+		// process's write lock instead of failing with "database is locked",
+		// as the Go (busy_timeout) and Python (sqlite3's timeout) stores do.
+		this.db.exec('PRAGMA busy_timeout=5000');
 		if (this.path !== ':memory:') this.db.exec('PRAGMA journal_mode=WAL');
 		this.db.exec(`PRAGMA synchronous=${this.sync}`);
-		for (const q of DDL(this.p, 'BLOB', 'INTEGER')) this.db.exec(q);
-		const cols = this.db.prepare(`PRAGMA table_info(${this.p}run)`).all() as { name: string }[];
-		for (const col of ADDED) if (!cols.some((c) => c.name === col)) this.db.exec(`ALTER TABLE ${this.p}run ADD COLUMN ${col} TEXT`);
-		if (!cols.some((c) => c.name === 'created_order')) this.db.exec(`ALTER TABLE ${this.p}run ADD COLUMN created_order INTEGER NOT NULL DEFAULT 0`);
-		this.db.exec(`INSERT INTO ${this.p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING`);
-		for (const q of DDL_REMOVAL(this.p)) this.db.exec(q);
+		// Processes initializing one file at once take turns: the look at the
+		// columns and the adding of them are one transaction holding the
+		// write lock, so two do not both add a column (duplicate column name).
+		this.db.exec('BEGIN IMMEDIATE');
+		try {
+			for (const q of DDL(this.p, 'BLOB', 'INTEGER')) this.db.exec(q);
+			const cols = this.db.prepare(`PRAGMA table_info(${this.p}run)`).all() as { name: string }[];
+			for (const col of ADDED) if (!cols.some((c) => c.name === col)) this.db.exec(`ALTER TABLE ${this.p}run ADD COLUMN ${col} TEXT`);
+			if (!cols.some((c) => c.name === 'created_order')) this.db.exec(`ALTER TABLE ${this.p}run ADD COLUMN created_order INTEGER NOT NULL DEFAULT 0`);
+			this.db.exec(`INSERT INTO ${this.p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING`);
+			for (const q of DDL_REMOVAL(this.p)) this.db.exec(q);
+			this.db.exec('COMMIT');
+		} catch (e) {
+			this.db.exec('ROLLBACK');
+			throw e;
+		}
 		const p = this.p;
 		this.q = {
 			get: this.db.prepare(`SELECT ${RUN_COLS} FROM ${p}run WHERE id = ?`),
@@ -434,6 +490,7 @@ export class SQLiteStore implements Store {
 			expired: this.db.prepare(`SELECT run, act, attempt, owner, until FROM ${p}lease WHERE until < ? ORDER BY until LIMIT ?`),
 			renew: this.db.prepare(`UPDATE ${p}lease SET until = ? WHERE owner = ?`),
 			expire: this.db.prepare(`UPDATE ${p}lease SET until = ? WHERE owner = ?`),
+			leaseOwners: this.db.prepare(`SELECT DISTINCT owner FROM ${p}lease WHERE until >= ? AND owner <> ''`),
 			nextTimer: this.db.prepare(`SELECT MIN(at) AS t FROM ${p}timer`),
 			nextLease: this.db.prepare(`SELECT MIN(until) AS t FROM ${p}lease`),
 			handOver: this.db.prepare(`UPDATE ${p}lease SET owner = ?, until = ? WHERE run = ? AND act = ? AND attempt = ?`),
@@ -443,6 +500,8 @@ export class SQLiteStore implements Store {
 			rmTimers: this.db.prepare(`DELETE FROM ${p}timer WHERE run IN (${TREE(p, '?')})`),
 			rmLeases: this.db.prepare(`DELETE FROM ${p}lease WHERE run IN (${TREE(p, '?')})`),
 			rmRuns: this.db.prepare(`DELETE FROM ${p}run WHERE id IN (${TREE(p, '?')})`),
+			treeRuns: this.db.prepare(TREE_RUNS(p, '?')),
+			treeEvents: this.db.prepare(TREE_EVENTS(p, '?')),
 		};
 	}
 
@@ -576,6 +635,19 @@ export class SQLiteStore implements Store {
 		return this.q.children.all(parent).map((r: any) => runRow(r)!);
 	}
 
+	async tree(id: string): Promise<TreeRun[] | undefined> {
+		// Synchronous from BEGIN to COMMIT, and one snapshot of the file (WAL)
+		// for both reads: a run and its events agree.
+		this.db.exec('BEGIN');
+		try {
+			const runs = this.q.treeRuns.all(id);
+			const events = this.q.treeEvents.all(id);
+			return treeRuns(id, runs, events);
+		} finally {
+			this.db.exec('COMMIT');
+		}
+	}
+
 	async dueTimers(now: number, limit: number): Promise<TimerRow[]> {
 		return this.q.due.all(now, limit).map((t: any) => ({ run: t.run, timer: Number(t.timer), act: Number(t.act), at: Number(t.at) }));
 	}
@@ -605,6 +677,14 @@ export class SQLiteStore implements Store {
 
 	async expireLeases(owner: string, now: number): Promise<void> {
 		this.q.expire.run(now - 1, owner);
+	}
+
+	liveness(): Liveness | undefined {
+		return this.path === ':memory:' ? undefined : new SQLiteLiveness(this.path);
+	}
+
+	async leaseOwners(now: number): Promise<string[]> {
+		return this.q.leaseOwners.all(now).map((r: any) => String(r.owner));
 	}
 
 	async claimDrive(l: LeaseRow, now: number): Promise<boolean> {
@@ -709,7 +789,8 @@ function lease(l: any): LeaseRow {
 /** A client of the pool (node-postgres's pg.Client fits). */
 export interface PgClient {
 	query(text: string, params?: unknown[]): Promise<{ rows: any[] }>;
-	release(): void;
+	/** err: the client is not put back in the pool (node-postgres destroys it). */
+	release(err?: Error): void;
 	on?(event: 'notification', listener: (msg: { channel: string; payload?: string }) => void): unknown;
 }
 
@@ -730,11 +811,32 @@ export class PostgresStore implements Store {
 	}
 
 	async init(): Promise<void> {
-		for (const q of DDL(this.p, 'BYTEA', 'BIGINT')) await this.pool.query(q);
-		for (const col of ADDED) await this.pool.query(`ALTER TABLE ${this.p}run ADD COLUMN IF NOT EXISTS ${col} TEXT`);
-		await this.pool.query(`ALTER TABLE ${this.p}run ADD COLUMN IF NOT EXISTS created_order BIGINT NOT NULL DEFAULT 0`);
-		await this.pool.query(`INSERT INTO ${this.p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING`);
-		for (const q of DDL_REMOVAL(this.p)) await this.pool.query(q);
+		// Processes initializing one database at once take turns: two
+		// sessions making the same table at once can both find it missing.
+		// One session holds an advisory lock of the prefix's while it
+		// initializes, and each statement is a transaction of its own, so no
+		// table lock is held from one statement to the next (holding them,
+		// initialization deadlocks with a process already running on the
+		// tables).
+		const key = `hashtextextended('kairo.schema:' || $1::text, 0)`;
+		const c = await this.pool.connect();
+		let unlocked = false;
+		try {
+			await c.query(`SELECT pg_advisory_lock(${key})`, [this.p]);
+			try {
+				for (const q of DDL(this.p, 'BYTEA', 'BIGINT')) await c.query(q);
+				for (const col of ADDED) await c.query(`ALTER TABLE ${this.p}run ADD COLUMN IF NOT EXISTS ${col} TEXT`);
+				await c.query(`ALTER TABLE ${this.p}run ADD COLUMN IF NOT EXISTS created_order BIGINT NOT NULL DEFAULT 0`);
+				await c.query(`INSERT INTO ${this.p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING`);
+				for (const q of DDL_REMOVAL(this.p)) await c.query(q);
+			} finally {
+				unlocked = await c.query(`SELECT pg_advisory_unlock(${key})`, [this.p]).then(() => true, () => false);
+			}
+		} finally {
+			// A session that could not let go of the lock is not put back in
+			// the pool: closed, it lets go.
+			c.release(unlocked ? undefined : new Error('kairo: the schema lock was not let go'));
+		}
 	}
 
 	async removeFinished(cutoff: number, limit: number): Promise<number> {
@@ -897,6 +999,23 @@ export class PostgresStore implements Store {
 		return (await this.pool.query(`SELECT ${RUN_COLS} FROM ${this.p}run WHERE parent = $1 ORDER BY ${RUN_ORDER}`, [parent])).rows.map((r: any) => runRow(r)!);
 	}
 
+	async tree(id: string): Promise<TreeRun[] | undefined> {
+		const c = await this.pool.connect();
+		try {
+			// One snapshot for both reads: a run and its events agree.
+			await c.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+			try {
+				const runs = (await c.query(TREE_RUNS(this.p, '$1::text'), [id])).rows;
+				const events = (await c.query(TREE_EVENTS(this.p, '$1::text'), [id])).rows;
+				return treeRuns(id, runs, events);
+			} finally {
+				await c.query('COMMIT');
+			}
+		} finally {
+			c.release();
+		}
+	}
+
 	async dueTimers(now: number, limit: number): Promise<TimerRow[]> {
 		const r = await this.pool.query(`SELECT run, timer, act, at FROM ${this.p}timer WHERE at <= $1 ORDER BY at LIMIT $2`, [now, limit]);
 		return r.rows.map((t: any) => ({ run: t.run, timer: Number(t.timer), act: Number(t.act), at: Number(t.at) }));
@@ -925,6 +1044,15 @@ export class PostgresStore implements Store {
 
 	async expireLeases(owner: string, now: number): Promise<void> {
 		await this.pool.query(`UPDATE ${this.p}lease SET until = $1 WHERE owner = $2`, [now - 1, owner]);
+	}
+
+	liveness(): Liveness {
+		return new PgLiveness(this.pool);
+	}
+
+	async leaseOwners(now: number): Promise<string[]> {
+		const r = await this.pool.query(`SELECT DISTINCT owner FROM ${this.p}lease WHERE until >= $1 AND owner <> ''`, [now]);
+		return r.rows.map((x: any) => String(x.owner));
 	}
 
 	async claimDrive(l: LeaseRow, now: number): Promise<boolean> {

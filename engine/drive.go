@@ -26,6 +26,7 @@ type DriveClaim struct {
 type driveReply struct {
 	ok    bool
 	until int64
+	err   error // the workflow's lane stopped (ADR 0093)
 }
 
 func (e *Engine) notifyDrive() {
@@ -60,6 +61,10 @@ func (e *Engine) DriveCandidates(ctx context.Context) ([]DriveCandidate, error) 
 			out = append(out, rows...)
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-e.fenced:
+			return nil, ErrFenced
+		case <-e.stopped:
+			return nil, e.closedErr()
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -85,6 +90,9 @@ func (e *Engine) ClaimWorkflow(ctx context.Context, runID, owner string, lease t
 	e.shardFor(runID).inbox.Push(msg{kind: mDriveClaim, runID: runID, driveToken: token, driveOwner: owner, driveUntil: until, driveReply: reply})
 	select {
 	case r := <-reply:
+		if r.err != nil {
+			return DriveClaim{}, false, r.err
+		}
 		if !r.ok {
 			return DriveClaim{}, false, nil
 		}
@@ -95,6 +103,10 @@ func (e *Engine) ClaimWorkflow(ctx context.Context, runID, owner string, lease t
 		return DriveClaim{Run: ri, Token: token, Until: r.until}, true, nil
 	case <-ctx.Done():
 		return DriveClaim{}, false, ctx.Err()
+	case <-e.fenced:
+		return DriveClaim{}, false, ErrFenced
+	case <-e.stopped:
+		return DriveClaim{}, false, e.closedErr()
 	}
 }
 
@@ -108,6 +120,10 @@ func (e *Engine) RenewWorkflow(ctx context.Context, runID, owner, token string, 
 		return r.until, r.ok, nil
 	case <-ctx.Done():
 		return 0, false, ctx.Err()
+	case <-e.fenced:
+		return 0, false, ErrFenced
+	case <-e.stopped:
+		return 0, false, e.closedErr()
 	}
 }
 
@@ -120,6 +136,10 @@ func (e *Engine) ReleaseWorkflow(ctx context.Context, runID, owner, token string
 		return r.ok, nil
 	case <-ctx.Done():
 		return false, ctx.Err()
+	case <-e.fenced:
+		return false, ErrFenced
+	case <-e.stopped:
+		return false, e.closedErr()
 	}
 }
 
@@ -147,5 +167,9 @@ func (e *Engine) WaitQuiescent(ctx context.Context, runID string) (RunInfo, erro
 	case <-ctx.Done():
 		s.inbox.Push(msg{kind: mCancelQuiescent, runID: runID, quietID: id})
 		return RunInfo{}, ctx.Err()
+	case <-e.fenced:
+		return RunInfo{}, ErrFenced
+	case <-e.stopped:
+		return RunInfo{}, e.closedErr()
 	}
 }

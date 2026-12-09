@@ -53,7 +53,9 @@ const (
 // Tick or Signal drives it on later.
 var ErrSuspended = errors.New("kairo: the workflow waits")
 
-// ErrCancelled: the workflow was cancelled.
+// ErrCancelled: the workflow was cancelled. A workflow function that
+// returns an error that is ErrCancelled (a cancelled call, wait or child
+// workflow it did not handle) ends cancelled, not failed (ADR 0089).
 var ErrCancelled = errors.New("kairo: cancelled")
 
 // ErrStopped: the caller stopped waiting (its context ended), or the
@@ -101,6 +103,9 @@ type CallError struct {
 	Action  string // the action called ("" for a wait)
 	Status  string // "failed" or "cancelled"
 	Message string
+	// Code is kairod's error_code: CodeRunAbandoned (errors.Is
+	// ErrRunAbandoned) for a run an operator abandoned.
+	Code string
 }
 
 func (e *CallError) Error() string {
@@ -117,6 +122,9 @@ func (e *CallError) Error() string {
 func (e *CallError) Unwrap() error {
 	if e.Status == "cancelled" {
 		return ErrCancelled
+	}
+	if e.Code == CodeRunAbandoned {
+		return ErrRunAbandoned
 	}
 	return nil
 }
@@ -174,6 +182,11 @@ type Options struct {
 	// Lease: how long a step is leased to this process without renewal
 	// (default 30s).
 	Lease time.Duration
+	// OwnerCheck: how often a resident process checks whether the owners
+	// of other leases are gone (default: a sixth of Lease, at least 1s), to
+	// take their work up before their leases expire (ADR 0086), where the
+	// store can tell (SQLite files, PostgreSQL).
+	OwnerCheck time.Duration
 	// KeepFinished: how long a finished tree of runs is kept (ADR 0054).
 	// Default: KAIRO_KEEP_FINISHED ("30m", "24h", "7d", "forever"), or 24h.
 	KeepFinished time.Duration
@@ -255,6 +268,7 @@ type Kairo struct {
 	sweepStop chan struct{}
 
 	concurrency int
+	ownerCheck  time.Duration       // Options.OwnerCheck (ADR 0086)
 	slots       chan struct{}       // Concurrency (nil: no limit)
 	limits      map[string]*limiter // by destination
 	limitFor    func(string) (DestinationLimits, error)
@@ -427,7 +441,7 @@ func Open(ctx context.Context, opts Options) (*Kairo, error) {
 	rt.metrics = newMetricEmitter(opts.Metrics)
 	k := &Kairo{rt: rt, mode: opts.Mode, wake: opts.Wake, nowFn: nowFn, http: opts.HTTP, actions: map[string]*actionDef{}, workflows: map[string]*workflowDef{},
 		planned: map[string]bool{}, driving: map[*drive]struct{}{}, drivingIDs: map[string]bool{}, cancelReqs: map[string]*cancelRequest{}, treeCancels: map[string]int{}, redriving: map[string]bool{}, again: map[string]bool{},
-		owned: map[string]bool{}, concurrency: opts.Concurrency, limits: map[string]*limiter{}, limitFor: opts.DestinationLimits,
+		owned: map[string]bool{}, concurrency: opts.Concurrency, ownerCheck: opts.OwnerCheck, limits: map[string]*limiter{}, limitFor: opts.DestinationLimits,
 		tickSlot: make(chan struct{}, 1), driveChanged: make(chan struct{})}
 	if rates, ok := opts.Store.(SharedRateStore); ok {
 		k.rates = rates
@@ -730,6 +744,18 @@ func (k *Kairo) Start(ctx context.Context) error {
 	}
 	k.rt.mu.Lock()
 	k.rt.lostDrive, k.rt.missingPlan, k.rt.wakeParent = k.lostDrive, k.missingPlan, k.redrive
+	// A process that lost its liveness mark may have had its work taken up
+	// already: it stops, as a process that stops (ADR 0086).
+	k.rt.onLost = func() {
+		if k.closing.Load() {
+			return
+		}
+		k.rt.logger.Warn("kairo: this process lost its liveness mark; it stops")
+		go k.Close()
+	}
+	// A real step's intent goes with its dispatch only if it passes its
+	// limits at once; one that waits records it once it passes (ADR 0085).
+	k.rt.admitNow = k.admitNow
 	k.rt.leaseParents = k.mode == Suspend
 	k.rt.mu.Unlock()
 	if k.remote != nil {
@@ -754,6 +780,14 @@ func (k *Kairo) Start(ctx context.Context) error {
 		defer k.bgWG.Done()
 		t := time.NewTicker(time.Duration(k.rt.leaseMs) * time.Millisecond)
 		defer t.Stop()
+		// Between sweeps: owners whose mark is gone have their work taken up
+		// at once, without waiting for their leases (ADR 0086).
+		check := k.ownerCheck
+		if check <= 0 {
+			check = max(time.Second, time.Duration(k.rt.leaseMs)*time.Millisecond/6)
+		}
+		owners := time.NewTicker(check)
+		defer owners.Stop()
 		for {
 			if !k.draining.Load() { // draining: left to other processes
 				if err := k.rt.tick(k.bgCtx); err != nil && k.bgCtx.Err() == nil {
@@ -761,10 +795,22 @@ func (k *Kairo) Start(ctx context.Context) error {
 				}
 			}
 			k.rt.recheck(k.bgCtx)
+		wait:
 			select {
 			case <-stop:
 				return
 			case <-t.C:
+			case <-owners.C:
+				if k.draining.Load() || k.rt.live == nil {
+					goto wait
+				}
+				took, err := k.rt.checkOwners(k.bgCtx)
+				if err != nil && k.bgCtx.Err() == nil {
+					k.rt.logger.Warn("kairo: checking owners", "err", err)
+				}
+				if !took {
+					goto wait
+				}
 			}
 		}
 	}(k.sweepStop)
@@ -850,13 +896,31 @@ func (k *Kairo) serve(ctx context.Context, t task, emit func([]byte)) result {
 	if a == nil {
 		return result{Err: "no action " + t.Action + " here"}
 	}
-	// Over a limit, the step waits here for a slot, leased (ADR 0059, 0077).
-	finish, err := k.admit(ctx, t.Destination, a)
-	if err != nil {
-		if retryWorkflow(err) {
-			return result{dispatchErr: err}
+	// Over a limit, the step waits here for a slot, leased (ADR 0059, 0077);
+	// unless it passed at once, its intent recorded with its dispatch.
+	finish := k.rt.takeAdmitted(t)
+	if finish == nil {
+		var err error
+		if finish, err = k.admit(ctx, t.Destination, a); err != nil {
+			if retryWorkflow(err) {
+				return result{dispatchErr: err}
+			}
+			return result{Err: err.Error(), Retryable: true, ErrType: "cancelled"}
 		}
-		return result{Err: err.Error(), Retryable: true, ErrType: "cancelled"}
+		if k.remote == nil && k.rt.admitNow != nil && a.spec["effect"] == string(Real) {
+			// A real step dispatched without its intent: recorded now that it
+			// passed, before it acts (ADR 0085, invariant 4).
+			recorded, err := k.rt.recordIntent(ctx, t)
+			if err != nil {
+				finish(&result{})
+				return result{dispatchErr: RetryWorkflow(err)}
+			}
+			if !recorded {
+				// Cancelled meanwhile, or taken up elsewhere: not this attempt's to run.
+				finish(&result{})
+				return result{Err: "step of " + t.Action + " is no longer dispatched here", ErrType: "cancelled"}
+			}
+		}
 	}
 	var res result
 	if a.url != "" {
@@ -1369,8 +1433,16 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 			}
 		}()
 	}
-	c := &Context{Context: cctx, k: k, id: id, seen: map[string]int{}, cancelled: cancelled}
+	c := &Context{Context: cctx, k: k, id: id, seen: map[string]int{}, cancelled: cancelled, div: newDivergence()}
 	value, err := callWorkflow(fn, c, in)
+	if derr := c.div.diverged(); derr != nil {
+		// Left its record (ADR 0084): nothing more was made, and no outcome
+		// is recorded, even if the workflow caught the error. The drive is
+		// given up for a lease period, as for a transient error (ADR 0063).
+		cancel()
+		k.rt.stuck(id, derr)
+		return nil, RetryWorkflow(derr)
+	}
 	if err != nil {
 		k.mu.Lock()
 		cancelReq := d.cancelReq
@@ -1406,6 +1478,14 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 			return nil, fmt.Errorf("workflow %s: %w", id, ErrStopped)
 		}
 		cancel() // no branch left may start another child while the tree settles
+		if errors.Is(err, ErrCancelled) {
+			// A cancellation the function did not handle cancels the
+			// workflow, from whichever process it came (ADR 0089).
+			if cerr := k.cancelTree(ctx, id); cerr != nil {
+				return nil, cerr
+			}
+			return k.workflowOutcome(ctx, id, err)
+		}
 		if signalErr := k.finishWorkflow(ctx, id, map[string]any{"ok": false, "error": err.Error()}); signalErr != nil {
 			return nil, signalErr
 		}
@@ -1543,6 +1623,9 @@ func callWorkflow(fn workflowFn, c *Context, in json.RawMessage) (v any, err err
 
 // done is the result of a finished workflow run.
 func done(id string, ri RunInfo) (json.RawMessage, error) {
+	if ri.abandoned() {
+		return nil, &WorkflowError{ID: id, Message: ri.Status + ": " + ri.Error, Err: ErrRunAbandoned}
+	}
 	if ri.trimmed {
 		return nil, fmt.Errorf("workflow %s: %w", id, ErrResultLost)
 	}
@@ -1577,6 +1660,10 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in any, 
 	if c.replay != nil {
 		kind, name := replayCallKind(plan)
 		return c.replay.call(c, runID, kind, name, in)
+	}
+	action, isCall := strings.CutPrefix(plan, planCall)
+	if err := c.keepsToRecord(runID, isCall && k.actionHasEffect(action)); err != nil {
+		return nil, err
 	}
 	if k.remote == nil {
 		k.rt.reach(runID, true)
@@ -1637,6 +1724,17 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in any, 
 			return nil, fmt.Errorf("call %s: %w", runID, ErrStopped)
 		}
 		return nil, err
+	}
+	return callResult(runID, plan, r)
+}
+
+// callResult is what a finished call r returns. An abandoned run (kairod,
+// ADR 0094) is told apart from a run whose result is no longer kept and
+// from an ordinary failure, though it is trimmed and failed too: nothing
+// is retried for it.
+func callResult(runID, plan string, r RunInfo) (json.RawMessage, error) {
+	if r.abandoned() {
+		return nil, &CallError{RunID: runID, Action: calledAction(plan), Status: r.Status, Message: r.Error, Code: r.ErrorCode}
 	}
 	if r.trimmed {
 		return nil, fmt.Errorf("call %s: %w", runID, ErrResultLost)
@@ -1796,8 +1894,20 @@ func (k *Kairo) applySignal(ctx context.Context, runID, name string, payload any
 		res, err := k.remote.applySignal(ctx, runID, name, payload, o.id, o.onlyIfWaiting)
 		return res.Applied, res.Early, err
 	}
-	applied, err := k.rt.signalApplied(ctx, runID, name, payload)
+	// The wait's outcome keeps the logical signal ID, so a retry finds it
+	// (ADR 0071; issue #102).
+	applied, err := k.rt.signalApplied(ctx, runID, name, payload, signalMeta(o.id, false, o.onlyIfWaiting))
 	return applied, false, err
+}
+
+// signalMeta is the "_kairo_signal" a wait's outcome keeps (ADR 0071).
+func signalMeta(id string, early, onlyIfWaiting bool) json.RawMessage {
+	b, _ := json.Marshal(struct {
+		ID            string `json:"id"`
+		Early         bool   `json:"early"`
+		OnlyIfWaiting bool   `json:"only_if_waiting"`
+	}{id, early, onlyIfWaiting})
+	return b
 }
 
 func matchRecordedSignal(output json.RawMessage, payload any, o signalOpts) (bool, bool, error) {
@@ -1844,7 +1954,7 @@ func (k *Kairo) signalAhead(ctx context.Context, id, name, runID string, payload
 	if k.remote != nil {
 		spec.initialSignal = &remoteSignalRequest{Name: name, Payload: data, ID: signalID}
 	} else {
-		spec.then = []wasmcore.Event{{Kind: "signal", At: k.rt.now(), Name: name, Data: data}}
+		spec.then = []wasmcore.Event{{Kind: "signal", At: k.rt.now(), Name: name, Data: data, Meta: signalMeta(signalID, true, false)}}
 	}
 	existing, err := k.runs.run(ctx, planWait+name, map[string]any{"in": nil}, runID, spec)
 	return !existing, err
@@ -1926,6 +2036,24 @@ func (k *Kairo) Cancel(ctx context.Context, id string) (retErr error) {
 			k.mu.Unlock()
 		}()
 	}
+	if err := k.cancelTree(ctx, id); err != nil {
+		return err
+	}
+	ri, err := k.runs.wait(ctx, id)
+	if err != nil {
+		return err
+	}
+	settled = true
+	if ri.Status == "cancelled" {
+		return nil
+	}
+	return fmt.Errorf("workflow %s is %s: %w", id, ri.Status, ErrRunSettled)
+}
+
+// cancelTree cancels workflow id as a tree: its unfinished descendants
+// deepest first, then it, then what was made meanwhile (ADR 0062).
+// Idempotent.
+func (k *Kairo) cancelTree(ctx context.Context, id string) error {
 	for {
 		if err := k.settleDescendants(ctx, id); err != nil {
 			return err
@@ -1939,18 +2067,7 @@ func (k *Kairo) Cancel(ctx context.Context, id string) (retErr error) {
 		}
 		break
 	}
-	if err := k.settleDescendants(ctx, id); err != nil {
-		return err
-	}
-	ri, err := k.runs.wait(ctx, id)
-	if err != nil {
-		return err
-	}
-	settled = true
-	if ri.Status == "cancelled" {
-		return nil
-	}
-	return fmt.Errorf("workflow %s is %s: %w", id, ri.Status, ErrRunSettled)
+	return k.settleDescendants(ctx, id)
 }
 
 // Get describes run id (a workflow or a call).
@@ -2121,6 +2238,9 @@ func (k *Kairo) settle() {
 // redrive, in suspend mode, drives workflow id on (again, if it is being
 // driven now).
 func (k *Kairo) redrive(id string) {
+	if k.closing.Load() {
+		return // nothing more is driven here (issue #116)
+	}
 	k.mu.Lock()
 	if k.redriving[id] {
 		k.again[id] = true
@@ -2166,7 +2286,7 @@ func (k *Kairo) redrive(id string) {
 			k.mu.Lock()
 			more := k.again[id]
 			k.mu.Unlock()
-			if !more {
+			if !more || k.closing.Load() {
 				return
 			}
 		}
@@ -2376,6 +2496,39 @@ func (l *limiter) wake() {
 	l.changed = make(chan struct{})
 }
 
+// tryAdmit is admit, if the step may start now.
+func (l *limiter) tryAdmit(limits DestinationLimits) bool {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	limits.Concurrency = stricter(l.declared.Concurrency, limits.Concurrency)
+	if !limits.Shared {
+		limits.RequestsPerMin = stricter(l.declared.RequestsPerMin, limits.RequestsPerMin)
+		limits.WeightPerMin = stricter(l.declared.WeightPerMin, limits.WeightPerMin)
+	}
+	l.configure(limits, now)
+	at := now
+	if l.pauseUntil.After(at) {
+		at = l.pauseUntil
+	}
+	if l.next.After(at) {
+		at = l.next
+	}
+	if l.wpm > 0 && l.weight < 0 {
+		if weightAt := now.Add(durationFromMillis((-l.weight) / l.wpm)); weightAt.After(at) {
+			at = weightAt
+		}
+	}
+	if (l.concurrency > 0 && l.active >= l.concurrency) || at.After(now) {
+		return false
+	}
+	l.active++
+	if l.every > 0 {
+		l.next = now.Add(l.every)
+	}
+	return true
+}
+
 func (l *limiter) admit(ctx context.Context, limits DestinationLimits) error {
 	for {
 		now := time.Now()
@@ -2491,6 +2644,53 @@ func stricter(a, b int) int {
 }
 
 // admit waits for a step's runtime destination and the process slot.
+// admitNow is admit, without waiting: what gives back the slots of the real
+// step c of runID if it passes its limits at once, or nil. Dynamic limits
+// (DestinationLimits) and limits shared through the store are read outside
+// the dispatch's transaction, so a step with them never passes at once.
+func (k *Kairo) admitNow(runID string, c wasmcore.Command) func(*result) {
+	k.mu.Lock()
+	a := k.actions[c.Action]
+	k.mu.Unlock()
+	if a == nil {
+		return func(*result) {} // no limits here: serve answers that there is no such action
+	}
+	if k.limitFor != nil {
+		return nil
+	}
+	dest := c.Destination
+	limits := DestinationLimits{Shared: a.shared, RequestsPerMin: a.rate, WeightPerMin: a.weight}
+	k.mu.Lock()
+	l := k.limits[dest]
+	if l == nil {
+		l = &limiter{}
+		k.limits[dest] = l
+	}
+	k.mu.Unlock()
+	l.declare(DestinationLimits{Concurrency: a.limit, RequestsPerMin: a.rate, WeightPerMin: a.weight, Shared: a.shared})
+	limits = l.resolve(limits)
+	if limits.Shared || !l.tryAdmit(limits) {
+		return nil
+	}
+	if k.slots != nil {
+		select {
+		case k.slots <- struct{}{}:
+		default:
+			l.finish(0, 0)
+			k.retireLimiter(dest, l)
+			return nil
+		}
+	}
+	slots := k.slots
+	return func(res *result) {
+		if slots != nil {
+			<-slots
+		}
+		l.finish(res.Weight, time.Duration(res.RetryAfter)*time.Millisecond)
+		k.retireLimiter(dest, l)
+	}
+}
+
 func (k *Kairo) admit(ctx context.Context, dest string, a *actionDef) (finish func(*result), err error) {
 	var held []chan struct{}
 	releaseSlots := func() {

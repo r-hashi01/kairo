@@ -4,16 +4,17 @@
 // kairo.wasm from this repository).
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { after, before, describe, test } from 'node:test';
 
 import { EmbeddedBackend } from './backend.ts';
 import { finished } from './client.ts';
-import { PostgresStore, SQLiteStore, WorkflowRetryError, type Store } from './store.ts';
+import { PostgresStore, SQLiteStore, WorkflowRetryError, type LeaseRow, type Store } from './store.ts';
 import { ObservationKind, type Observation } from './observe.ts';
 import { CallError, CancelledError, Kairo, NotWaitingError, RetryAfterError, RetryableError, StoppedError, Suspended, TimedOutError, WorkflowError, type KairoOptions, type SignalReceipt } from './workflow.ts';
 import { EFFECT_WEAKENED } from './embedded.ts';
@@ -87,18 +88,31 @@ function dying(store: Store): [Store, { dead: boolean }] {
 	return [proxy, state];
 }
 
-function failingOnce(store: Store): [Store, { fail: boolean }] {
-	const state = { fail: false };
+/**
+ * Once armed, fails one transition: the one that creates the next call of
+ * workflow parent (a run under parent that does not exist yet). Other
+ * writes pass, so the failure lands on the same boundary however the work
+ * interleaves (issue #84).
+ */
+function failingOnce(store: Store, parent: string): [Store, { fail: boolean; handed: Set<string> }] {
+	// handed: workflows whose drive was given up (handed to nobody); from
+	// then on, their lease expires when the test moves the clock past it.
+	const state = { fail: false, handed: new Set<string>() };
 	return [new Proxy(store, {
 		get(target, prop) {
 			const v = (target as any)[prop];
 			if (typeof v !== 'function') return v;
-			if (prop === 'withRun') return (...args: unknown[]) => {
-				if (state.fail) {
+			if (prop === 'withRun') return async (...args: unknown[]) => {
+				const id = args[0] as string;
+				if (state.fail && id.startsWith(parent + '/') && (await target.get(id)) === undefined && state.fail) {
 					state.fail = false;
-					return Promise.reject(new Error('store busy'));
+					throw new Error('store busy');
 				}
 				return v.apply(target, args);
+			};
+			if (prop === 'handOver') return async (l: LeaseRow) => {
+				await v.call(target, l);
+				if (l.act === 0 && l.owner === '') state.handed.add(l.run);
 			};
 			return v.bind(target);
 		},
@@ -161,6 +175,72 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 		await k.close();
 	});
 
+	// Cancelled from another process, the workflow ends cancelled, not
+	// failed by its driver seeing a cancelled call first (issue #128, ADR
+	// 0089). The canceller's steps are taken one at a time: its wait first,
+	// as cancel settles the descendants; the driver, notified, sees it
+	// before the root is cancelled; then the root.
+	test('cancelling from another process cancels the workflow', async () => {
+		const path = join(dir, 'cancel-elsewhere.db');
+		const a = await open(path, { store: new SQLiteStore(path, { notify: true }) });
+		const b = await open(path, { store: new SQLiteStore(path, { notify: true }) });
+		try {
+			for (const k of [a, b]) k.workflow('held', async (ctx) => ctx.waitFor<string>('go'));
+			await a.start();
+			await b.start();
+			const res = a.run('held', null, { id: 'elsewhere-1' });
+			const rejected = assert.rejects(res, CancelledError);
+			let wait = '';
+			await waitUntil(async () => (wait = (await children(path, 'elsewhere-1'))[0] ?? '') !== '');
+			await b.cancel(wait);
+			await waitUntil(async () => finished(await b.backend.get('elsewhere-1')));
+			await b.cancel('elsewhere-1');
+			await rejected;
+			assert.equal((await b.backend.get('elsewhere-1')).status, 'cancelled');
+			for (const id of await children(path, 'elsewhere-1')) assert.equal((await b.backend.get(id)).status, 'cancelled', id);
+			await b.cancel('elsewhere-1'); // idempotent
+		} finally {
+			await a.close();
+			await b.close();
+		}
+	});
+
+	// Cancelling only a child: a parent that does not catch it ends
+	// cancelled too; one that catches it ends as it returns (ADR 0089).
+	for (const caught of [false, true]) {
+		test(`a cancelled child ${caught ? 'caught' : 'not caught'} by its parent`, async () => {
+			const path = join(dir, `child-cancel-${caught}.db`);
+			const k = await open(path);
+			k.workflow('inner', async (ctx) => ctx.waitFor<string>('go'));
+			k.workflow('outer', async (ctx) => {
+				try {
+					return await ctx.workflow<string>('inner', null);
+				} catch (e) {
+					if (caught && e instanceof CancelledError) return 'caught';
+					throw e;
+				}
+			});
+			await k.start();
+			const id = `child-cancel-${caught}`;
+			const res = k.run('outer', null, { id });
+			let inner = '';
+			await waitUntil(async () => {
+				inner = (await children(path, id))[0] ?? '';
+				return inner !== '' && (await children(path, inner)).length > 0;
+			});
+			await k.cancel(inner);
+			if (caught) {
+				assert.equal(await res, 'caught');
+				assert.equal((await k.backend.get(id)).status, 'completed');
+			} else {
+				await assert.rejects(res, CancelledError);
+				assert.equal((await k.backend.get(id)).status, 'cancelled');
+			}
+			assert.equal((await k.backend.get(inner)).status, 'cancelled');
+			await k.close();
+		});
+	}
+
 	// A replay that takes another path cancels the child left by the stopped
 	// process without recovering its action first (ADR 0062).
 	for (const outcome of ['success', 'failure'] as const) {
@@ -222,6 +302,140 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 		await k.close();
 	});
 
+	// Real steps that wait for a slot have no intent yet: a process that
+	// stops leaves for review only the steps it was running; the others go
+	// again elsewhere (ADR 0085, issue #114).
+	test('steps waiting for a slot are not left for review when the process stops', async () => {
+		const path = join(dir, 'waiting-slots.db');
+		const started = new Set<number>();
+		const start = async (store: Store, hang: boolean) => {
+			const k = await open(path, { store, leaseMs: 200, concurrency: 2 });
+			k.defineAction('write', { effect: 'real', handler: async (n: number, ctx) => {
+				started.add(n);
+				// As a process that stops mid-call (until it is closed).
+				if (hang) await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
+				return n;
+			} });
+			k.workflow('w', async (ctx) => Promise.all(Array.from({ length: 10 }, (_, i) => ctx.call<number>('write', i))));
+			await k.start();
+			return k;
+		};
+		const [store, state] = dying(new SQLiteStore(path));
+		const k1 = await start(store, true);
+		await k1.submit('w', null, { id: 'slots-1' });
+		await waitUntil(() => started.size === 2); // two run; eight wait for a slot
+		state.dead = true; // stops: its leases are not renewed
+		const running = new Set(started);
+
+		const k2 = await start(new SQLiteStore(path), false);
+		const calls = async () => query(path, "SELECT status FROM kairo_run WHERE parent = 'slots-1'");
+		await waitUntil(async () => (await calls()).filter((r) => r.status === 'completed').length === 8);
+		const statuses = (await calls()).map((r) => r.status).sort();
+		assert.deepEqual(statuses, [...Array(2).fill('blocked'), ...Array(8).fill('completed')].sort());
+		assert.equal(started.size, 10, 'the eight that waited ran once, elsewhere');
+		// Each that ran had its intent recorded before its outcome (invariant 4),
+		// also those that waited for a slot.
+		for (const r of await query(path, "SELECT id FROM kairo_run WHERE parent = 'slots-1' AND status = 'completed'")) {
+			const kinds = (await query(path, 'SELECT body FROM kairo_event WHERE run = ? ORDER BY seq', r.id)).map((e) => JSON.parse(e.body).kind);
+			assert.ok(kinds.lastIndexOf('intent') >= 0 && kinds.lastIndexOf('intent') < kinds.lastIndexOf('step_ok'), `${r.id}: ${kinds}`);
+		}
+		// The two that were running are for review; told that they acted, the workflow ends.
+		const review = await query(path, "SELECT id, input FROM kairo_run WHERE parent = 'slots-1' AND status = 'blocked'");
+		for (const r of review) await k2.resolve(r.id, JSON.parse(r.input).in);
+		assert.deepEqual(await k2.result('slots-1', { signal: AbortSignal.timeout(10_000) }), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+		assert.deepEqual([...running].sort(), review.map((r) => JSON.parse(r.input).in).sort());
+		await k2.close();
+		await k1.close();
+	});
+
+	// A process that took a workflow up closes while the workflow waits for
+	// calls stopped for review: close returns, and the workflow is left to
+	// go on where it is driven next (issue #116).
+	test('close returns while a workflow taken up waits for review', async () => {
+		const path = join(dir, 'close-review.db');
+		const start = async (store: Store, hang: boolean) => {
+			const k = await open(path, { store, leaseMs: 200, concurrency: 2 });
+			k.defineAction('write', { effect: 'real', handler: async (n: number, ctx) => {
+				if (hang) await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
+				return n;
+			} });
+			k.workflow('w', async (ctx) => Promise.all(Array.from({ length: 4 }, (_, i) => ctx.call<number>('write', i))));
+			await k.start();
+			return k;
+		};
+		const [store, state] = dying(new SQLiteStore(path));
+		const k1 = await start(store, true);
+		await k1.submit('w', null, { id: 'close-1' });
+		await waitUntil(async () => (await query(path, "SELECT 1 FROM kairo_event e JOIN kairo_run r ON e.run = r.id WHERE r.parent = 'close-1' AND json_extract(e.body, '$.kind') = 'intent'")).length === 2);
+		state.dead = true;
+		const k2 = await start(new SQLiteStore(path), false);
+		await waitUntil(async () => (await query(path, "SELECT 1 FROM kairo_run WHERE parent = 'close-1' AND status = 'blocked'")).length === 2);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([
+			k2.close(),
+			new Promise((_, reject) => (timer = setTimeout(() => reject(new Error('close did not return')), 10_000))),
+		]);
+		clearTimeout(timer);
+		assert.equal((await query(path, "SELECT status FROM kairo_run WHERE id = 'close-1'"))[0].status, 'running', 'left to go on');
+		await k1.close();
+	});
+
+	// A process that is gone (its liveness mark taken away, as the OS does
+	// when a process ends) has its workflow taken up long before its lease
+	// expires, and the real call it made is not made again (ADR 0086).
+	test('a gone process is taken up before its lease expires', async () => {
+		const path = join(dir, 'gone.db');
+		let writes = 0;
+		const start = async (store: Store, hang: boolean) => {
+			const k = await open(path, { store, leaseMs: 30_000 });
+			k.defineAction('write', { effect: 'real', handler: async (p: string) => (writes++, `wrote ${p}`) });
+			k.workflow('w', async (ctx, p: string) => {
+				const w = await ctx.call<string>('write', p);
+				if (hang) await new Promise(() => {}); // as a process that stops here
+				return w + '!';
+			});
+			await k.start();
+			return k;
+		};
+		const [store, state] = dying(new SQLiteStore(path));
+		const k1 = await start(store, true);
+		await k1.submit('w', 'f', { id: 'gone-1' });
+		await waitUntil(async () => (await query(path, "SELECT 1 FROM kairo_run WHERE parent = 'gone-1' AND status = 'completed'")).length > 0);
+		state.dead = true; // stops: its leases are not renewed
+		(k1.backend as any).runtime.live.held.close(); // and its lock goes, as the OS takes it from a process that ends
+
+		const k2 = new Kairo({ backend: await EmbeddedBackend.open({ store: new SQLiteStore(path), wasm, leaseMs: 30_000, ownerCheckMs: 100 }) });
+		k2.defineAction('write', { effect: 'real', handler: async (p: string) => (writes++, `wrote ${p}`) });
+		k2.workflow('w', async (ctx, p: string) => (await ctx.call<string>('write', p)) + '!');
+		await k2.start();
+		// Well within the 30 s lease.
+		assert.equal(await k2.result('gone-1', { signal: AbortSignal.timeout(10_000) }), 'wrote f!');
+		assert.equal(writes, 1, 'the real call was not made again');
+		await k2.close();
+		await k1.close();
+	});
+
+	// A live process (its mark held) is not taken for gone: its work stays
+	// with it until its lease expires (ADR 0086).
+	test('a live process is not taken for gone', async () => {
+		const path = join(dir, 'live.db');
+		const s1 = new SQLiteStore(path);
+		const k1 = new Kairo({ backend: await EmbeddedBackend.open({ store: s1, wasm, leaseMs: 30_000 }) });
+		let release!: () => void;
+		const held = new Promise<void>((r) => (release = r));
+		k1.defineAction('hold', { effect: 'unprotected', handler: async () => (await held, 'ok') });
+		k1.workflow('w', async (ctx) => ctx.call<string>('hold'));
+		await k1.start();
+		await k1.submit('w', null, { id: 'live-1' });
+		await waitUntil(async () => (await query(path, "SELECT 1 FROM kairo_lease WHERE run LIKE 'live-1/%'")).length > 0);
+		const rt2 = (await EmbeddedBackend.open({ store: new SQLiteStore(path), wasm, leaseMs: 30_000, ownerCheckMs: 100 })).runtime as any;
+		assert.equal(await rt2.checkOwners(), false, 'its owner lives');
+		release();
+		assert.equal(await k1.result('live-1'), 'ok');
+		await rt2.close();
+		await k1.close();
+	});
+
 	// A resident process that stops without closing: another one takes its
 	// workflow up when its drive lease expires, and the real call it made
 	// is not made again.
@@ -252,13 +466,135 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 		await k1.close();
 	});
 
+	// A script that runs a workflow again right after its process died
+	// waits for the dead process's lease to expire and resumes it: the
+	// process is kept alive while run() waits, though nothing else holds
+	// its event loop (issue #79).
+	test('a run waiting for a stopped driver keeps its process alive', async () => {
+		const path = join(dir, 'alive.db');
+		const marks = mkdtempSync(join(dir, 'alive-'));
+		const script = join(dir, 'alive.ts');
+		writeFileSync(
+			script,
+			`import { open } from 'node:fs/promises';
+import { join } from 'node:path';
+import { EmbeddedBackend, Kairo, SQLiteStore } from ${JSON.stringify(pathToFileURL(join(repo, 'sdk/ts/src/index.ts')).href)};
+const [hang, marks, db, wasm] = process.argv.slice(2);
+const k = new Kairo({ backend: await EmbeddedBackend.open({ store: new SQLiteStore(db), wasm, leaseMs: 2000 }) });
+k.defineAction('pay', { effect: 'real', handler: async () => {
+	await (await open(join(marks, 'paid'), 'wx')).close(); // a second payment fails
+	return 'paid';
+} });
+k.workflow('w', async (ctx) => {
+	const paid = await ctx.call('pay');
+	if (hang === 'hang') { console.log('paid'); await new Promise(() => {}); }
+	return paid + '!';
+});
+await k.start();
+console.log(JSON.stringify(await k.run('w', null, { id: 'alive-1' })));
+`,
+		);
+		const node = (hang: string) =>
+			spawn(process.execPath, ['--no-warnings', script, hang, marks, path, wasm], { stdio: ['ignore', 'pipe', 'inherit'] });
+		const p1 = node('hang');
+		await new Promise<void>((ok, fail) => {
+			p1.stdout!.on('data', (b: Buffer) => b.toString().includes('paid') && ok());
+			p1.on('exit', () => fail(new Error('the first process ended before paying')));
+		});
+		p1.kill('SIGKILL'); // its drive lease (2 s, longer than a start) stays until it expires
+		const p2 = node('run');
+		let out = '';
+		p2.stdout!.on('data', (b: Buffer) => (out += b.toString()));
+		const code = await new Promise<number | null>((ok) => p2.on('exit', ok));
+		assert.equal(code, 0, 'run() settled before the process ended');
+		assert.equal(out.trim(), '"paid!"');
+		assert.deepEqual(readdirSync(marks), ['paid'], 'paid once');
+	});
+
+	// A real call whose process stopped while it ran is not run again: it
+	// stops for review, and the workflow waits for it there instead of
+	// failing; resolving it goes on with the answer (ADR 0058, 0066; issue #80).
+	for (const how of ['resolve', 'resolveFailed'] as const) {
+		test(`a blocked call waits for review in the workflow (${how})`, async () => {
+			const path = join(dir, `review-${how}.db`);
+			let pays = 0;
+			let release!: () => void;
+			const stuck = new Promise<void>((r) => (release = r));
+			const start = async (store: Store, hang: boolean) => {
+				const k = await open(path, { store, leaseMs: 200 });
+				k.defineAction('pay', {
+					effect: 'real',
+					handler: async () => {
+						pays++;
+						if (hang) await stuck; // as a process that stops while paying
+						return 'paid';
+					},
+				});
+				k.workflow('w', async (ctx) => (await ctx.call<string>('pay')) + '!');
+				await k.start();
+				return k;
+			};
+			const [store, state] = dying(new SQLiteStore(path));
+			const k1 = await start(store, true);
+			await k1.submit('w', null, { id: `review-${how}` });
+			await waitUntil(() => pays === 1);
+			state.dead = true; // stops: its leases are not renewed
+
+			const k2 = await start(new SQLiteStore(path), false);
+			try {
+				const result = k2.result(`review-${how}`, { signal: AbortSignal.timeout(10_000) });
+				result.catch(() => {}); // awaited below; an early failure must not leave it unhandled
+				let call = '';
+				await waitUntil(async () => {
+					const blocked = (await k2.children(`review-${how}`)).find((c) => c.status === 'blocked');
+					call = blocked?.run_id ?? '';
+					return call !== '';
+				});
+				// The workflow waits on: nothing is failed or cancelled meanwhile.
+				assert.equal((await k2.backend.get(`review-${how}`)).status, 'running');
+				if (how === 'resolve') {
+					await k2.resolve(call, 'confirmed');
+					assert.equal(await result, 'confirmed!');
+				} else {
+					await k2.resolveFailed(call, 'not paid');
+					await assert.rejects(result, /not paid/);
+				}
+				assert.equal(pays, 1, 'the real call was not made again');
+			} finally {
+				await k2.close();
+				release(); // its outcome is not recorded: k1's store is gone
+				await k1.close();
+			}
+		});
+	}
+
 	// While a process drives a workflow, another one that runs it does not
-	// drive it too: it waits for the result.
+	// drive it too: it waits for the result. The clock is the test's: the
+	// driver's lease outlives its first period only by its renewals, and
+	// the other process's sweeps see it alive whatever the machine's load
+	// (issue #86).
 	test('a live driver is not doubled', async () => {
 		const path = join(dir, 'one.db');
+		const lease = 200;
+		let now = 1_000_000_000;
+		let renewed = 0; // the latest lease end k1 renewed to
+		let swept = 0; // the latest clock k2's sweep looked for expired leases at
 		const runs: Record<string, number> = { k1: 0, k2: 0 };
+		const watched = (store: Store, name: string): Store =>
+			new Proxy(store, {
+				get(target, prop) {
+					const v = (target as any)[prop];
+					if (typeof v !== 'function') return v;
+					if (name === 'k1' && prop === 'renewLeases')
+						return (owner: string, until: number) => ((renewed = Math.max(renewed, until)), v.call(target, owner, until));
+					if (name === 'k2' && prop === 'expiredLeases')
+						return (at: number, limit: number) => ((swept = Math.max(swept, at)), v.call(target, at, limit));
+					return v.bind(target);
+				},
+			});
 		const start = async (name: string) => {
-			const k = await open(path, { leaseMs: 200 });
+			const backend = await EmbeddedBackend.open({ store: watched(new SQLiteStore(path), name), wasm, leaseMs: lease, now: () => now });
+			const k = new Kairo({ backend });
 			k.workflow('w', async (ctx) => {
 				runs[name]!++;
 				return ctx.waitFor<string>('go');
@@ -271,7 +607,13 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 		await k1.submit('w', null, { id: 'one-1' });
 		await waitUntil(() => runs.k1 === 1);
 		const res = k2.run('w', null, { id: 'one-1' });
-		await sleep(300); // a lease period and more: k1 renews it
+		// Steps shorter than the lease, three of them: past its first period.
+		for (let step = 0; step < 3; step++) {
+			now += 150;
+			await waitUntil(() => renewed >= now + lease); // k1 is alive: it renews
+			await waitUntil(() => swept >= now); // k2's sweep looks, and finds it alive
+			assert.equal(runs.k2, 0, 'k2 drove it');
+		}
 		await k2.signal('one-1', 'go', 'went');
 		assert.equal(await res, 'went');
 		assert.equal(runs.k2, 0, 'k2 drove it');
@@ -336,6 +678,44 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 		for (const p of ['first', 'second']) await k.signal('ahead-1', 's', p);
 		open_();
 		assert.deepEqual(await k.result('ahead-1'), ['first', 'second']);
+		await k.close();
+	});
+
+	// A signal sent again with its logical ID returns the first receipt, both
+	// when a wait took it and when it was sent ahead of its wait: the wait's
+	// outcome keeps the ID (ADR 0071; issue #102).
+	test('a wait keeps the logical signal id', async () => {
+		const k = await open(join(dir, 'signal-id.db'));
+		let open_!: () => void;
+		const gate = new Promise<void>((r) => (open_ = r));
+		k.defineAction('gate', { effect: 'unprotected', handler: async () => (await gate, null) });
+		k.workflow('w', async (ctx, gated: boolean) => {
+			if (gated) await ctx.call('gate', null);
+			const got: string[] = [];
+			for (let i = 0; i < 2; i++) got.push(await ctx.waitFor<string>('s'));
+			return got;
+		});
+		await k.start();
+		const again = async (id: string, first: SignalReceipt) => {
+			assert.deepEqual(await k.sendSignal(id, 's', 'a', { signalId: 'x' }), first);
+			await assert.rejects(k.sendSignal(id, 's', 'other', { signalId: 'x' }), /conflicts/);
+		};
+
+		await k.submit('w', false, { id: 'sid-waiting' });
+		await waitUntil(async () => (await k.children('sid-waiting')).some((c) => !finished(c)));
+		const first = await k.sendSignal('sid-waiting', 's', 'a', { signalId: 'x' });
+		assert.deepEqual([first.index, first.early], [0, false]);
+		await again('sid-waiting', first);
+		assert.equal((await k.sendSignal('sid-waiting', 's', 'b', { signalId: 'y' })).index, 1);
+		assert.deepEqual(await k.result('sid-waiting'), ['a', 'b']);
+
+		await k.submit('w', true, { id: 'sid-ahead' });
+		const ahead = await k.sendSignal('sid-ahead', 's', 'a', { signalId: 'x' });
+		assert.deepEqual([ahead.index, ahead.early], [0, true]);
+		await again('sid-ahead', ahead);
+		assert.equal((await k.sendSignal('sid-ahead', 's', 'b', { signalId: 'y' })).index, 1);
+		open_();
+		assert.deepEqual(await k.result('sid-ahead'), ['a', 'b']);
 		await k.close();
 	});
 
@@ -642,8 +1022,12 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 
 	test('a transient store error retries the workflow without recording failure', async () => {
 		const path = join(dir, 'store-retry.db');
-		const [store, state] = failingOnce(new SQLiteStore(path));
-		const k = await open(path, { store, leaseMs: 50 });
+		const [store, state] = failingOnce(new SQLiteStore(path), 'store-retry-1');
+		// The clock is the test's: a lease expires when the test moves it,
+		// not because a loaded machine renewed it late (issue #84).
+		let now = Date.now();
+		const expire = () => (now += 100); // past every lease (50 ms) taken so far
+		const k = new Kairo({ backend: await EmbeddedBackend.open({ store, wasm, leaseMs: 50, now: () => now }) });
 		const runs = { first: 0, second: 0, workflow: 0, explicit: 0 };
 		let armed = false;
 		k.defineAction('first', { effect: 'real', handler: async () => (runs.first++, 'one') });
@@ -662,12 +1046,124 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 			return 'ok';
 		});
 		await k.start();
-		assert.equal(await k.run('store-retry', null, { id: 'store-retry-1' }), 'onetwo');
+		const retried = k.run('store-retry', null, { id: 'store-retry-1' });
+		// The failure was injected and the drive gave it up: its lease expires.
+		// The clock moves only after the hand-over, whose expiry is read from
+		// the clock (issue #99).
+		await waitUntil(() => state.handed.has('store-retry-1'));
+		expire();
+		assert.equal(await retried, 'onetwo');
 		assert.deepEqual({ first: runs.first, second: runs.second }, { first: 1, second: 1 });
 		assert.ok(runs.workflow >= 2);
 		assert.equal((await k.backend.get('store-retry-1')).status, 'completed');
-		assert.equal(await k.run('explicit-retry', null, { id: 'explicit-retry-1' }), 'ok');
+		const explicit = k.run('explicit-retry', null, { id: 'explicit-retry-1' });
+		await waitUntil(() => state.handed.has('explicit-retry-1'));
+		expire();
+		assert.equal(await explicit, 'ok');
 		assert.equal(runs.explicit, 2);
+		await k.close();
+	});
+
+	// A drive whose workflow gives up with WorkflowRetryError is replayed
+	// once the test moves its clock past the lease (ADR 0063).
+	const replayed = async (name: string, observe?: (o: Observation) => void, slow = false) => {
+		const sqlite = new SQLiteStore(join(dir, name));
+		// slow: each read and write takes a turn of the event loop, as over
+		// a network (SQLite here answers at once).
+		const base: Store = slow
+			? new Proxy(sqlite, {
+					get(target, prop) {
+						const v = (target as any)[prop];
+						if (typeof v !== 'function') return v;
+						if (prop !== 'get' && prop !== 'withRun') return v.bind(target);
+						return async (...args: unknown[]) => {
+							await new Promise((r) => setTimeout(r, 2));
+							return v.apply(target, args);
+						};
+					},
+				})
+			: sqlite;
+		const [store, state] = failingOnce(base, 'none');
+		let now = Date.now();
+		const k = new Kairo({ backend: await EmbeddedBackend.open({ store, wasm, leaseMs: 50, now: () => now }), ...(observe ? { observe } : {}) });
+		// Waits until id's drive was handed over, calls then, and moves the clock.
+		const expire = async (id: string, then?: () => void) => {
+			await waitUntil(() => state.handed.has(id));
+			state.handed.delete(id);
+			then?.();
+			now += 100;
+		};
+		return { k, expire };
+	};
+
+	// A replay that makes a real call it did not make before, while the
+	// call it made then is not reached, stops before the new call runs:
+	// nothing is made, no outcome is recorded even if the workflow catches
+	// the error, and it goes on once code that replays as it first ran
+	// drives it (ADR 0084).
+	test('a replay that leaves its record stops before a real call', async () => {
+		const stuck: string[] = [];
+		const { k, expire } = await replayed('diverged.db', (o) => {
+			if (o.kind === 'run.stuck') stuck.push(o.error ?? '');
+		});
+		const paid: number[] = [];
+		let amount = 1;
+		let drives = 0;
+		k.defineAction('pay', { effect: 'real', handler: async (n: number) => (paid.push(n), 'paid') });
+		k.workflow('w', async (ctx) => {
+			try {
+				await ctx.call('pay', amount); // from outside the record
+			} catch {} // even caught, it stops
+			if (++drives === 1) throw new WorkflowRetryError('replay me');
+			return 'done';
+		});
+		await k.start();
+		const result = k.run('w', null, { id: 'diverged-1' });
+		await expire('diverged-1', () => (amount = 2));
+		await waitUntil(() => stuck.some((e) => e.includes('left its record')));
+		assert.deepEqual(paid, [1]);
+		assert.ok(!finished(await k.backend.get('diverged-1')));
+		await expire('diverged-1', () => (amount = 1));
+		assert.equal(await result, 'done');
+		assert.deepEqual(paid, [1]);
+		await k.close();
+	});
+
+	// Calls made at once are not judged before the function can go no
+	// further: a new real call waits while another recorded one is still
+	// to be reached (ADR 0084, decision 2).
+	test('calls made at once are not taken for a divergence', async () => {
+		const { k, expire } = await replayed('at-once.db', undefined, true);
+		const calls: string[] = [];
+		let drives = 0;
+		k.defineAction('act', { effect: 'real', handler: async (what: string) => (calls.push(what), what) });
+		k.defineAction('look', { effect: 'unprotected', handler: async (what: string) => what });
+		k.workflow('w', async (ctx) => {
+			const first = ++drives === 1;
+			let bDone!: () => void;
+			const b = new Promise<void>((r) => (bDone = r));
+			await Promise.all([
+				(async () => {
+					await ctx.call('act', 'a1');
+					if (first) {
+						await b; // the record has b1 when the drive is given up
+						throw new WorkflowRetryError('replay me');
+					}
+					await ctx.call('act', 'a2'); // new, while b1 may not be reached yet
+				})(),
+				(async () => {
+					for (const step of ['b0', 'b0.1', 'b0.2']) await ctx.call('look', step);
+					await ctx.call('act', 'b1');
+					bDone();
+				})(),
+			]);
+			return 'done';
+		});
+		await k.start();
+		const result = k.run('w', null, { id: 'at-once-1' });
+		await expire('at-once-1');
+		assert.equal(await result, 'done');
+		assert.deepEqual(calls.sort(), ['a1', 'a2', 'b1']);
 		await k.close();
 	});
 
@@ -939,6 +1435,38 @@ describe('driving workflows on PostgreSQL (ADR 0059)', { skip: !hasGo || !dsn ||
 	});
 	const pgStore = () => new PostgresStore(pool, { prefix });
 
+	// A process whose session ended (its advisory lock gone with it) has its
+	// workflow taken up long before its lease expires; the real call it
+	// made is not made again (ADR 0086).
+	test('a gone process is taken up before its lease expires', async () => {
+		let writes = 0;
+		const start = async (store: Store, hang: boolean, ownerCheckMs?: number) => {
+			const k = new Kairo({ backend: await EmbeddedBackend.open({ store, wasm, leaseMs: 30_000, ...(ownerCheckMs ? { ownerCheckMs } : {}) }) });
+			k.defineAction('write', { effect: 'real', handler: async (p: string) => (writes++, `wrote ${p}`) });
+			k.workflow('w', async (ctx, p: string) => {
+				const w = await ctx.call<string>('write', p);
+				if (hang) await new Promise(() => {});
+				return w + '!';
+			});
+			await k.start();
+			return k;
+		};
+		const [store, state] = dying(pgStore());
+		const k1 = await start(store, true);
+		await k1.submit('w', 'f', { id: 'gone-pg' });
+		await waitUntil(async () => (await k1.children('gone-pg')).some((c) => c.status === 'completed'));
+		state.dead = true;
+		// Its session ends, as with its process.
+		const live = (k1.backend as any).runtime.live;
+		const pid = (await live.client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+		await pool.query('SELECT pg_terminate_backend($1)', [pid]);
+		const k2 = await start(pgStore(), false, 100);
+		assert.equal(await k2.result('gone-pg', { signal: AbortSignal.timeout(10_000) }), 'wrote f!');
+		assert.equal(writes, 1);
+		await k2.close();
+		await k1.close();
+	});
+
 	test('a stopped driver is taken up', async () => {
 		let writes = 0;
 		const start = async (store: Store, hang: boolean) => {
@@ -956,7 +1484,9 @@ describe('driving workflows on PostgreSQL (ADR 0059)', { skip: !hasGo || !dsn ||
 		const k1 = await start(store, true);
 		await k1.submit('w', 'f', { id: 'taken-pg' });
 		await waitUntil(() => writes === 1);
-		await sleep(100); // the write's outcome recorded
+		// The write's outcome recorded: otherwise the real call would stop
+		// for review when its lease expires (issue #89).
+		await waitUntil(async () => (await k1.children('taken-pg')).some((c) => c.status === 'completed'));
 		state.dead = true;
 		const k2 = await start(pgStore(), false);
 		assert.equal(await k2.result('taken-pg', { signal: AbortSignal.timeout(10_000) }), 'wrote f!');

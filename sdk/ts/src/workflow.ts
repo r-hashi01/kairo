@@ -13,7 +13,11 @@ import { EffectWeakenedError, Embedded, newToken } from './embedded.ts';
 import type { Result, Task } from './protocol.ts';
 import { consoleLogger, observe, stepStatus, type Logger, type Observer } from './observe.ts';
 import { MetricEmitter, MetricName, type MetricSink } from './metrics.ts';
-import { ChildrenUnsettledError, isWorkflowRetry, ParentUnavailableError, type LeaseRow } from './store.ts';
+import { ChildrenUnsettledError, isWorkflowRetry, ParentUnavailableError, WorkflowRetryError, type LeaseRow } from './store.ts';
+import type { CoreCommand } from './core.ts';
+import { progressKind, runEvent, type RunProgress } from './progress.ts';
+import { WORKFLOW_PLAN, waitPlan, waitRoot } from './plans.ts';
+import { DivergedError, Divergence } from './divergence.ts';
 import type { Address, TaskContext } from './worker.ts';
 
 /** An action: what a step of a workflow runs, on this process's worker. */
@@ -179,7 +183,24 @@ export interface DestinationLimits {
 
 /** The workflow ran into a call whose result kairo no longer keeps. */
 export class ResultLostError extends Error {}
-/** The workflow was cancelled. */
+/** kairod's error_code of a run an operator abandoned (ADR 0094). */
+export const CODE_RUN_ABANDONED = 'run_abandoned';
+/**
+ * Whether e is a call or child workflow whose run an operator abandoned
+ * because kairod could not restore its state (ADR 0094): a CallError or a
+ * WorkflowError with code CODE_RUN_ABANDONED. It is neither a
+ * ResultLostError nor an ordinary failure, though kairod reports it trimmed
+ * and failed: real steps it had started may or may not have taken effect,
+ * and must be checked in the systems they act on. Nothing retries it.
+ */
+export function isRunAbandoned(e: unknown): boolean {
+	return (e instanceof CallError || e instanceof WorkflowError) && e.code === CODE_RUN_ABANDONED;
+}
+/**
+ * The workflow was cancelled. A workflow function that ends with an error
+ * whose causes reach a CancelledError (a cancelled call, wait or child
+ * workflow it did not catch) ends cancelled, not failed (ADR 0089).
+ */
 export class CancelledError extends Error {}
 /** Cancel did not change the workflow because it had completed or failed. */
 export class RunSettledError extends Error {}
@@ -278,14 +299,17 @@ export class CallError extends Error {
 	readonly status: string;
 	/** The failure as recorded ("" when cancelled). */
 	readonly error: string;
+	/** kairod's error_code: CODE_RUN_ABANDONED for an abandoned run. */
+	readonly code: string;
 
-	constructor(runId: string, action: string, status: string, error = '') {
+	constructor(runId: string, action: string, status: string, error = '', code = '') {
 		const what = action ? `${runId} (${action})` : runId;
 		super(`call ${what} ${status}${error ? `: ${error}` : ''}`, status === 'cancelled' ? { cause: new CancelledError(`call ${runId} cancelled`) } : undefined);
 		this.runId = runId;
 		this.action = action;
 		this.status = status;
 		this.error = error;
+		this.code = code;
 	}
 }
 
@@ -297,11 +321,14 @@ export class WorkflowError extends Error {
 	override name = 'WorkflowError';
 	readonly id: string;
 	readonly error: string;
+	/** kairod's error_code: CODE_RUN_ABANDONED for an abandoned run. */
+	readonly code: string;
 
-	constructor(id: string, error: string, opts?: { cause?: unknown }) {
-		super(`workflow ${id} failed: ${error}`, opts);
+	constructor(id: string, error: string, opts?: { cause?: unknown; code?: string }) {
+		super(`workflow ${id} failed: ${error}`, opts?.cause !== undefined ? { cause: opts.cause } : undefined);
 		this.id = id;
 		this.error = error;
+		this.code = opts?.code ?? '';
 	}
 }
 
@@ -454,6 +481,11 @@ function canonical(v: unknown): string {
 	return JSON.stringify(v ?? null);
 }
 
+/** The "_kairo_signal" a wait's outcome keeps, so a retry with the same ID finds it (ADR 0071; issue #102). */
+function signalMeta(id: string, early: boolean, onlyIfWaiting: boolean): { id: string; early: boolean; only_if_waiting: boolean } {
+	return { id, early, only_if_waiting: onlyIfWaiting };
+}
+
 function recordedSignal(output: unknown, payload: unknown, signalId: string, onlyIfWaiting: boolean): boolean | undefined {
 	if (!output || typeof output !== 'object') return undefined;
 	const row = output as { payload?: unknown; _kairo_signal?: { id?: unknown; early?: unknown; only_if_waiting?: unknown } };
@@ -496,6 +528,9 @@ export class Kairo {
 	private readonly life = new AbortController();
 	/** Wait mode: the sweep, once a lease period, of what stopped processes left (ADR 0059). */
 	private sweepTimer?: ReturnType<typeof setInterval>;
+	private ownerTimer?: ReturnType<typeof setInterval>;
+	/** Wait mode: callers waiting in result() (run() included); the sweep keeps the process alive while there are any. */
+	private awaiting = 0;
 	private sweeping?: Promise<void>;
 	/** Limits (ADR 0059): steps at once in this process (embedded), and by destination. */
 	private slots?: Slots;
@@ -523,6 +558,17 @@ export class Kairo {
 			this.rt = rt;
 			if (opts.logger) rt.logger = opts.logger;
 			if (opts.observe) rt.observer = opts.observe;
+			// A process that lost its liveness mark may have had its work taken
+			// up already: it stops, as a process that stops (ADR 0086).
+			rt.onLost = () => {
+				if (this.closing) return;
+				this.logger.warn('kairo: this process lost its liveness mark; it stops', {});
+				void this.close();
+			};
+			// A real step's intent goes with its dispatch only if it passes its
+			// limits at once; one that waits records it once it passes (ADR 0085).
+			rt.admitNow = (runId, c) => this.admitNow(runId, c);
+			rt.unadmit = (runId, c) => this.unadmit(runId, c);
 		}
 		this.logger = opts.logger ?? this.rt?.logger ?? consoleLogger;
 		const rtNow = this.rt?.now;
@@ -610,7 +656,7 @@ export class Kairo {
 		await this.backend.start(specs, observer ? (task, ctx) => this.serveObserved(observer, task, ctx) : (task, ctx) => this.serve(task, ctx));
 		for (const { action } of specs) await this.plan(PLAN_CALL + action, { kind: 'step', id: 'call', action,
 			input: { in: '$input.in', $kairo_destination: '$input.destination' } });
-		await this.plan(PLAN_WORKFLOW, { kind: 'wait', id: 'done', signal: 'done' }, { started_at: { type: 'integer', value: 0 } });
+		await this.plan(WORKFLOW_PLAN.name, WORKFLOW_PLAN.root, WORKFLOW_PLAN.vars);
 		const rt = this.rt;
 		if (rt) {
 			rt.lostDrive = (l) => this.lostDrive(l);
@@ -647,6 +693,13 @@ export class Kairo {
 			sweep();
 			this.sweepTimer = setInterval(sweep, rt.lease);
 			this.sweepTimer.unref?.();
+			// Between sweeps: owners whose mark is gone have their work taken
+			// up at once, without waiting for their leases (ADR 0086).
+			this.ownerTimer = setInterval(() => {
+				if (this.closing || this.draining) return;
+				rt.checkOwners().then((took) => took && sweep(), (e) => this.logger.warn('kairo: checking owners', { err: e }));
+			}, rt.ownerCheckMs);
+			this.ownerTimer.unref?.();
 		}
 	}
 
@@ -658,6 +711,7 @@ export class Kairo {
 		this.closing = true;
 		this.stopHook?.();
 		clearInterval(this.sweepTimer);
+		clearInterval(this.ownerTimer);
 		this.life.abort();
 		for (const a of this.driving) a.abort();
 		// The drives here end; their leases are left expired, for another
@@ -817,6 +871,8 @@ export class Kairo {
 
 	/** Suspend mode: drives workflow id on (again, if it is being driven now). */
 	private redrive(id: string): void {
+		// Closing: nothing more is driven here (it would not be stopped).
+		if (this.closing) return;
 		if (this.redriving.has(id)) {
 			this.again.add(id);
 			return;
@@ -841,7 +897,7 @@ export class Kairo {
 						// Suspended again, failed (recorded), cancelled, driven
 						// elsewhere, or of a version not here.
 					}
-				} while (this.again.has(id));
+				} while (this.again.has(id) && !this.closing);
 			} finally {
 				this.redriving.delete(id);
 			}
@@ -872,6 +928,26 @@ export class Kairo {
 		return res;
 	}
 
+	/** Slots taken for real steps admitted as they were dispatched (ADR 0085), by run, act and attempt. */
+	private readonly admittedAtOnce = new Map<string, (result: Result) => void>();
+
+	/** Whether the real step c of runId passes its limits at once; if so, its slots are taken for it. */
+	private admitNow(runId: string, c: CoreCommand): boolean {
+		const def = this.actions.get(c.action ?? '');
+		if (!def) return true; // no limits here: serve answers that there is no such action
+		const finish = this.tryAdmit(c.destination || def.destination || c.action!, def);
+		if (!finish) return false;
+		this.admittedAtOnce.set(`${runId}\0${c.act}\0${c.attempt}`, finish);
+		return true;
+	}
+
+	private unadmit(runId: string, c: CoreCommand): void {
+		const key = `${runId}\0${c.act}\0${c.attempt}`;
+		const finish = this.admittedAtOnce.get(key);
+		this.admittedAtOnce.delete(key);
+		finish?.({});
+	}
+
 	private async serve(task: Task, ctx: TaskContext): Promise<Result> {
 		const input = (task.input as { in?: unknown } | null)?.in;
 		switch (task.action) {
@@ -884,14 +960,37 @@ export class Kairo {
 				return { wait: { until: this.clock() + Number((input as { ms: number }).ms), output: null } };
 		}
 		const def = this.actions.get(task.action);
-		if (!def) return { error: `no action ${task.action} here` };
-		// Over a limit, the step waits here for a slot, leased (ADR 0059).
-		let finish: (result: Result) => void;
-		try {
-			finish = await this.admit(task.destination || def.destination || task.action, def, ctx.signal);
-		} catch (e) {
-			if (isWorkflowRetry(e)) return { dispatchError: e };
-			return { error: `step of ${task.action} stopped waiting for a slot`, retryable: true, errorType: 'cancelled' };
+		const atOnce = `${task.run_id}\0${task.act}\0${task.attempt}`;
+		let finish = this.admittedAtOnce.get(atOnce);
+		this.admittedAtOnce.delete(atOnce);
+		if (!def) {
+			finish?.({});
+			return { error: `no action ${task.action} here` };
+		}
+		if (!finish) {
+			// Over a limit, the step waits here for a slot, leased (ADR 0059).
+			try {
+				finish = await this.admit(task.destination || def.destination || task.action, def, ctx.signal);
+			} catch (e) {
+				if (isWorkflowRetry(e)) return { dispatchError: e };
+				return { error: `step of ${task.action} stopped waiting for a slot`, retryable: true, errorType: 'cancelled' };
+			}
+			// A real step dispatched without its intent: recorded now that it
+			// passed, before it acts (ADR 0085, invariant 4).
+			if (this.rt && def.effect !== 'unprotected') {
+				let recorded: boolean;
+				try {
+					recorded = await this.rt.recordIntent(task.run_id, task.act, task.attempt);
+				} catch (e) {
+					finish({});
+					return { dispatchError: isWorkflowRetry(e) ? e : new WorkflowRetryError(`recording the intent of ${task.run_id}: ${(e as Error)?.message ?? e}`, { cause: e }) };
+				}
+				if (!recorded) {
+					// Cancelled meanwhile, or taken up elsewhere: not this attempt's to run.
+					finish({});
+					return { error: `step of ${task.action} is no longer dispatched here`, errorType: 'cancelled' };
+				}
+			}
 		}
 		let weight = 0;
 		const taskContext: TaskContext = { ...ctx, setWeight: (n) => {
@@ -981,6 +1080,42 @@ export class Kairo {
 			if (admitted) limiter.finish(0, 0);
 			throw e;
 		}
+	}
+
+	/**
+	 * admit, without waiting: the slots of a step that passes its limits at
+	 * once, or undefined. Limits shared through the store are read there,
+	 * so a step with them is never taken as passing at once.
+	 */
+	private tryAdmit(destination: string, def: ActionDef): ((result: Result) => void) | undefined {
+		let limits: DestinationLimits = { concurrency: def.limit, requestsPerMinute: def.rate, weightPerMinute: def.weightRate, shared: def.sharedLimits };
+		if (this.opts.destinationLimits) {
+			const dynamic = this.opts.destinationLimits(destination);
+			limits = {
+				concurrency: stricter(limits.concurrency, dynamic.concurrency),
+				requestsPerMinute: stricter(limits.requestsPerMinute, dynamic.requestsPerMinute),
+				weightPerMinute: stricter(limits.weightPerMinute, dynamic.weightPerMinute),
+				shared: !!limits.shared || !!dynamic.shared,
+			};
+		}
+		let limiter = this.limits.get(destination);
+		if (!limiter) this.limits.set(destination, (limiter = new Limiter()));
+		limiter.declare({ concurrency: def.limit, requestsPerMinute: def.rate, weightPerMinute: def.weightRate, shared: def.sharedLimits });
+		limits = limiter.resolve(limits);
+		if (limits.shared) return undefined;
+		if (!limiter.tryAdmit(limits)) return undefined;
+		if (this.slots && !this.slots.tryTake()) {
+			limiter.finish(0, 0);
+			this.retireLimiter(destination, limiter);
+			return undefined;
+		}
+		const slots = this.slots;
+		const l = limiter;
+		return (result) => {
+			slots?.give();
+			l.finish(result.weight ?? result.tokens ?? 0, result.retryable && !result.unknown ? result.retryAfter ?? 0 : 0);
+			this.retireLimiter(destination, l);
+		};
 	}
 
 	private retireLimiter(destination: string, limiter: Limiter): void {
@@ -1194,11 +1329,19 @@ export class Kairo {
 		}
 		const signal = opts.signal ? AbortSignal.any([opts.signal, this.life.signal]) : this.life.signal;
 		let info: RunInfo;
+		// The workflow may be driven by a process that stopped: the sweep
+		// takes it up once its lease expires. Until then the sweep's timer
+		// is all that is left to keep the process alive, so it does while
+		// someone waits here (and only then: a script that waits for
+		// nothing still ends without close).
+		if (this.awaiting++ === 0) this.sweepTimer?.ref?.();
 		try {
 			info = await this.backend.wait(id, signal);
 		} catch (e) {
 			if (signal.aborted) throw new StoppedError(`workflow ${id}: stopped waiting for it`);
 			throw e;
+		} finally {
+			if (--this.awaiting === 0) this.sweepTimer?.unref?.();
 		}
 		return done(id, info) as O;
 	}
@@ -1215,6 +1358,19 @@ export class Kairo {
 	/** Runs made directly by id: calls, waits and child workflows. */
 	async children(id: string): Promise<RunInfo[]> {
 		return this.backend.children(id);
+	}
+
+	/**
+	 * Workflow id's tree (it and every run under it: its calls, waits and
+	 * child workflows), each run with its recorded events (ADR 0088): the
+	 * attempts, their outcomes, steps whose process stopped. Only what was
+	 * recorded; it changes nothing. The embedded runtime only.
+	 */
+	async progress(id: string): Promise<RunProgress> {
+		if (!this.rt) throw new Error('reading progress needs the embedded runtime');
+		const tree = await this.rt.tree(id);
+		if (!tree) throw new KairoError(404, `no run ${id}`);
+		return { root: id, runs: tree.map(({ info, events }) => ({ ...info, ...progressKind(info), events: events.map(runEvent) })) };
 	}
 
 	/**
@@ -1276,7 +1432,7 @@ export class Kairo {
 	): Promise<{ token: number; parent?: string }> {
 		const version = this.currentVersion(name);
 		if (version === undefined) throw new Error(`no workflow ${name}`);
-		await this.plan(PLAN_WORKFLOW, { kind: 'wait', id: 'done', signal: 'done' }, { started_at: { type: 'integer', value: 0 } });
+		await this.plan(WORKFLOW_PLAN.name, WORKFLOW_PLAN.root, WORKFLOW_PLAN.vars);
 		const token = this.rt || this.backend instanceof HttpBackend ? newToken() : 0;
 		const started = await this.backend.run(
 			PLAN_WORKFLOW,
@@ -1462,7 +1618,7 @@ export class Kairo {
 				// The no-op transaction is the linearization point for "not
 				// present now". A wait created first accepts the signal here.
 				const applied = rt
-					? { applied: await rt.signalApplied(runId, name, payload), early: false }
+					? { applied: await rt.signalApplied(runId, name, payload, signalMeta(signalId, false, !!opts.onlyIfWaiting)), early: false }
 					: await this.backend.applySignal!(runId, name, payload, signalId, !!opts.onlyIfWaiting);
 				if (applied.applied) {
 					receipt = { runId, index: n, early: !!applied.early };
@@ -1495,7 +1651,7 @@ export class Kairo {
 				continue;
 			}
 			const applied = rt
-				? { applied: await rt.signalApplied(runId, name, payload), early: false }
+				? { applied: await rt.signalApplied(runId, name, payload, signalMeta(signalId, false, !!opts.onlyIfWaiting)), early: false }
 				: await this.backend.applySignal!(runId, name, payload, signalId, !!opts.onlyIfWaiting);
 			if (applied.applied) {
 				receipt = { runId, index: n, early: !!applied.early };
@@ -1530,7 +1686,7 @@ export class Kairo {
 			runId,
 			parent: id,
 			...(this.rt
-				? { then: [{ kind: 'signal', name, data: payload ?? null }] }
+				? { then: [{ kind: 'signal', name, data: payload ?? null, meta: signalMeta(signalId, true, false) }] }
 				: { initialSignal: { name, payload: payload ?? null, signal_id: signalId } }),
 		});
 		return !r.existing;
@@ -1555,16 +1711,7 @@ export class Kairo {
 		this.drivingById.get(id)?.abort();
 		let settled = false;
 		try {
-			for (;;) {
-				await this.settleDescendants(id);
-				try {
-					await this.backend.cancel(id);
-					break;
-				} catch (e) {
-					if (!(e instanceof ChildrenUnsettledError)) throw e;
-				}
-			}
-			await this.settleDescendants(id);
+			await this.cancelTree(id);
 			const info = await this.backend.wait(id);
 			settled = true;
 			if (info.status !== 'cancelled') throw new RunSettledError(`workflow ${id} is ${info.status}`);
@@ -1630,7 +1777,7 @@ export class Kairo {
 	): Promise<unknown> {
 		const current = this.currentVersion(name);
 		if (current === undefined) throw new Error(`no workflow ${name}`);
-		await this.plan(PLAN_WORKFLOW, { kind: 'wait', id: 'done', signal: 'done' }, { started_at: { type: 'integer', value: 0 } });
+		await this.plan(WORKFLOW_PLAN.name, WORKFLOW_PLAN.root, WORKFLOW_PLAN.vars);
 		// A new run starts with the current version; one that exists goes on
 		// with the version it started with (ADR 0060).
 		const started = await this.backend.run(
@@ -1659,6 +1806,9 @@ export class Kairo {
 				throw new ResultLostError(`workflow ${id} started more than ${ttl}ms ago: its calls' records may be gone`);
 			}
 		}
+		// Closing: close has stopped the drives already, and would not stop
+		// this one (issue #116). The workflow goes on where it is driven next.
+		if (this.closing) throw new StoppedError(`workflow ${id}: not driven here any more`);
 		const abort = new AbortController();
 		this.driving.add(abort);
 		this.drivingById.set(id, abort);
@@ -1682,19 +1832,36 @@ export class Kairo {
 			}, () => {});
 		}
 		this.drivingIds.add(id);
-		const ctx = new Context(this, id, abort.signal, cancelled);
+		const div = new Divergence(id, () => this.backend.children(id), (r) => this.hasEffect(id, r));
+		const ctx = new Context(this, id, abort.signal, cancelled, div);
+		// Left its record (ADR 0084): nothing more was made, and no outcome
+		// is recorded, even if the workflow caught the error. The drive is
+		// given up for a lease period, as for a transient error (ADR 0063).
+		const leftRecord = (): void => {
+			try {
+				div.check();
+			} catch (e) {
+				abort.abort();
+				this.reportStuck(id, e as Error);
+				throw new WorkflowRetryError((e as Error).message, { cause: e });
+			}
+		};
 		try {
 			let value: unknown;
 			let failed = false;
 			let cause: unknown;
 			try {
-				// A function that throws, at once or later, fails the workflow; one
+				// A function that throws, at once or later, fails the workflow
+				// (unless what it throws comes from a cancellation, ADR 0089); one
 				// that does not stop when the workflow is cancelled or the process
 				// closes is left behind.
 				const running = Promise.resolve().then(() => fn(ctx, input));
 				running.catch(() => {});
 				value = await Promise.race([running, aborted(abort.signal)]);
+				leftRecord();
 			} catch (e) {
+				if (isWorkflowRetry(e) && (e as Error).cause instanceof DivergedError) throw e;
+				leftRecord();
 				if (e instanceof Suspended) throw e; // goes on later
 				// A child workflow whose version is not here: this one is left
 				// to another process, not failed (ADR 0060).
@@ -1718,8 +1885,14 @@ export class Kairo {
 				cause = e;
 			}
 			if (failed) {
-				const error = String((cause as Error)?.message ?? cause);
 				abort.abort();
+				if (causedByCancellation(cause)) {
+					// A cancellation the function did not catch cancels the
+					// workflow, from whichever process it came (ADR 0089).
+					await this.cancelTree(id);
+					return await this.workflowOutcome(id, cause);
+				}
+				const error = String((cause as Error)?.message ?? cause);
 				await this.finishWorkflow(id, { ok: false, error });
 				return await this.workflowOutcome(id, cause);
 			}
@@ -1751,6 +1924,23 @@ export class Kairo {
 				if (!(e instanceof ChildrenUnsettledError)) throw e;
 			}
 		}
+	}
+
+	/**
+	 * Cancels workflow id as a tree: its unfinished descendants deepest
+	 * first, then it, then what was made meanwhile (ADR 0062). Idempotent.
+	 */
+	private async cancelTree(id: string): Promise<void> {
+		for (;;) {
+			await this.settleDescendants(id);
+			try {
+				await this.backend.cancel(id);
+				break;
+			} catch (e) {
+				if (!(e instanceof ChildrenUnsettledError)) throw e;
+			}
+		}
+		await this.settleDescendants(id);
 	}
 
 	/** Cancels unfinished descendants deepest first before their parent settles. */
@@ -1805,12 +1995,40 @@ export class Kairo {
 			if (plan.startsWith(PLAN_WAIT)) return replay.read(runId, 'wait', plan.slice(PLAN_WAIT.length).split('@', 1)[0], input);
 			return replay.read(runId, 'call', calledAction(plan), input);
 		}
+		const kind = plan.startsWith(PLAN_WAIT) ? 'wait' : plan.startsWith(PLAN_CALL) && this.actionHasEffect(calledAction(plan)) ? 'effect' : 'call';
+		await ctx.div?.enter(runId, kind);
 		this.rt?.reach(runId, true);
 		try {
 			return await this.callRunReached(plan, root, input, runId, ctx, destination);
 		} finally {
 			this.rt?.reach(runId, false);
+			ctx.div?.leave(runId);
 		}
+	}
+
+	/** Whether action acts outside: not unprotected, or not declared here (ADR 0084). */
+	private actionHasEffect(action: string): boolean {
+		if ((Object.values(BUILTIN) as string[]).includes(action)) return false;
+		return this.actions.get(action)?.effect !== 'unprotected';
+	}
+
+	/** Whether recorded child r of workflow is a call with an effect (ADR 0084, decision 4). */
+	private hasEffect(workflow: string, r: RunInfo): boolean {
+		// Only runs the workflow's calls made: <workflow>/<24 hex>.…
+		if (!/^[0-9a-f]{24}\./.test(r.run_id.startsWith(workflow + '/') ? r.run_id.slice(workflow.length + 1) : '')) return false;
+		if (r.plan === PLAN_WORKFLOW) return !workflowOf(r.input)?.externalParent;
+		if (!r.plan?.startsWith(PLAN_CALL)) return false;
+		return this.actionHasEffect(r.plan.slice(PLAN_CALL.length));
+	}
+
+	/** Logs and observes a workflow that cannot go on now. */
+	private reportStuck(runId: string, e: Error): void {
+		if (this.rt) {
+			this.rt.recordStuck(runId, e);
+			return;
+		}
+		this.logger.warn('kairo: a run cannot go on', { run: runId, err: e });
+		if (this.opts.observe) observe(this.opts.observe, this.logger, this.clock, { kind: 'run.stuck', runId, error: e.message });
 	}
 
 	private async callRunReached(plan: string, root: unknown | null, input: unknown, runId: string, ctx: Context, destination: string): Promise<unknown> {
@@ -1838,10 +2056,12 @@ export class Kairo {
 				await this.backend.idle!();
 				r = await this.backend.get(runId);
 			}
-			if (!finished(r) && r.status !== 'blocked') throw new Suspended(`call ${runId} waits`);
+			// Waiting, or stopped for review until it is resolved (ADR 0058).
+			if (!finished(r)) throw new Suspended(`call ${runId} waits`);
 		} else {
 			try {
-				r = await this.backend.wait(runId, ctx.signal);
+				// A call stopped for review waits for it (ADR 0058, 0066).
+				r = this.backend.waitDone ? await this.backend.waitDone(runId, ctx.signal) : await this.backend.wait(runId, ctx.signal);
 			} catch (e) {
 				if (ctx.signal.aborted) {
 					// The workflow was cancelled in kairo: so is the call. If not,
@@ -1856,18 +2076,25 @@ export class Kairo {
 				throw e;
 			}
 		}
-		if (r.trimmed) throw new ResultLostError(`call ${runId} finished, but kairo no longer keeps its result`);
-		if (r.status !== 'completed') throw new CallError(runId, calledAction(plan), r.status, r.error ?? '');
-		return r.output;
+		return callResult(runId, plan, r);
 	}
 
 	async childWorkflow(name: string, input: unknown, id: string, ctx: Context): Promise<unknown> {
 		const replay = this.replayDrives.get(ctx);
 		if (replay) return replay.read(id, 'workflow', name, input);
+		await ctx.div?.enter(id, 'effect');
+		try {
+			return await this.childWorkflowReached(name, input, id, ctx);
+		} finally {
+			ctx.div?.leave(id);
+		}
+	}
+
+	private async childWorkflowReached(name: string, input: unknown, id: string, ctx: Context): Promise<unknown> {
 		if (this.backend instanceof HttpBackend) {
 			const version = this.currentVersion(name);
 			if (version === undefined) throw new Error(`no workflow ${name}`);
-			await this.plan(PLAN_WORKFLOW, { kind: 'wait', id: 'done', signal: 'done' }, { started_at: { type: 'integer', value: 0 } });
+			await this.plan(WORKFLOW_PLAN.name, WORKFLOW_PLAN.root, WORKFLOW_PLAN.vars);
 			await this.backend.run(PLAN_WORKFLOW, workflowInput(name, version, input), {
 				runId: id,
 				parent: ctx.id,
@@ -1879,22 +2106,6 @@ export class Kairo {
 		}
 		return this.runAs(name, input, id, { id: ctx.id, signal: ctx.signal, cancelled: ctx.cancelled });
 	}
-}
-
-/** The plan of a wait for signal name, with a timeout (ms; 0: none). */
-function waitRoot(name: string, timeoutMs = 0) {
-	return { kind: 'wait', id: 'w', signal: name, ...(timeoutMs > 0 ? { timeout: `${timeoutMs}ms` } : {}) };
-}
-
-/** A wait's plan from its name (kairo.wait/<signal>[@<ms>]): one made by another process (ADR 0059). */
-function waitPlan(name: string): { name: string; root: unknown } | undefined {
-	if (!name.startsWith(PLAN_WAIT)) return undefined;
-	const rest = name.slice(PLAN_WAIT.length);
-	const i = rest.lastIndexOf('@');
-	if (i >= 0 && /^\d+$/.test(rest.slice(i + 1)) && Number(rest.slice(i + 1)) > 0) {
-		return { name, root: waitRoot(rest.slice(0, i), Number(rest.slice(i + 1))) };
-	}
-	return { name, root: waitRoot(rest) };
 }
 
 /** Rejects when signal aborts. */
@@ -1930,6 +2141,15 @@ class Slots {
 	constructor(size: number) {
 		this.size = size;
 		this.free = size;
+	}
+
+	/** Takes a slot if one is free and nobody waits for one. */
+	tryTake(): boolean {
+		if (this.free > 0 && this.queue.length === 0) {
+			this.free--;
+			return true;
+		}
+		return false;
 	}
 
 	/** Takes a slot, waiting for one; rejects when signal aborts first. */
@@ -2055,6 +2275,20 @@ class Limiter {
 		});
 	}
 
+	/** admit, if the step may start now and nobody waits before it. */
+	tryAdmit(v: DestinationLimits): boolean {
+		if (this.changed.size > 0) return false;
+		this.configure(v);
+		const now = Date.now();
+		this.refill(now);
+		let at = Math.max(now, this.pauseUntil, this.next);
+		if (this.weightRate > 0 && this.weight < 0) at = Math.max(at, now + (-this.weight / this.weightRate));
+		if ((this.concurrency > 0 && this.active >= this.concurrency) || at > now) return false;
+		this.active++;
+		if (this.every > 0) this.next = now + this.every;
+		return true;
+	}
+
 	async admit(v: DestinationLimits, signal: AbortSignal): Promise<void> {
 		for (;;) {
 			this.configure(v);
@@ -2092,8 +2326,41 @@ class Limiter {
 	}
 }
 
+/**
+ * Whether a function ended with a cancellation it did not catch: following
+ * the causes of what it threw reaches a CancelledError (ADR 0089).
+ */
+function causedByCancellation(e: unknown): boolean {
+	for (let i = 0; i < 64 && e instanceof Error; i++, e = e.cause) {
+		if (e instanceof CancelledError) return true;
+	}
+	return false;
+}
+
+/**
+ * What a finished call r returns. An abandoned run (kairod, ADR 0094) is
+ * told apart from a run whose result is no longer kept, though kairod
+ * reports it trimmed too.
+ * @internal
+ */
+export function callResult(runId: string, plan: string, r: RunInfo): unknown {
+	if (r.error_code === CODE_RUN_ABANDONED) throw new CallError(runId, calledAction(plan), r.status, r.error ?? '', CODE_RUN_ABANDONED);
+	if (r.trimmed) throw new ResultLostError(`call ${runId} finished, but kairo no longer keeps its result`);
+	if (r.status !== 'completed') throw new CallError(runId, calledAction(plan), r.status, r.error ?? '');
+	return r.output;
+}
+
+/**
+ * What a finished child workflow run returns (done).
+ * @internal
+ */
+export function workflowResult(id: string, info: RunInfo): unknown {
+	return done(id, info);
+}
+
 /** The result of a finished workflow run. */
 function done(id: string, info: RunInfo, cause?: unknown): unknown {
+	if (info.error_code === CODE_RUN_ABANDONED) throw new WorkflowError(id, `${info.status}: ${info.error ?? ''}`, { code: CODE_RUN_ABANDONED });
 	if (info.trimmed) throw new ResultLostError(`workflow ${id} finished, but kairo no longer keeps its result`);
 	if (info.status === 'cancelled') throw new CancelledError(`workflow ${id} cancelled`);
 	const out = (info.output as { payload?: { ok: boolean; value?: unknown; error?: string } } | undefined)?.payload;
@@ -2121,12 +2388,15 @@ export class Context {
 	readonly cancelled: () => boolean;
 	private readonly k: Kairo;
 	private readonly seen = new Map<string, number>();
+	/** Checks that this drive's replay keeps to its record (ADR 0084); none in replay(). */
+	readonly div: Divergence | undefined;
 
-	constructor(k: Kairo, id: string, signal: AbortSignal, cancelled: () => boolean = () => false) {
+	constructor(k: Kairo, id: string, signal: AbortSignal, cancelled: () => boolean = () => false, div?: Divergence) {
 		this.k = k;
 		this.id = id;
 		this.signal = signal;
 		this.cancelled = cancelled;
+		this.div = div;
 	}
 
 	private next(kind: string, input: unknown): string {

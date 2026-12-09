@@ -32,6 +32,16 @@ var ErrNeedsEmbedded = errors.New("kairo: this needs the embedded runtime (Open)
 // (its marker outlived it, ADR 0027).
 var ErrResultLost = errors.New("kairo: the run finished, but its result is no longer kept")
 
+// CodeRunAbandoned is kairod's error_code of a run an operator abandoned
+// because its state could not be restored (ADR 0094).
+const CodeRunAbandoned = "run_abandoned"
+
+// ErrRunAbandoned: an operator abandoned the run because kairod could not
+// restore its state (ADR 0094). It is neither ErrResultLost nor an ordinary
+// failure: real steps it had started may or may not have taken effect, and
+// must be checked in the systems they act on. Nothing retries it.
+var ErrRunAbandoned = errors.New("kairo: the run was abandoned: its state could not be restored")
+
 // runs is where workflows' and calls' runs live: the runtime embedded here
 // (*runtime), or kairod (*remote).
 type runs interface {
@@ -377,6 +387,7 @@ type remoteInfo struct {
 	Error     string          `json:"error"`
 	Input     json.RawMessage `json:"input"`
 	Trimmed   bool            `json:"trimmed"`
+	ErrorCode string          `json:"error_code"`
 	Reviews   []remoteReview  `json:"reviews"`
 	NextAt    int64           `json:"next_at"`
 }
@@ -387,7 +398,7 @@ type remoteReview struct {
 
 func (ri remoteInfo) info() RunInfo {
 	out := RunInfo{RunID: ri.RunID, Parent: ri.Parent, Plan: ri.Plan, Status: ri.Status, Workflow: ri.Workflow, Meta: ri.Meta,
-		Output: ri.Output, Error: ri.Error, Input: ri.Input, trimmed: ri.Trimmed, nextAt: ri.NextAt}
+		Output: ri.Output, Error: ri.Error, ErrorCode: ri.ErrorCode, Input: ri.Input, trimmed: ri.Trimmed, nextAt: ri.NextAt}
 	if ri.CreatedAt != 0 {
 		out.Created = time.UnixMilli(ri.CreatedAt)
 	}

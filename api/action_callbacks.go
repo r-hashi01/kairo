@@ -44,9 +44,15 @@ func (a *ActionCallbacks) post(w http.ResponseWriter, r *http.Request, maxBody i
 	}
 	claims, err := a.Capabilities.Verify(r.PathValue("capability"))
 	if err != nil {
-		if errors.Is(err, httpaction.ErrCapabilityExpired) {
+		switch {
+		case errors.Is(err, httpaction.ErrCapabilityExpired):
 			answer(http.StatusGone, map[string]string{"error": "callback expired"})
-		} else {
+		case errors.Is(err, httpaction.ErrCapabilityUnverified):
+			// Issued before run generations: the run it was for cannot be
+			// told (ADR 0092). Not this run's failure: the step's own
+			// deadline and unknown-outcome rules settle it.
+			answer(http.StatusNotFound, map[string]string{"error": "callback target generation cannot be verified"})
+		default:
 			answer(http.StatusUnauthorized, map[string]string{"error": "invalid callback capability"})
 		}
 		return
@@ -65,6 +71,10 @@ func (a *ActionCallbacks) post(w http.ResponseWriter, r *http.Request, maxBody i
 		switch {
 		case errors.Is(err, engine.ErrUnknownRun):
 			answer(http.StatusNotFound, map[string]string{"error": "callback target not found"})
+		case errors.Is(err, engine.ErrFenced) || errors.Is(err, engine.ErrClosed) || errors.Is(err, engine.ErrLaneFailed):
+			// Taken over (ADR 0091): it may have been recorded. A retry is
+			// idempotent (ADR 0070); the new owner answers it.
+			answer(http.StatusServiceUnavailable, map[string]string{"error": "callback durability unknown: the storage was taken over"})
 		case r.Context().Err() != nil:
 			answer(http.StatusGatewayTimeout, map[string]string{"error": "callback durability unconfirmed"})
 		default:

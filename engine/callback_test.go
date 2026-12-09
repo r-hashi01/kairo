@@ -80,6 +80,10 @@ func TestFinishedCallbackIsIdempotentAcrossRestart(t *testing.T) {
 		t.Fatalf("run = %+v", ri)
 	}
 	e1.Close()
+	// A restart logs the cleanup record the run may still need (ADR 0090);
+	// the duplicate callback after the next one must log nothing.
+	e1, _ = open()
+	e1.Close()
 	before := walRecordCount(t, dir, "shard-000")
 
 	e2, _ := open()

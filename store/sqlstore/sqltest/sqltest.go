@@ -47,7 +47,17 @@ func Run(t *testing.T, db *sql.DB, d sqlstore.Dialect) {
 		}
 		blobtest.Run(t, s, blobtest.Options{ArbitraryNames: true})
 	})
+	t.Run("OwnedStore", func(t *testing.T) {
+		b, err := sqlstore.NewBackend(db, d, sqlstore.Options{Namespace: namespace(t.TempDir())})
+		if err != nil {
+			t.Fatal(err)
+		}
+		blobtest.Run(t, b.Store, blobtest.Options{ArbitraryNames: true})
+	})
+	t.Run("Takeover", func(t *testing.T) { takeover(t, db, d) })
 	t.Run("EngineCompactionAndRecovery", func(t *testing.T) { engineScenario(t, db, d) })
+	t.Run("EngineTakeover", func(t *testing.T) { engineTakeover(t, db, d) })
+	t.Run("EngineStopsWhenTakenOver", func(t *testing.T) { engineStops(t, db, d) })
 }
 
 const fiveNodes = `{"name":"five","root":{"kind":"seq","nodes":[
@@ -68,10 +78,21 @@ func Engine(t testing.TB, db *sql.DB, d sqlstore.Dialect, o sqlstore.Options, cf
 	if err != nil {
 		t.Fatal(err)
 	}
+	return engineOn(t, b, cfg)
+}
+
+// engineOn starts an engine on b, as Engine does. A Snapshots store set in
+// cfg is kept.
+func engineOn(t testing.TB, b *sqlstore.Backend, cfg engine.Config) *engine.Engine {
+	t.Helper()
 	reg := ir.NewRegistry()
 	reg.Register(ir.NodeSpec{Action: "llm", Effect: ir.EffectUnprotected})
 	cfg.Registry = reg
+	snaps := cfg.Snapshots
 	b.Configure(&cfg)
+	if snaps != nil {
+		cfg.Snapshots = snaps
+	}
 	e, err := engine.New(cfg)
 	if err != nil {
 		t.Fatal(err)

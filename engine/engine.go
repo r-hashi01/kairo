@@ -137,6 +137,14 @@ type Config struct {
 	// bounds the throughput. 0: FeedLimit/2; negative: never.
 	FeedHold int
 
+	// Abandon names runs that stop Start because their state cannot be
+	// restored, and that the operator gives up (ADR 0094). Start logs each
+	// one's abandonment before it goes on; from then on it is not restored,
+	// and answers as failed with ErrorCodeRunAbandoned, for IdempotencyTTL
+	// (not at all if markers are disabled). A named run that would be
+	// restored stops Start instead; one not found is logged.
+	Abandon []AbandonRun
+
 	// MaxDepth rejects runs nested deeper than this (a workflow called as a
 	// tool from a workflow ...); 0 means no limit.
 	MaxDepth int
@@ -246,6 +254,13 @@ type RunInfo struct {
 	// Trimmed: only the finished-run marker is left (ADR 0027); Status and
 	// FinishedAt are set, the output and other details are gone.
 	Trimmed bool `json:"trimmed,omitempty"`
+	// ErrorCode tells, in a stable form, why a failed run failed when the
+	// engine knows a reason callers branch on: ErrorCodeRunAbandoned.
+	ErrorCode string `json:"error_code,omitempty"`
+	// Generation tells which run with this id answers (ADR 0092): the one
+	// FeedEntry.Generation names. Empty for a run without one, or a marker
+	// written before generations.
+	Generation string `json:"generation,omitempty"`
 	// Exceptions counts steps that failed into their on_error strategy;
 	// Dify reports such a run as partial-succeeded (ADR 0030).
 	Exceptions int `json:"exceptions,omitempty"`
@@ -261,6 +276,8 @@ type RunInfo struct {
 	// creationOrder is store-local durable metadata used by Children and
 	// List (ADR 0083). It is deliberately not part of the public JSON API.
 	creationOrder int64
+	// gen is the run's generation (ADR 0092), as Generation says it.
+	gen runGen
 	// Input is the run's input, as it was submitted: given by GetInput
 	// only (for a run not finished), not by Get.
 	Input json.RawMessage `json:"input,omitempty"`
@@ -272,12 +289,26 @@ type Review struct {
 }
 
 var (
-	ErrUnknownPlan       = errors.New("engine: unknown plan")
-	ErrUnknownRun        = errors.New("engine: unknown run")
-	ErrTier              = errors.New("engine: durability tier not available")
+	ErrUnknownPlan = errors.New("engine: unknown plan")
+	ErrUnknownRun  = errors.New("engine: unknown run")
+	ErrTier        = errors.New("engine: durability tier not available")
+	// ErrClosed: the engine was closed. A request it had taken may or may
+	// not have been recorded (Submit then also says ErrUnconfirmed): ask
+	// again after the next Start.
 	ErrClosed            = errors.New("engine: closed")
 	ErrParentUnavailable = errors.New("engine: parent unavailable")
 	ErrChildrenUnsettled = errors.New("engine: children unsettled")
+	// ErrFenced: another engine took over this engine's storage (ADR 0091),
+	// and this engine stopped. A request that was in flight may or may not
+	// have been recorded: ask the new owner (submit again with the same
+	// RunID, read the run there). Never "not accepted", never a failure.
+	ErrFenced = wal.ErrFenced
+	// ErrKeptOutputUnverified: the run finished and its output was kept
+	// before run generations (ADR 0092). The output is still stored, but
+	// which run with this id it belongs to cannot be told, so it is not
+	// returned. An operator can look at it; the engine neither returns nor
+	// deletes it.
+	ErrKeptOutputUnverified = errors.New("engine: the kept output predates run generations; its run cannot be verified")
 )
 
 type Engine struct {
@@ -306,6 +337,10 @@ type Engine struct {
 	waitMu   sync.Mutex
 	waiters  map[string][]chan RunInfo
 	finished map[string]RunInfo
+	// inlining: finished runs whose output, a reference to blobs, is being
+	// inlined before the blobs are deleted. Get sees them in finished; Wait
+	// waits for finish (issue #93).
+	inlining map[string]struct{}
 	finOrder []string
 	runEnd   atomic.Pointer[[]func(runID string)] // ADR 0044
 
@@ -321,8 +356,16 @@ type Engine struct {
 	budgets   map[string]chan struct{} // in-process tasks at once, by resource (ADR 0039)
 	stopped   chan struct{}
 	closeOnce sync.Once
-	wg        sync.WaitGroup // shard loops
-	ioWG      sync.WaitGroup
+	fenced    chan struct{} // closed when the storage was taken over (ADR 0091)
+	// Tests: told when a finished run's cleanup starts or waits for the
+	// results being stored, and when the shard loops have stopped.
+	testCleanup       func(runID string, waited bool)
+	testShardsStopped func()
+	fenceOnce         sync.Once
+	startMu           sync.Mutex // held by Start
+	dispOnce          sync.Once
+	wg                sync.WaitGroup // shard loops
+	ioWG              sync.WaitGroup
 
 	driveMu      sync.Mutex
 	driveChanged chan struct{}
@@ -377,6 +420,17 @@ func New(cfg Config) (_ *Engine, retErr error) {
 	if cfg.Observe == nil {
 		cfg.Observe = obs.Discard
 	}
+	for _, a := range cfg.Abandon {
+		if err := a.check(); err != nil {
+			return nil, err
+		}
+	}
+	if len(cfg.Abandon) > 0 && cfg.IdempotencyTTL < 0 {
+		// An abandoned run answers through its marker (ADR 0094, decision
+		// 4): without markers nothing would say how it ended, and a
+		// subscriber that looks the run up would never see it end.
+		return nil, errors.New("engine: Abandon needs finished-run markers (IdempotencyTTL must not be negative)")
+	}
 	e := &Engine{
 		cfg:          cfg,
 		adm:          sched.NewAdmission(cfg.Admission),
@@ -385,10 +439,12 @@ func New(cfg Config) (_ *Engine, retErr error) {
 		plans:        map[string]*ir.Plan{},
 		waiters:      map[string][]chan RunInfo{},
 		finished:     map[string]RunInfo{},
+		inlining:     map[string]struct{}{},
 		io:           make(chan func()),
 		ioq:          mpsc.New[func()](),
 		ioStop:       make(chan struct{}),
 		stopped:      make(chan struct{}),
+		fenced:       make(chan struct{}),
 		driveChanged: make(chan struct{}),
 	}
 	var err error
@@ -494,6 +550,7 @@ func New(cfg Config) (_ *Engine, retErr error) {
 		e.snaps = blob.Encrypted(e.snaps, cfg.Keys)
 		e.blobs = blob.Encrypted(e.blobs, cfg.Keys)
 	}
+	e.snaps, e.blobs = &fenceStore{Store: e.snaps, e: e}, &fenceStore{Store: e.blobs, e: e}
 	dones, err := e.doneSinks(sinks)
 	if err != nil {
 		return nil, err
@@ -507,6 +564,11 @@ func New(cfg Config) (_ *Engine, retErr error) {
 	// Everything below is infallible construction. Start process goroutines
 	// only after every durable resource has opened successfully.
 	e.disp = sched.NewDispatcher(cfg.Limits)
+	// A real step's intent is recorded by its shard once the dispatcher
+	// admits it (ADR 0085).
+	e.disp.OnAdmitted(func(t *task.Task) {
+		e.shardFor(t.RunID).inbox.Push(msg{kind: mAdmitted, runID: t.RunID, task: t})
+	})
 	e.obs = obs.NewStream(cfg.Observe, 1<<16, 512)
 	e.metrics = metrics.NewStream(cfg.Metrics, 4096, 256)
 	if e.metrics != nil {
@@ -534,6 +596,13 @@ func New(cfg Config) (_ *Engine, retErr error) {
 // Start recovers runs from the logs (plans must already be registered) and
 // starts the shard loops.
 func (e *Engine) Start() error {
+	// A takeover noticed while starting stops the engine only once Start
+	// is done with the shards (fence waits for startMu).
+	e.startMu.Lock()
+	defer e.startMu.Unlock()
+	if err := e.Fenced(); err != nil {
+		return err
+	}
 	if h := e.feed; h != nil {
 		if err := h.load(); err != nil {
 			return err
@@ -542,8 +611,20 @@ func (e *Engine) Start() error {
 			s.feedBound = h.bounds[s.id]
 		}
 	}
-	for _, s := range e.shards {
-		if err := s.recover(); err != nil {
+	// Every shard's logs are read, and every run named to be abandoned is
+	// checked, before any shard logs an abandonment (ADR 0094).
+	rcs := make([]*recovery, len(e.shards))
+	for i, s := range e.shards {
+		rc, err := s.loadRecovery()
+		if err != nil {
+			return fmt.Errorf("shard %d: %w", s.id, err)
+		}
+		rcs[i] = rc
+	}
+	for i, s := range e.shards {
+		err := s.recover(rcs[i])
+		rcs[i] = nil // its records, decoded: not held while the next shard restores
+		if err != nil {
 			return fmt.Errorf("shard %d: %w", s.id, err)
 		}
 	}
@@ -551,7 +632,7 @@ func (e *Engine) Start() error {
 		for _, s := range e.shards {
 			for t := TierFile; t < tierCount; t++ {
 				if l := s.logs[t]; l != nil {
-					h.setStart(s.id, t, l.lsn)
+					h.setStart(s.id, t, l.lsn, l.durable)
 				}
 			}
 		}
@@ -563,7 +644,7 @@ func (e *Engine) Start() error {
 		e.wg.Add(1)
 		go s.loop()
 	}
-	return nil
+	return e.Fenced()
 }
 
 // Close stops the engine. Runs stay in their logs and are recovered by the
@@ -574,6 +655,7 @@ func (e *Engine) Close() {
 
 func (e *Engine) closeEngine() {
 	close(e.stopped)
+	e.notifyDrive() // long polls for a workflow claim ask again, and get ErrClosed (issue 146)
 	e.execMu.Lock()
 	for _, p := range e.pollers {
 		e.disp.Unpoll(p)
@@ -584,16 +666,21 @@ func (e *Engine) closeEngine() {
 		s.inbox.Push(msg{kind: mStop})
 	}
 	e.wg.Wait()
+	if e.testShardsStopped != nil {
+		e.testShardsStopped()
+	}
 	if e.feed != nil {
 		close(e.feed.stop)
 		<-e.feed.done
 	}
-	e.disp.Close()
+	e.closeDispatcher()
 	close(e.ioStop) // the feeder drains what is queued, then closes e.io
 	e.ioWG.Wait()
 	for _, s := range e.shards {
+		s.finishAfterStop()
 		s.close()
 	}
+	e.live.CloseAll() // streams end: nothing is published any more
 	e.obs.Close()
 	e.metrics.Close()
 }
@@ -760,6 +847,8 @@ type SubmitResult struct {
 	// Existing: the run id was already running or recently finished; no
 	// new run was started (the id is an idempotency key, ADR 0023).
 	Existing bool `json:"existing"`
+	// ErrorCode: the existing run failed for this reason (RunInfo.ErrorCode).
+	ErrorCode string `json:"error_code,omitempty"`
 }
 
 var (
@@ -782,8 +871,10 @@ var (
 // would start a second run.
 func (e *Engine) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, error) {
 	select {
+	case <-e.fenced:
+		return SubmitResult{}, ErrFenced
 	case <-e.stopped:
-		return SubmitResult{}, ErrClosed
+		return SubmitResult{}, e.closedErr()
 	default:
 	}
 	p, err := e.planForSubmit(req.Plan)
@@ -824,7 +915,13 @@ func (e *Engine) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, e
 		return SubmitResult{}, fmt.Errorf("%w: %s", ErrTier, tier)
 	}
 	if req.RunID != "" {
-		return e.submitID(ctx, req, p, tier, req.RunID, false)
+		res, err := e.submitID(ctx, req, p, tier, req.RunID, false)
+		if err == nil && res.Existing {
+			if en, ok := e.marker(res.RunID); ok && en.abandoned {
+				res.ErrorCode = ErrorCodeRunAbandoned
+			}
+		}
+		return res, err
 	}
 	for range generatedRunIDAttempts {
 		id, err := e.newRunID()
@@ -886,7 +983,16 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			lim.MaxDuration = l.MaxDuration
 		}
 	}
-	sr := &startReq{runID: id, generated: generated, parent: req.Parent, workflow: req.Workflow, meta: req.Meta, tenant: req.Tenant, plan: p, tier: tier, input: req.Input, entry: req.Entry, limits: lim, depth: req.Depth, vars: req.Vars, drive: req.Drive, initialSignal: req.InitialSignal,
+	gen, err := newRunGen()
+	if err != nil {
+		// No generation, no new run: its records could not be told from
+		// another run's with the same id (ADR 0092).
+		if attached {
+			e.detach(req.Parent, id)
+		}
+		return SubmitResult{}, fmt.Errorf("engine: drawing the run's generation: %w", err)
+	}
+	sr := &startReq{runID: id, gen: gen, generated: generated, parent: req.Parent, workflow: req.Workflow, meta: req.Meta, tenant: req.Tenant, plan: p, tier: tier, input: req.Input, entry: req.Entry, limits: lim, depth: req.Depth, vars: req.Vars, drive: req.Drive, initialSignal: req.InitialSignal,
 		keep: req.KeepOutput && tier >= TierFile, reply: reply}
 	if req.Parent != "" || req.Workflow != "" {
 		order, err := e.nextCreationOrder()
@@ -899,6 +1005,16 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		sr.creationOrder = order
 	}
 	sh := e.shardFor(id)
+	if e.laneStopped(sh, tier) || (!generated && sh.anyLaneStopped()) {
+		// A lane stopped (ADR 0093): answered at once, holding no slot and
+		// no place in a queue, unless it is not that lane's to answer.
+		if res, err, proceed := e.answerOnStoppedLane(ctx, sh, id, req.Parent, tier, generated); !proceed {
+			if err != nil && attached && !errors.Is(err, ErrUnconfirmed) {
+				e.detach(req.Parent, id)
+			}
+			return res, err
+		}
+	}
 	active := make(chan struct{}, 1)
 	ticket, err := e.adm.Admit(req.Tenant, func() { active <- struct{}{} })
 	if err != nil {
@@ -918,6 +1034,30 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			e.detach(req.Parent, id)
 		}
 		return SubmitResult{}, ErrNotAccepted
+	case <-e.fenced:
+		// Not handed to a shard, but the engine is gone: the new owner
+		// decides. Not ErrNotAccepted, which invites a retry here.
+		return SubmitResult{}, ErrFenced
+	case <-e.stopped:
+		// Not handed to a shard: it did not start (issue 146).
+		return SubmitResult{}, e.closedErr()
+	case <-sh.laneStop(tier):
+		// Its lane stopped while it waited (ADR 0093): withdrawn, not
+		// handed to the shard, so answered as a start on the stopped lane.
+		if !ticket.Cancel() {
+			<-active
+			e.adm.Release(req.Tenant)
+		}
+		res, err, proceed := e.answerOnStoppedLane(ctx, sh, id, req.Parent, tier, generated)
+		if proceed {
+			// The id names a run of a lane that goes on: start as usual,
+			// which answers for it.
+			return e.submitID(ctx, req, p, tier, id, generated)
+		}
+		if err != nil && attached && !errors.Is(err, ErrUnconfirmed) {
+			e.detach(req.Parent, id)
+		}
+		return res, err
 	}
 	var startTicket *sched.StartTicket
 	if tier == TierNone {
@@ -940,6 +1080,10 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 	select {
 	case r := <-reply:
 		if r.err != nil {
+			if errors.Is(r.err, ErrUnconfirmed) {
+				// Its start may be durable (ADR 0093): the same id says.
+				return SubmitResult{RunID: id}, r.err
+			}
 			if attached {
 				e.detach(req.Parent, id)
 			}
@@ -965,6 +1109,14 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			return SubmitResult{RunID: id}, ErrUnconfirmed
 		}
 		return SubmitResult{RunID: id}, ErrUnconfirmed
+	case <-e.fenced:
+		// Handed to its shard, but whether its start is durable is
+		// unknown: the new owner knows.
+		return SubmitResult{RunID: id}, fmt.Errorf("%w (%w)", ErrUnconfirmed, ErrFenced)
+	case <-e.stopped:
+		// Handed to its shard, which stopped: whether its start is
+		// durable is unknown, and the next Start knows (issue 146).
+		return SubmitResult{RunID: id}, fmt.Errorf("%w (%w)", ErrUnconfirmed, e.closedErr())
 	}
 }
 
@@ -978,7 +1130,7 @@ func (e *Engine) attach(parent, child string) (bool, error) {
 	case r := <-reply:
 		return r.added, r.err
 	case <-e.stopped:
-		return false, ErrClosed
+		return false, e.closedErr()
 	}
 }
 
@@ -1014,6 +1166,10 @@ func (e *Engine) Children(ctx context.Context, parent string) ([]RunInfo, error)
 	case ids = <-reply:
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-e.fenced:
+		return nil, ErrFenced
+	case <-e.stopped:
+		return nil, e.closedErr()
 	}
 	out := make([]RunInfo, 0, len(ids))
 	for _, id := range ids {
@@ -1110,13 +1266,19 @@ func (e *Engine) List(ctx context.Context, f ListFilter) ([]RunInfo, error) {
 			items = append(items, rows...)
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-e.fenced:
+			return nil, ErrFenced
+		case <-e.stopped:
+			return nil, e.closedErr()
 		}
 	}
 
 	byID := make(map[string]RunInfo, len(items))
 	for _, item := range items {
 		if item.marker {
-			if ri, ok := e.trimmed(item.runID); ok {
+			// A listing shows the run, without its output: an unverified
+			// kept output is only refused to who asks for it.
+			if ri, ok, _ := e.trimmed(item.runID); ok {
 				byID[ri.RunID] = ri
 			}
 			continue
@@ -1174,6 +1336,10 @@ func (e *Engine) guardedEvent(ctx context.Context, runID string, ev core.Event) 
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-e.fenced:
+		return ErrFenced
+	case <-e.stopped:
+		return e.closedErr()
 	}
 }
 
@@ -1199,22 +1365,34 @@ func hasEntry(p *ir.Plan, id string) bool {
 
 // Signal delivers an external event (webhook, approval) to a run.
 func (e *Engine) Signal(runID, name string, payload json.RawMessage) {
+	if e.Fenced() != nil {
+		return
+	}
 	e.shardFor(runID).inbox.Push(msg{kind: mEvent, runID: runID, ev: core.Event{Kind: core.EvSignal, Name: name, Data: payload}})
 }
 
 // SignalStep delivers a signal to one specific waiting step (an entry of
 // RunInfo.Waits). It is dropped if that step is not waiting for name.
 func (e *Engine) SignalStep(runID string, act uint32, name string, payload json.RawMessage) {
+	if e.Fenced() != nil {
+		return
+	}
 	e.shardFor(runID).inbox.Push(msg{kind: mEvent, runID: runID, ev: core.Event{Kind: core.EvSignal, Act: act, Name: name, Data: payload}})
 }
 
 // Resolve settles a step that needs review: either with its output (it did
 // take effect) or with an error (it did not, and the run fails).
 func (e *Engine) Resolve(runID string, act uint32, output json.RawMessage, errMsg string) {
+	if e.Fenced() != nil {
+		return
+	}
 	e.shardFor(runID).inbox.Push(msg{kind: mEvent, runID: runID, ev: core.Event{Kind: core.EvResolve, Act: act, Data: output, Err: errMsg}})
 }
 
 func (e *Engine) Cancel(runID, reason string) {
+	if e.Fenced() != nil {
+		return
+	}
 	e.shardFor(runID).inbox.Push(msg{kind: mEvent, runID: runID, ev: core.Event{Kind: core.EvCancel, Err: reason}})
 }
 
@@ -1237,14 +1415,18 @@ func (e *Engine) Get(ctx context.Context, runID string) (RunInfo, error) {
 			if ok {
 				return ri, nil
 			}
-			if ri, ok := e.trimmed(runID); ok {
-				return ri, nil
+			if ri, ok, err := e.trimmed(runID); ok {
+				return ri, err
 			}
 			return RunInfo{}, ErrUnknownRun
 		}
 		return r.info, nil
 	case <-ctx.Done():
 		return RunInfo{}, ctx.Err()
+	case <-e.fenced:
+		return RunInfo{}, ErrFenced
+	case <-e.stopped:
+		return RunInfo{}, e.closedErr()
 	}
 }
 
@@ -1269,6 +1451,10 @@ func (e *Engine) GetInput(ctx context.Context, runID string) (RunInfo, error) {
 		return r.info, nil
 	case <-ctx.Done():
 		return RunInfo{}, ctx.Err()
+	case <-e.fenced:
+		return RunInfo{}, ErrFenced
+	case <-e.stopped:
+		return RunInfo{}, e.closedErr()
 	}
 }
 
@@ -1277,26 +1463,37 @@ func (e *Engine) Wait(ctx context.Context, runID string) (RunInfo, error) {
 	ch := make(chan RunInfo, 1)
 	e.waitMu.Lock()
 	if ri, ok := e.finished[runID]; ok {
+		// One whose output is being inlined is waited for: its blobs are
+		// deleted right after (issue #93).
+		if _, inlining := e.inlining[runID]; !inlining {
+			e.waitMu.Unlock()
+			return ri, nil
+		}
+	} else if ri, ok, err := e.trimmed(runID); ok {
 		e.waitMu.Unlock()
-		return ri, nil
-	}
-	if ri, ok := e.trimmed(runID); ok {
-		e.waitMu.Unlock()
-		return ri, nil
+		return ri, err
 	}
 	e.waiters[runID] = append(e.waiters[runID], ch)
 	e.waitMu.Unlock()
+	var stop error
 	select {
 	case ri := <-ch:
 		return ri, nil
 	case <-ctx.Done():
-		if e.removeWaiter(runID, ch) {
-			return RunInfo{}, ctx.Err()
-		}
-		// finish removed the waiter and owns its notification. Its send is
-		// buffered and happens immediately after releasing waitMu.
-		return <-ch, nil
+		stop = ctx.Err()
+	case <-e.fenced:
+		// Taken over: this engine will not finish the run (ADR 0091).
+		stop = ErrFenced
+	case <-e.stopped:
+		// Closed: this engine will not finish the run (issue 146).
+		stop = e.closedErr()
 	}
+	if e.removeWaiter(runID, ch) {
+		return RunInfo{}, stop
+	}
+	// finish removed the waiter and owns its notification. Its send is
+	// buffered and happens immediately after releasing waitMu.
+	return <-ch, nil
 }
 
 // removeWaiter removes exactly ch. It is false when finish already claimed
@@ -1325,10 +1522,10 @@ func (e *Engine) removeWaiter(runID string, ch chan RunInfo) bool {
 // trimmed describes a run known only by its finished-run marker: with its
 // output if it was kept (ADR 0050; read here, in the caller's goroutine),
 // else as trimmed.
-func (e *Engine) trimmed(runID string) (RunInfo, bool) {
+func (e *Engine) trimmed(runID string) (RunInfo, bool, error) {
 	en, ok := e.marker(runID)
 	if !ok {
-		return RunInfo{}, false
+		return RunInfo{}, false, nil
 	}
 	ri := RunInfo{RunID: runID, Parent: en.parent, Workflow: en.workflow, Meta: en.meta, Status: en.status, Trimmed: true,
 		FinishedAt: time.UnixMilli(en.at), creationOrder: en.creationOrder}
@@ -1336,34 +1533,53 @@ func (e *Engine) trimmed(runID string) (RunInfo, bool) {
 		ri.Plan = "kairo.workflow"
 	}
 	ri.CreatedAt, ri.UpdatedAt = en.created, en.updated
+	if en.known && !en.run.legacy() {
+		ri.gen, ri.Generation = en.run, en.run.String()
+	}
+	if en.abandoned {
+		ri.Error, ri.ErrorCode = errRunAbandoned.Error(), ErrorCodeRunAbandoned
+	}
 	if en.kept {
-		if out, err := e.blobs.Get(keptKey(runID, en.gen)); err == nil {
+		if !en.known {
+			// Kept before generations: which run it belongs to cannot be
+			// told (ADR 0092). Say so; do not answer an empty success.
+			return ri, true, ErrKeptOutputUnverified
+		}
+		if out, err := e.blobs.Get(keptKey(runID, en.run, en.known, en.gen)); err == nil {
 			ri.Output, ri.Trimmed = out, false
 		} else if !errors.Is(err, blob.ErrNotFound) {
 			log.Printf("kairo: run %s: reading its kept output: %v", runID, err)
 		}
 	}
-	return ri, true
+	return ri, true, nil
 }
 
 // keepOutput durably puts a finished run's output (with its blob
 // references inlined) where trimmed finds it (ADR 0050). I/O: not from the
 // shard loop.
-func (e *Engine) keepOutput(runID string, gen uint64, out json.RawMessage) error {
+func (e *Engine) keepOutput(runID string, run runGen, gen uint64, out json.RawMessage) error {
 	if bytes.Contains(out, []byte(`"$blob"`)) {
 		var err error
 		if out, err = e.ResolveInput(out); err != nil {
 			return err
 		}
 	}
-	return e.blobs.Put(keptKey(runID, gen), out)
+	return e.blobs.Put(keptKey(runID, run, true, gen), out)
 }
 
 // deleteKept deletes a kept output (ADR 0050); one already gone is fine.
 // I/O: not from the shard loop.
-func (e *Engine) deleteKept(runID string, gen uint64) error {
-	if err := e.blobs.Delete(keptKey(runID, gen)); err != nil && !errors.Is(err, blob.ErrNotFound) {
-		log.Printf("kairo: run %s: deleting its kept output: %v", runID, err)
+//
+// One kept before generations is left where it is: which run it belongs
+// to cannot be told, so it is not deleted as a run's (ADR 0092). An
+// operator decides about it.
+func (e *Engine) deleteKept(r keptRef) error {
+	if !r.known {
+		log.Printf("kairo: run %s: an output kept before run generations is left in place (kept/%s/%d)", r.id, r.id, r.gen)
+		return nil
+	}
+	if err := e.blobs.Delete(keptKey(r.id, r.run, r.known, r.gen)); err != nil && !errors.Is(err, blob.ErrNotFound) {
+		log.Printf("kairo: run %s: deleting its kept output: %v", r.id, err)
 		return err
 	}
 	return nil
@@ -1431,11 +1647,13 @@ func (e *Engine) doneSinks(sinks [][tierCount]wal.Sink) (out []wal.Sink, retErr 
 	return out, nil
 }
 
-// rememberFinished records a finished run for Get and Submit's
-// idempotency without waking waiters (they are woken by finish).
+// rememberFinished records a finished run whose output is still being
+// inlined, for Get and Submit's idempotency, without waking waiters: they,
+// and Wait meanwhile, are woken by finish with the inlined output.
 func (e *Engine) rememberFinished(ri RunInfo) {
 	e.waitMu.Lock()
 	e.finished[ri.RunID] = ri
+	e.inlining[ri.RunID] = struct{}{}
 	e.waitMu.Unlock()
 }
 
@@ -1444,6 +1662,7 @@ func (e *Engine) finish(ri RunInfo) {
 	ws := e.waiters[ri.RunID]
 	delete(e.waiters, ri.RunID)
 	e.finished[ri.RunID] = ri
+	delete(e.inlining, ri.RunID)
 	e.finOrder = append(e.finOrder, ri.RunID)
 	if keep := e.cfg.RecentRuns; len(e.finOrder) > keep {
 		old := e.finOrder[:len(e.finOrder)-keep]
@@ -1503,6 +1722,10 @@ type Stats struct {
 	// outcome. Their real commands and completions are held: those runs
 	// cannot make progress until the engine is restarted.
 	FailedLogs int
+	// FailedLanes are the lanes (a shard's log of one tier) stopped since
+	// their log failed, and how many runs each held then (ADR 0093). They
+	// resume when the engine restarts.
+	FailedLanes []LaneStat `json:",omitempty"`
 	// Dests is each destination's concurrency (ADR 0039).
 	Dests []sched.DestStat `json:",omitempty"`
 	// Starts is durable-start admission by shard and tier (ADR 0074).
@@ -1528,6 +1751,7 @@ func (e *Engine) Stats() Stats {
 	for _, s := range e.shards {
 		st.FailedLogs += int(s.failedLogs.Load())
 	}
+	st.FailedLanes = e.failedLanes()
 	return st
 }
 

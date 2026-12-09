@@ -20,7 +20,7 @@
 | [0013](0013-branch-only-on-typed-fields.md) | 条件分岐は bool / int / number / enum の型付きフィールドに限る | 承認 |
 | [0014](0014-stdlib-only.md) | ランタイムは標準ライブラリだけで作る | 承認 |
 | [0015](0015-shape-values-with-protected-steps.md) | 値の整形は保護ステップ（pass / append）で行い、IR の構成要素を増やさない | 承認 |
-| [0016](0016-log-compaction.md) | ログはチェックポイントとセグメント単位の退役で圧縮する | 承認 |
+| [0016](0016-log-compaction.md) | ログはチェックポイントとセグメント単位の退役で圧縮する | 承認（リカバリの一部を 0090 で置き換え） |
 | [0017](0017-approve-adr-before-implementation.md) | ADR は実装に入る前に承認を得る | 承認 |
 | [0018](0018-optional-sqlite-backend.md) | 保存先の既定はファイル形式とし、SQLite は別モジュールの任意の実装として試す | 承認 |
 | [0019](0019-no-atomic-storage-interface.md) | 保存先インターフェースは変えない（SQLite の第 2 段階は行わない） | 承認 |
@@ -88,5 +88,17 @@
 | [0081](0081-configurable-http-action-body-limit.md) | HTTP アクションの本文上限は配備ごとに設定し、安全な既定値と絶対上限を持つ | 承認 |
 | [0082](0082-durable-explicit-registry-catalog.md) | 永続レジストリは版付きカタログとして耐久化し、現行計画を明示する | 承認 |
 | [0083](0083-store-assigned-run-creation-order.md) | 列挙する実行は保存先が割り当てる作成序数で並べる | 承認 |
+| [0084](0084-stop-diverged-replay-before-effects.md) | コードで書くワークフローのリプレイが記録から外れたら、作用のある新しい呼び出しを起こす前に止める | 承認 |
+| [0085](0085-record-intent-when-a-step-is-admitted.md) | 実の作用のステップの意図は、上限や受け入れを通って実行器へ渡す直前に記録する | 承認 |
+| [0086](0086-take-up-work-of-a-process-known-to-be-gone.md) | 埋め込みのランタイムは、いなくなったと確かめられたプロセスの仕事を、借用の期限を待たずに引き継ぐ | 承認 |
+| [0087](0087-replicate-through-the-database.md) | kairod の複製は、自前で作らず、SQL の保存先のデータベースの複製に任せる | 承認 |
+| [0088](0088-show-run-progress-from-recorded-events.md) | コードで書くワークフローの経過は、記録されたイベントだけから読み取り専用で公開し、手元のビューアで見せる | 承認 |
+| [0089](0089-uncaught-cancellation-cancels-the-workflow.md) | 関数が呼び出しの取り消しを捕まえずに終わったら、ワークフローは失敗でなく取り消しとして終える | 承認 |
+| [0090](0090-record-when-a-runs-state-is-no-longer-needed.md) | 実行の状態がもう要らなくなったことを実行のログに記録し、開始記録が退役した実行の後片付けはその記録で決める | 承認 |
+| [0091](0091-sql-ownership-covers-all-durable-mutations.md) | SQL 保存先の所有権を、復旧と後片付けを含むすべての永続データの変更に適用する | 承認 |
+| [0092](0092-identify-run-incarnations-across-tiers.md) | 再利用される実行 ID の各世代を識別し、独立したログの順序から世代を推定しない | 承認 |
+| [0093](0093-a-failed-log-lane-holds-no-shared-admission.md) | ログが恒久的に失敗したレーンは止め、そのレーンの実行は共有の受付の枠を持たない | 承認 |
+| [0094](0094-abandon-only-named-runs-and-log-the-decision.md) | 起動を止めた実行は、運用者が名指ししたときだけ諦め、その判断を実行のログに残す | 承認（2026-12-07） |
+| [0095](0095-keep-what-abandoned-runs-left-apart-from-their-logs.md) | 諦めた世代が残したデータの所属は、確かめた削除が済むまで耐久化し、その実行のログの退役とは切り離す | 承認（2026-12-07） |
 
 0001〜0015 は v0 の実装時に下した判断を後からまとめて起票したもので、2026-10-01 に承認されました。

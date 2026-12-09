@@ -1,10 +1,13 @@
 {
   "name": "kairo-sdk",
-  "version": "0.5.0",
+  "version": "0.5.3",
   "description": "Durable workflows that run inside your Node process: a WASM core and your database (SQLite or PostgreSQL). No workflow server.",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "bin": {
+    "kairo-view": "dist/viewer-cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

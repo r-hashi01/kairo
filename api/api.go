@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/r-hashi01/kairo/blob"
 	"github.com/r-hashi01/kairo/engine"
 	"github.com/r-hashi01/kairo/ir"
 	"github.com/r-hashi01/kairo/live"
@@ -26,9 +27,14 @@ type API struct {
 	Dir string
 	// OnNode is called for every node spec registered through the API.
 	OnNode func(ir.NodeSpec)
+	// Catalog, if set, keeps the plans and node specs too, before Dir: the
+	// SQL store a kairod keeps its runs in, so that another machine
+	// recovers them with their plans (ADR 0087). Load it with LoadWith.
+	Catalog blob.Store
 
 	registry   registryState
 	catalogOps *catalogFileOps
+	longPoll   func() // tests: called as a workflow claim starts to wait
 }
 
 const (
@@ -70,6 +76,12 @@ func reply(w http.ResponseWriter, code int, v any) {
 }
 
 func fail(w http.ResponseWriter, code int, err error) {
+	if errors.Is(err, engine.ErrFenced) || errors.Is(err, engine.ErrClosed) || errors.Is(err, engine.ErrLaneFailed) {
+		// Another kairod took over the storage (ADR 0091), or this one is
+		// stopping: the outcome is unknown here, not a failure of the
+		// request. Ask again (the new owner, or after the restart).
+		code = http.StatusServiceUnavailable
+	}
 	reply(w, code, map[string]string{"error": err.Error()})
 }
 
@@ -145,7 +157,7 @@ func (a *API) postNodes(w http.ResponseWriter, r *http.Request) {
 			fail(w, 500, err)
 			return
 		}
-		if err := writeRegistryCatalog(a.Dir, &catalog, a.fileOps()); err != nil {
+		if err := a.writeCatalog(&catalog); err != nil {
 			a.markRegistryWriteError(err)
 			fail(w, 500, err)
 			return
@@ -196,7 +208,7 @@ func (a *API) postPlan(w http.ResponseWriter, r *http.Request) {
 			fail(w, 500, err)
 			return
 		}
-		if err := writeRegistryCatalog(a.Dir, &catalog, a.fileOps()); err != nil {
+		if err := a.writeCatalog(&catalog); err != nil {
 			a.markRegistryWriteError(err)
 			fail(w, 500, err)
 			return
@@ -443,6 +455,11 @@ func (a *API) claimWorkflow(w http.ResponseWriter, r *http.Request) {
 		if req.RunID != "" {
 			directAt := a.metricStart()
 			ri, getErr := a.E.GetInput(ctx, req.RunID)
+			if errors.Is(getErr, engine.ErrFenced) {
+				a.claimMetric("direct", "failed", directAt)
+				fail(w, http.StatusServiceUnavailable, getErr)
+				return
+			}
 			if getErr == nil && driveMatch(req, ri) {
 				claim, ok, claimErr := a.E.ClaimWorkflow(ctx, req.RunID, req.Owner, time.Duration(req.LeaseMS)*time.Millisecond)
 				if claimErr != nil {
@@ -467,6 +484,12 @@ func (a *API) claimWorkflow(w http.ResponseWriter, r *http.Request) {
 		scanAt := a.metricStart()
 		rows, err := a.E.DriveCandidates(ctx)
 		if err != nil {
+			if ctx.Err() == nil {
+				// Not the caller's deadline: the engine stopped (ADR 0091).
+				a.claimMetric("scan", "failed", scanAt)
+				fail(w, http.StatusServiceUnavailable, err)
+				return
+			}
 			a.claimMetric("scan", "cancelled", scanAt)
 			reply(w, http.StatusOK, driveClaimResponse{})
 			return
@@ -474,6 +497,11 @@ func (a *API) claimWorkflow(w http.ResponseWriter, r *http.Request) {
 		var next int64
 		for _, row := range rows {
 			ri, err := a.E.GetInput(ctx, row.Run.RunID)
+			if errors.Is(err, engine.ErrFenced) {
+				a.claimMetric("scan", "failed", scanAt)
+				fail(w, http.StatusServiceUnavailable, err)
+				return
+			}
 			if err != nil || !driveMatch(req, ri) {
 				continue
 			}
@@ -505,6 +533,9 @@ func (a *API) claimWorkflow(w http.ResponseWriter, r *http.Request) {
 			a.claimMetric("scan", "empty", scanAt)
 			reply(w, http.StatusOK, driveClaimResponse{NextAt: next})
 			return
+		}
+		if a.longPoll != nil {
+			a.longPoll() // tests: the claim is about to wait
 		}
 		var timer <-chan time.Time
 		var stop *time.Timer
@@ -646,6 +677,11 @@ func (a *API) streamRun(w http.ResponseWriter, r *http.Request) {
 	if ri, err := a.E.Wait(ctx, id); err == nil {
 		writeEvent(w, "done", ri)
 		fl.Flush()
+	} else if errors.Is(err, engine.ErrFenced) {
+		// The engine stopped (ADR 0091): say why the stream ends without a
+		// result, so the client goes to the new owner.
+		writeEvent(w, "error", map[string]string{"error": err.Error()})
+		fl.Flush()
 	}
 }
 
@@ -670,6 +706,10 @@ func (a *API) signal(w http.ResponseWriter, r *http.Request) {
 	}
 	if !json.Valid(b) {
 		fail(w, 400, errors.New("signal payload must be JSON"))
+		return
+	}
+	if err := a.E.Fenced(); err != nil {
+		fail(w, 503, err)
 		return
 	}
 	if act := r.PathValue("act"); act != "" {
@@ -711,6 +751,10 @@ func (a *API) resolve(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := readJSON(r, &req); err != nil {
 		failRequest(w, err)
+		return
+	}
+	if err := a.E.Fenced(); err != nil {
+		fail(w, 503, err)
 		return
 	}
 	a.E.Resolve(r.PathValue("id"), req.Act, req.Output, req.Error)

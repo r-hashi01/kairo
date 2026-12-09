@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import json
 import logging
 import os
 import shutil
@@ -19,6 +20,7 @@ from typing import Any
 
 from kairo_sdk.backend import EmbeddedBackend
 from kairo_sdk.embedded import EFFECT_WEAKENED
+from kairo_sdk.client import finished
 from kairo_sdk.observe import RUN_SETTLED, RUN_STARTED, RUN_STUCK, STEP_FINISHED, STEP_STARTED, Observation
 from kairo_sdk.store import SQLiteStore, WorkflowRetryError
 from kairo_sdk.workflow import CallError, Cancelled, DestinationLimits, Kairo, NotWaitingError, RetryAfterError, RetryableError, SignalReceipt, StoppedError, Suspended, TimedOutError, WorkflowError
@@ -76,22 +78,58 @@ class Dying:
 
 
 class FailingOnce:
-    def __init__(self, store: SQLiteStore) -> None:
+    """Once armed, fails one transition: the one that creates the next call of
+    workflow parent (a run under parent that does not exist yet). Other writes
+    pass, so the failure lands on the same boundary however the work
+    interleaves (issue #84)."""
+
+    def __init__(self, store: SQLiteStore, parent: str) -> None:
         self._store = store
+        self._parent = parent
         self.fail = False
+        # Workflows whose drive was given up (handed to nobody): from then on,
+        # their lease expires when the test moves the clock past it.
+        self.handed: set[str] = set()
 
     def __getattr__(self, name: str) -> Any:
         v = getattr(self._store, name)
+        if name == "hand_over":
+
+            async def hand_over(lease: Any) -> None:
+                await v(lease)
+                if lease.act == 0 and lease.owner == "":
+                    self.handed.add(lease.run)
+
+            return hand_over
         if name != "with_run":
             return v
 
-        async def once(*args: Any, **kw: Any) -> Any:
-            if self.fail:
+        async def once(id: str, *args: Any, **kw: Any) -> Any:
+            if self.fail and id.startswith(self._parent + "/") and await self._store.get(id) is None and self.fail:
                 self.fail = False
                 raise sqlite3.OperationalError("store busy")
-            return await v(*args, **kw)
+            return await v(id, *args, **kw)
 
         return once
+
+
+class Slow:
+    """A store whose reads and writes each take a turn of the event loop, as
+    over a network (SQLite here answers at once)."""
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+
+    def __getattr__(self, name: str) -> Any:
+        v = getattr(self._store, name)
+        if name not in ("get", "with_run"):
+            return v
+
+        async def slow(*args: Any, **kw: Any) -> Any:
+            await asyncio.sleep(0.002)
+            return await v(*args, **kw)
+
+        return slow
 
 
 @unittest.skipUnless(HAS_GO and HAS_WASMTIME, "go or wasmtime not found")
@@ -108,9 +146,15 @@ class DrivingTest(unittest.TestCase):
     def path(self, name: str) -> str:
         return os.path.join(self.dir, name)
 
-    async def open(self, path: str, *, lease_ms: int = 30_000, store: Any = None, **kw: Any) -> Kairo:
-        """A process on the database at path (or on store)."""
-        b = await EmbeddedBackend.open(store if store is not None else SQLiteStore(path), wasm=self.wasm, lease_ms=lease_ms)
+    async def open(
+        self, path: str, *, lease_ms: int = 30_000, store: Any = None, now: Any = None, manual_timers: bool = False, **kw: Any
+    ) -> Kairo:
+        """A process on the database at path (or on store), on the clock now
+        if given. manual_timers: its timers fire only from tick."""
+        clock = {} if now is None else {"now": now}
+        b = await EmbeddedBackend.open(
+            store if store is not None else SQLiteStore(path), wasm=self.wasm, lease_ms=lease_ms, manual_timers=manual_timers, **clock
+        )
         return Kairo(backend=b, **kw)
 
     def status(self, path: str, id: str) -> str:
@@ -194,6 +238,90 @@ class DrivingTest(unittest.TestCase):
             await k.close()
 
         asyncio.run(main())
+
+    def test_cancelling_from_another_process_cancels_the_workflow(self) -> None:
+        """Cancelled from another process, the workflow ends cancelled, not
+        failed by its driver seeing a cancelled call first (issue #128, ADR
+        0089). The canceller's steps are taken one at a time: its wait first,
+        as cancel settles the descendants; the driver, notified, sees it
+        before the root is cancelled; then the root."""
+        path = self.path("cancel-elsewhere.db")
+
+        async def main() -> None:
+            a = await self.open(path, store=SQLiteStore(path, notify=True))
+            b = await self.open(path, store=SQLiteStore(path, notify=True))
+            try:
+                for k in (a, b):
+
+                    @k.workflow("held")
+                    async def held(ctx, _):
+                        return await ctx.wait_for("go")
+
+                await a.start()
+                await b.start()
+                res = asyncio.ensure_future(a.run("held", None, id="elsewhere-1"))
+                await wait_until(lambda: bool(children(path, "elsewhere-1")))
+                await b.cancel(children(path, "elsewhere-1")[0])
+                await wait_until(lambda: self.status(path, "elsewhere-1") in DONE)
+                await b.cancel("elsewhere-1")
+                with self.assertRaises(Cancelled):
+                    await res
+                self.assertEqual(self.status(path, "elsewhere-1"), "cancelled")
+                await b.cancel("elsewhere-1")  # idempotent
+            finally:
+                await a.close()
+                await b.close()
+
+        asyncio.run(main())
+
+    def test_cancelled_child_caught_or_not_by_its_parent(self) -> None:
+        """Cancelling only a child: a parent that does not catch it ends
+        cancelled too; one that catches it ends as it returns (ADR 0089)."""
+
+        async def case(caught: bool) -> None:
+            path = self.path(f"child-cancel-{caught}.db")
+            k = await self.open(path)
+
+            @k.workflow("inner")
+            async def inner(ctx, _):
+                return await ctx.wait_for("go")
+
+            @k.workflow("outer")
+            async def outer(ctx, _):
+                try:
+                    return await ctx.workflow("inner")
+                except Cancelled:
+                    if caught:
+                        return "caught"
+                    raise
+
+            await k.start()
+            id = f"child-cancel-{caught}"
+            res = asyncio.ensure_future(k.run("outer", None, id=id))
+            found: list[str] = []
+
+            def waiting() -> bool:
+                kids = children(path, id)
+                if kids and children(path, kids[0]):
+                    found.append(kids[0])
+                    return True
+                return False
+
+            await wait_until(waiting)
+            await k.cancel(found[0])
+            if caught:
+                self.assertEqual(await res, "caught")
+                self.assertEqual(self.status(path, id), "completed")
+            else:
+                with self.assertRaises(Cancelled):
+                    await res
+                self.assertEqual(self.status(path, id), "cancelled")
+            self.assertEqual(self.status(path, found[0]), "cancelled")
+            await k.close()
+
+        for caught in (False, True):
+            with self.subTest(caught=caught):
+                asyncio.run(case(caught))
 
     def test_unreached_child_is_cancelled_before_parent_settles(self) -> None:
         """A replay that takes another path cancels the child left by the
@@ -313,14 +441,231 @@ class DrivingTest(unittest.TestCase):
 
         asyncio.run(main())
 
+    def test_steps_waiting_for_a_slot_are_not_left_for_review_when_the_process_stops(self) -> None:
+        """Real steps that wait for a slot have no intent yet: a process that
+        stops leaves for review only the steps it was running; the others go
+        again elsewhere (ADR 0085, issue #114)."""
+        path = self.path("waiting-slots.db")
+        started: set[int] = set()
+        release = threading.Event()
+
+        async def start(store: Any, hang: bool) -> Kairo:
+            k = await self.open(path, store=store, lease_ms=200, concurrency=2)
+
+            @k.action("write")
+            def write(n, ctx):
+                started.add(n)
+                if hang:
+                    release.wait(30)  # as a process that stops mid-call
+                return n
+
+            @k.workflow("w")
+            async def w(ctx, _):
+                return await asyncio.gather(*(ctx.call("write", i) for i in range(10)))
+
+            await k.start()
+            return k
+
+        async def main() -> None:
+            store = Dying(SQLiteStore(path))
+            k1 = await start(store, True)
+            await k1.submit("w", None, id="slots-1")
+            await wait_until(lambda: len(started) == 2)  # two run; eight wait for a slot
+            store.dead = True  # stops: its leases are not renewed
+            running = set(started)
+
+            k2 = await start(None, False)
+            calls = lambda: [r[0] for r in query(path, "SELECT status FROM kairo_run WHERE parent = 'slots-1'")]
+            await wait_until(lambda: calls().count("completed") == 8)
+            self.assertEqual(sorted(calls()), sorted(["blocked"] * 2 + ["completed"] * 8))
+            self.assertEqual(len(started), 10, "the eight that waited ran once, elsewhere")
+            # Each that ran had its intent recorded before its outcome (invariant 4).
+            for (rid,) in query(path, "SELECT id FROM kairo_run WHERE parent = 'slots-1' AND status = 'completed'"):
+                kinds = [json.loads(b)["kind"] for (b,) in query(path, "SELECT body FROM kairo_event WHERE run = ? ORDER BY seq", rid)]
+                self.assertTrue(0 <= max(i for i, k in enumerate(kinds) if k == "intent") < max(i for i, k in enumerate(kinds) if k == "step_ok"), f"{rid}: {kinds}")
+            # The two that were running are for review; told that they acted, the workflow ends.
+            review = query(path, "SELECT id, input FROM kairo_run WHERE parent = 'slots-1' AND status = 'blocked'")
+            self.assertEqual(sorted(json.loads(i)["in"] for _, i in review), sorted(running))
+            for rid, i in review:
+                await k2.resolve(rid, json.loads(i)["in"])
+            self.assertEqual(await asyncio.wait_for(k2.result("slots-1"), 10), list(range(10)))
+            release.set()
+            await k2.close()
+            await k1.close()
+
+        asyncio.run(main())
+
+    def test_a_gone_process_is_taken_up_before_its_lease_expires(self) -> None:
+        """A process that is gone (its liveness mark taken away, as the OS does
+        when a process ends) has its workflow taken up long before its lease
+        expires, and the real call it made is not made again (ADR 0086)."""
+        path = self.path("gone.db")
+        writes = {"n": 0}
+
+        async def start(store: Any, hang: bool, owner_check_ms: int | None = None) -> Kairo:
+            kw = {"owner_check_ms": owner_check_ms} if owner_check_ms else {}
+            b = await EmbeddedBackend.open(store if store is not None else SQLiteStore(path), wasm=self.wasm, lease_ms=30_000, **kw)
+            k = Kairo(backend=b)
+
+            @k.action("write")
+            def write(p, ctx):
+                writes["n"] += 1
+                return f"wrote {p}"
+
+            @k.workflow("w")
+            async def w(ctx, p):
+                out = await ctx.call("write", p)
+                if hang:
+                    await asyncio.Event().wait()  # as a process that stops here
+                return out + "!"
+
+            await k.start()
+            return k
+
+        async def main() -> None:
+            store = Dying(SQLiteStore(path))
+            k1 = await start(store, True)
+            await k1.submit("w", "f", id="gone-1")
+            await wait_until(lambda: bool(query(path, "SELECT 1 FROM kairo_run WHERE parent = 'gone-1' AND status = 'completed'")))
+            store.dead = True  # stops: its leases are not renewed
+            k1.backend.runtime._live._held.close()  # and its lock goes, as the OS takes it from a process that ends
+
+            k2 = await start(None, False, owner_check_ms=100)
+            # Well within the 30 s lease.
+            self.assertEqual(await asyncio.wait_for(k2.result("gone-1"), 10), "wrote f!")
+            self.assertEqual(writes["n"], 1, "the real call was not made again")
+            await k2.close()
+            await k1.close()
+
+        asyncio.run(main())
+
+    def test_a_live_process_is_not_taken_for_gone(self) -> None:
+        """A live process (its mark held) is not taken for gone (ADR 0086)."""
+        path = self.path("live.db")
+
+        async def main() -> None:
+            k1 = await self.open(path, lease_ms=30_000)
+            release = asyncio.Event()
+
+            @k1.action("hold", effect="unprotected")
+            def hold(_, ctx):
+                return "ok"
+
+            @k1.workflow("w")
+            async def w(ctx, _):
+                await release.wait()
+                return await ctx.call("hold")
+
+            await k1.start()
+            await k1.submit("w", None, id="live-1")
+            await wait_until(lambda: bool(query(path, "SELECT 1 FROM kairo_lease WHERE run = 'live-1'")))
+            b2 = await EmbeddedBackend.open(SQLiteStore(path), wasm=self.wasm, lease_ms=30_000, owner_check_ms=100)
+            self.assertFalse(await b2.runtime.check_owners(), "its owner lives")
+            release.set()
+            self.assertEqual(await k1.result("live-1"), "ok")
+            await b2.close()
+            await k1.close()
+
+        asyncio.run(main())
+
+    def test_a_blocked_call_waits_for_review(self) -> None:
+        """A real call whose process stopped while it ran is not run again: it
+        stops for review, and the workflow waits for it there instead of
+        failing; resolving it goes on with the answer (ADR 0058, 0066; issue #80)."""
+        for how in ("resolve", "resolve_failed"):
+            with self.subTest(how=how):
+                self._blocked_call_waits_for_review(how)
+
+    def _blocked_call_waits_for_review(self, how: str) -> None:
+        path = self.path(f"review-{how}.db")
+        pays = {"n": 0}
+
+        async def main() -> None:
+            async def start(store: Any, hang: bool) -> Kairo:
+                k = await self.open(path, store=store, lease_ms=200)
+
+                @k.action("pay")
+                def pay(req, ctx):
+                    pays["n"] += 1
+                    if hang:
+                        ctx.cancelled.wait(10)  # as a process that stops while paying; close ends it
+                    return "paid"
+
+                @k.workflow("w")
+                async def w(ctx, _):
+                    return (await ctx.call("pay")) + "!"
+
+                await k.start()
+                return k
+
+            store = Dying(SQLiteStore(path))
+            k1 = await start(store, True)
+            await k1.submit("w", None, id=f"review-{how}")
+            await wait_until(lambda: pays["n"] == 1)
+            store.dead = True  # stops: its leases are not renewed
+
+            k2 = await start(None, False)
+            try:
+                result = asyncio.ensure_future(asyncio.wait_for(k2.result(f"review-{how}"), 10))
+                call = ""
+                for _ in range(400):
+                    blocked = [c for c in await k2.children(f"review-{how}") if c["status"] == "blocked"]
+                    if blocked:
+                        call = blocked[0]["run_id"]
+                        break
+                    await asyncio.sleep(0.025)
+                self.assertNotEqual(call, "", "the call did not stop for review")
+                # The workflow waits on: nothing is failed or cancelled meanwhile.
+                self.assertEqual((await k2.backend.get(f"review-{how}"))["status"], "running")
+                if how == "resolve":
+                    await k2.resolve(call, "confirmed")
+                    self.assertEqual(await result, "confirmed!")
+                else:
+                    await k2.resolve_failed(call, "not paid")
+                    with self.assertRaisesRegex(WorkflowError, "not paid"):
+                        await result
+                self.assertEqual(pays["n"], 1, "the real call was not made again")
+            finally:
+                if not result.done():
+                    result.cancel()
+                await k2.close()
+                await k1.close()  # its outcome is not recorded: its store is gone
+
+        asyncio.run(main())
+
     def test_a_live_driver_is_not_doubled(self) -> None:
         """While a process drives a workflow, another one that runs it does not
-        drive it too: it waits for the result."""
+        drive it too: it waits for the result. The clock is the test's: the
+        driver's lease outlives its first period only by its renewals, and the
+        other process's sweeps see it alive whatever the machine's load
+        (issue #86)."""
         path = self.path("one.db")
+        lease = 200
+        clock = {"now": 1_000_000_000}
+        seen = {"renewed": 0, "swept": 0}  # k1's latest renewed lease end; k2's latest sweep clock
         runs = {"k1": 0, "k2": 0}
 
+        class Watched:
+            def __init__(self, store: SQLiteStore, name: str) -> None:
+                self._store, self._name = store, name
+
+            def __getattr__(self, attr: str) -> Any:
+                v = getattr(self._store, attr)
+                if self._name == "k1" and attr == "renew_leases":
+                    async def renew(owner: str, until: int) -> None:
+                        seen["renewed"] = max(seen["renewed"], until)
+                        await v(owner, until)
+                    return renew
+                if self._name == "k2" and attr == "expired_leases":
+                    async def expired(now: int, limit: int) -> Any:
+                        seen["swept"] = max(seen["swept"], now)
+                        return await v(now, limit)
+                    return expired
+                return v
+
         async def start(name: str) -> Kairo:
-            k = await self.open(path, lease_ms=200)
+            b = await EmbeddedBackend.open(Watched(SQLiteStore(path), name), wasm=self.wasm, lease_ms=lease, now=lambda: clock["now"])
+            k = Kairo(backend=b)
 
             @k.workflow("w")
             async def w(ctx, _):
@@ -336,7 +681,12 @@ class DrivingTest(unittest.TestCase):
             await k1.submit("w", None, id="one-1")
             await wait_until(lambda: runs["k1"] == 1)
             res = asyncio.ensure_future(k2.run("w", None, id="one-1"))
-            await asyncio.sleep(0.3)  # a lease period and more: k1 renews it
+            # Steps shorter than the lease, three of them: past its first period.
+            for _ in range(3):
+                clock["now"] += 150
+                await wait_until(lambda: seen["renewed"] >= clock["now"] + lease)  # k1 is alive: it renews
+                await wait_until(lambda: seen["swept"] >= clock["now"])  # k2's sweep looks, and finds it alive
+                self.assertEqual(runs["k2"], 0, "k2 drove it")
             await k2.signal("one-1", "go", "went")
             self.assertEqual(await res, "went")
             self.assertEqual(runs["k2"], 0, "k2 drove it")
@@ -421,6 +771,57 @@ class DrivingTest(unittest.TestCase):
                 await k.signal("ahead-1", "s", p)
             gate.set()
             self.assertEqual(await k.result("ahead-1"), ["first", "second"])
+            await k.close()
+
+        asyncio.run(main())
+
+    def test_a_wait_keeps_the_logical_signal_id(self) -> None:
+        """A signal sent again with its logical ID returns the first receipt,
+        both when a wait took it and when it was sent ahead of its wait: the
+        wait's outcome keeps the ID (ADR 0071; issue #102)."""
+
+        async def main() -> None:
+            k = await self.open(self.path("signal-id.db"))
+            gate = threading.Event()
+
+            @k.action("gate", effect="unprotected")
+            def gate_(_, ctx):
+                gate.wait(30)
+                return None
+
+            @k.workflow("w")
+            async def w(ctx, gated):
+                if gated:
+                    await ctx.call("gate")
+                return [await ctx.wait_for("s") for _ in range(2)]
+
+            await k.start()
+
+            async def again(id: str, first: SignalReceipt) -> None:
+                self.assertEqual(await k.send_signal(id, "s", "a", signal_id="x"), first)
+                with self.assertRaisesRegex(ValueError, "conflicts"):
+                    await k.send_signal(id, "s", "other", signal_id="x")
+
+            await k.submit("w", False, id="sid-waiting")
+            for _ in range(400):
+                if any(c["status"] not in ("completed", "failed", "cancelled") for c in await k.children("sid-waiting")):
+                    break
+                await asyncio.sleep(0.025)
+            else:
+                raise AssertionError("the workflow did not wait")
+            first = await k.send_signal("sid-waiting", "s", "a", signal_id="x")
+            self.assertEqual((first.index, first.early), (0, False))
+            await again("sid-waiting", first)
+            self.assertEqual((await k.send_signal("sid-waiting", "s", "b", signal_id="y")).index, 1)
+            self.assertEqual(await k.result("sid-waiting"), ["a", "b"])
+
+            await k.submit("w", True, id="sid-ahead")
+            ahead = await k.send_signal("sid-ahead", "s", "a", signal_id="x")
+            self.assertEqual((ahead.index, ahead.early), (0, True))
+            await again("sid-ahead", ahead)
+            self.assertEqual((await k.send_signal("sid-ahead", "s", "b", signal_id="y")).index, 1)
+            gate.set()
+            self.assertEqual(await k.result("sid-ahead"), ["a", "b"])
             await k.close()
 
         asyncio.run(main())
@@ -732,8 +1133,16 @@ class DrivingTest(unittest.TestCase):
     def test_a_transient_store_error_retries_the_workflow_without_recording_failure(self) -> None:
         async def main() -> None:
             path = self.path("store-retry.db")
-            store = FailingOnce(SQLiteStore(path))
-            k = await self.open(path, store=store, lease_ms=50)
+            store = FailingOnce(SQLiteStore(path), "store-retry-1")
+            # The clock is the test's: a lease expires when the test moves it,
+            # not because a loaded machine renewed it late (issue #84).
+            clock = {"now": int(time.time() * 1000)}
+
+            def expire() -> None:
+                clock["now"] += 100  # past every lease (50 ms) taken so far
+
+            b = await EmbeddedBackend.open(store, wasm=self.wasm, lease_ms=50, now=lambda: clock["now"])
+            k = Kairo(backend=b)
             runs = {"first": 0, "second": 0, "workflow": 0, "explicit": 0}
             armed = False
 
@@ -765,12 +1174,136 @@ class DrivingTest(unittest.TestCase):
                 return "ok"
 
             await k.start()
-            self.assertEqual(await k.run("store-retry", None, id="store-retry-1"), "onetwo")
+            retried = asyncio.ensure_future(k.run("store-retry", None, id="store-retry-1"))
+            # The failure was injected and the drive gave it up: its lease expires.
+            # The clock moves only after the hand-over, whose expiry is read
+            # from the clock (issue #99).
+            await wait_until(lambda: "store-retry-1" in store.handed)
+            expire()
+            self.assertEqual(await retried, "onetwo")
             self.assertEqual((runs["first"], runs["second"]), (1, 1))
             self.assertGreaterEqual(runs["workflow"], 2)
             self.assertEqual((await k.backend.get("store-retry-1"))["status"], "completed")
-            self.assertEqual(await k.run("explicit-retry", None, id="explicit-retry-1"), "ok")
+            explicit = asyncio.ensure_future(k.run("explicit-retry", None, id="explicit-retry-1"))
+            await wait_until(lambda: "explicit-retry-1" in store.handed)
+            expire()
+            self.assertEqual(await explicit, "ok")
             self.assertEqual(runs["explicit"], 2)
+            await k.close()
+
+        asyncio.run(main())
+
+    async def replayed(self, name: str, observe: Any = None, slow: bool = False):
+        """A runtime whose workflows give up their drive with
+        WorkflowRetryError to be replayed (ADR 0063), on a clock of the
+        test's: expire(id, then) waits until id's drive was handed over,
+        calls then, and moves the clock past the lease. slow: each read and
+        write takes a turn of the event loop, as over a network."""
+        base: Any = SQLiteStore(self.path(name))
+        if slow:
+            base = Slow(base)
+        store = FailingOnce(base, "none")
+        clock = {"now": int(time.time() * 1000)}
+        b = await EmbeddedBackend.open(store, wasm=self.wasm, lease_ms=50, now=lambda: clock["now"])
+        k = Kairo(backend=b, observe=observe)
+
+        async def expire(id: str, then: Any = None) -> None:
+            await wait_until(lambda: id in store.handed)
+            store.handed.discard(id)
+            if then is not None:
+                then()
+            clock["now"] += 100
+
+        return k, expire
+
+    def test_a_replay_that_leaves_its_record_stops_before_a_real_call(self) -> None:
+        """A replay that makes a real call it did not make before, while the
+        call it made then is not reached, stops before the new call runs:
+        nothing is made, no outcome is recorded even if the workflow catches
+        the error, and it goes on once code that replays as it first ran
+        drives it (ADR 0084)."""
+
+        async def main() -> None:
+            stuck: list[str] = []
+            k, expire = await self.replayed("diverged.db", lambda o: stuck.append(o.error or "") if o.kind == RUN_STUCK else None)
+            paid: list[int] = []
+            state = {"amount": 1, "drives": 0}
+
+            @k.action("pay")
+            def pay(n, ctx):
+                paid.append(n)
+                return "paid"
+
+            @k.workflow("w")
+            async def w(ctx, _):
+                try:
+                    await ctx.call("pay", state["amount"])  # from outside the record
+                except Exception:
+                    pass  # even caught, it stops
+                state["drives"] += 1
+                if state["drives"] == 1:
+                    raise WorkflowRetryError("replay me")
+                return "done"
+
+            await k.start()
+            result = asyncio.ensure_future(k.run("w", None, id="diverged-1"))
+            await expire("diverged-1", lambda: state.update(amount=2))
+            await wait_until(lambda: any("left its record" in e for e in stuck))
+            self.assertEqual(paid, [1])
+            self.assertFalse(finished(await k.backend.get("diverged-1")))
+            await expire("diverged-1", lambda: state.update(amount=1))
+            self.assertEqual(await result, "done")
+            self.assertEqual(paid, [1])
+            await k.close()
+
+        asyncio.run(main())
+
+    def test_calls_made_at_once_are_not_taken_for_a_divergence(self) -> None:
+        """Calls made at once are not judged before the function can go no
+        further: a new real call waits while another recorded one is still
+        to be reached (ADR 0084, decision 2)."""
+
+        async def main() -> None:
+            k, expire = await self.replayed("at-once.db", slow=True)
+            calls: list[str] = []
+            state = {"drives": 0}
+
+            @k.action("act")
+            def act(what, ctx):
+                calls.append(what)
+                return what
+
+            @k.action("look", effect="unprotected")
+            def look(what, ctx):
+                return what
+
+            @k.workflow("w")
+            async def w(ctx, _):
+                state["drives"] += 1
+                first = state["drives"] == 1
+                b_done = asyncio.Event()
+
+                async def a() -> None:
+                    await ctx.call("act", "a1")
+                    if first:
+                        await b_done.wait()  # the record has b1 when the drive is given up
+                        raise WorkflowRetryError("replay me")
+                    await ctx.call("act", "a2")  # new, while b1 may not be reached yet
+
+                async def b() -> None:
+                    for step in ("b0", "b0.1", "b0.2"):
+                        await ctx.call("look", step)
+                    await ctx.call("act", "b1")
+                    b_done.set()
+
+                await asyncio.gather(a(), b())
+                return "done"
+
+            await k.start()
+            result = asyncio.ensure_future(k.run("w", None, id="at-once-1"))
+            await expire("at-once-1")
+            self.assertEqual(await result, "done")
+            self.assertEqual(sorted(calls), ["a1", "a2", "b1"])
             await k.close()
 
         asyncio.run(main())
@@ -944,12 +1477,18 @@ class DrivingTest(unittest.TestCase):
 
     def test_settings_change_under_a_call(self) -> None:
         """An action's settings change while a call of it waits to retry: the
-        call goes on under the new ones (it used to stop for good)."""
+        call goes on under the new ones (it used to stop for good).
+
+        The retry fires only from tick, once the test has moved its clock
+        past the backoff: a timer armed in the process would fire after the
+        backoff in real time, on a slow machine while run is still returning,
+        and run would then finish instead of suspending (issue 89)."""
         path = self.path("settings.db")
         attempts = [0]
+        clock = {"now": int(time.time() * 1000)}
 
         async def start(timeout: str | None = None) -> Kairo:
-            k = await self.open(path, mode="suspend")
+            k = await self.open(path, mode="suspend", now=lambda: clock["now"], manual_timers=True)
 
             @k.workflow("w")
             async def w(ctx, _):
@@ -970,6 +1509,7 @@ class DrivingTest(unittest.TestCase):
             with self.assertRaises(Suspended):
                 await k.run("w", None, id="set-1")
             await k.close()
+            clock["now"] += 1_000  # the retry is due
             k = await start("1m")  # a deploy changed its settings
             for _ in range(400):
                 await k.tick()
@@ -1163,6 +1703,58 @@ class DrivingPostgresTest(unittest.TestCase):
 
         asyncio.run(main())
 
+    def test_a_gone_process_is_taken_up_before_its_lease_expires(self) -> None:
+        """A process whose session ended (its advisory lock gone with it) has its
+        workflow taken up long before its lease expires (ADR 0086)."""
+        writes = {"n": 0}
+
+        async def body(open_, pg_store) -> None:
+            async def start(store: Any, hang: bool, owner_check_ms: int | None = None) -> Kairo:
+                kw = {"owner_check_ms": owner_check_ms} if owner_check_ms else {}
+                b = await EmbeddedBackend.open(store, wasm=self.wasm, lease_ms=30_000, **kw)
+                k = Kairo(backend=b)
+
+                @k.action("write")
+                def write(p, ctx):
+                    writes["n"] += 1
+                    return f"wrote {p}"
+
+                @k.workflow("w")
+                async def w(ctx, p):
+                    out = await ctx.call("write", p)
+                    if hang:
+                        await asyncio.Event().wait()
+                    return out + "!"
+
+                await k.start()
+                return k
+
+            store = Dying(pg_store())
+            k1 = await start(store, True)
+            await k1.submit("w", "f", id="gone-pg")
+
+            async def wrote() -> bool:
+                return any(c["status"] == "completed" for c in await k1.children("gone-pg"))
+
+            for _ in range(400):
+                if await wrote():
+                    break
+                await asyncio.sleep(0.025)
+            store.dead = True
+            # Its session ends, as with its process.
+            live = k1.backend.runtime._live
+            cur = await live._conn.execute("SELECT pg_backend_pid()")
+            (pid,) = await cur.fetchone()
+            async with store._store.pool.connection() as c:
+                await c.execute("SELECT pg_terminate_backend(%s)", (pid,))
+            k2 = await start(pg_store(), False, owner_check_ms=100)
+            self.assertEqual(await asyncio.wait_for(k2.result("gone-pg"), 10), "wrote f!")
+            self.assertEqual(writes["n"], 1)
+            await k2.close()
+            await k1.close()
+
+        self.run_pg(body)
+
     def test_a_stopped_driver_is_taken_up(self) -> None:
         writes = {"n": 0}
 
@@ -1189,7 +1781,14 @@ class DrivingPostgresTest(unittest.TestCase):
             k1 = await start(store, True)
             await k1.submit("w", "f", id="taken-pg")
             await wait_until(lambda: writes["n"] == 1)
-            await asyncio.sleep(0.1)  # the write's outcome recorded
+            # The write's outcome recorded: otherwise the real call would stop
+            # for review when its lease expires (issue #89).
+            for _ in range(400):
+                if any(c["status"] == "completed" for c in await k1.children("taken-pg")):
+                    break
+                await asyncio.sleep(0.025)
+            else:
+                self.fail("the write's outcome was not recorded")
             store.dead = True
             k2 = await start(pg_store(), False)
             self.assertEqual(await asyncio.wait_for(k2.result("taken-pg"), 10), "wrote f!")

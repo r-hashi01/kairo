@@ -3,7 +3,7 @@
 // I/O happens here; the embedded runtime reads and writes the state.
 
 import { readFileSync } from 'node:fs';
-import { WASI } from 'node:wasi';
+import { wasiImports } from './wasi.ts';
 
 /** The ABI version this SDK speaks (wasmcore.ABIVersion). */
 export const ABI_VERSION = 1;
@@ -41,6 +41,8 @@ export interface CoreCommand {
 	idempotency_key?: string;
 	input?: unknown;
 	destination?: string;
+	/** Set by the host: a real step's intent was recorded with its dispatch (ADR 0085). */
+	intent?: boolean;
 }
 
 /** What applying an event answers besides the new state (wasmcore.Result). */
@@ -72,6 +74,8 @@ export interface Inspection {
 	review?: number[];
 	/** The activations with a real attempt out and its intent durable, in order. A resolve event settles either. */
 	intents?: number[];
+	/** The activations with an attempt out, with or without its intent, in order. One without its intent never acted (ADR 0085). */
+	dispatched?: number[];
 }
 
 export class CoreError extends Error {}
@@ -90,9 +94,9 @@ export class Core {
 	/** Loads the WASM module from path (or its bytes). */
 	static async load(wasm: string | Uint8Array): Promise<Core> {
 		const bytes = typeof wasm === 'string' ? readFileSync(wasm) : wasm;
-		const wasi = new WASI({ version: 'preview1' });
-		const instance = await WebAssembly.instantiate(await WebAssembly.compile(new Uint8Array(bytes)), wasi.getImportObject() as WebAssembly.Imports);
-		wasi.initialize(instance);
+		const wasi = wasiImports(); // not node:wasi, which warns (issue #108)
+		const instance = await WebAssembly.instantiate(await WebAssembly.compile(new Uint8Array(bytes)), wasi.imports);
+		wasi.start(instance);
 		return new Core(instance);
 	}
 

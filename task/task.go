@@ -29,6 +29,11 @@ type Task struct {
 	// is zero, schedulers fall back to EstTokens for compatibility.
 	EstWeight int `json:"est_weight,omitempty"`
 
+	// HoldForIntent: a real step whose intent is recorded once it is
+	// admitted, not before (ADR 0085). The dispatcher holds it, its credit
+	// taken, until the engine says the intent is durable (Deliver).
+	HoldForIntent bool `json:"-"`
+
 	// Seq is assigned by the dispatcher for tracking outstanding tasks.
 	Seq uint64 `json:"seq"`
 	// Depth is the nesting depth of the run (ADR 0030). A worker that
@@ -37,6 +42,10 @@ type Task struct {
 	// Deadline is the step timeout used inside the runtime. It is not sent
 	// directly; a callback capability carries its own Until (ADR 0070).
 	Deadline int64 `json:"-"`
+	// Gen is the generation of the run the task was sent for (ADR 0092).
+	// It stays in the process (the worker protocol does not carry it): a
+	// result is matched with the task that was sent, and so with its run.
+	Gen [16]byte `json:"-"`
 	// Callback is present only after the worker and daemon negotiated async
 	// HTTP action handoff for this action (ADR 0070).
 	Callback *Callback `json:"callback,omitempty"`

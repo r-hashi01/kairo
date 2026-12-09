@@ -147,13 +147,19 @@ class Embedded:
         wasm: Any = None,
         now: Callable[[], int] = _ms,
         lease_ms: int = 30_000,
+        owner_check_ms: int | None = None,
         owner: str | None = None,
         keep_finished: float | None | str = "env",
         logger: logging.Logger | None = None,
         observe: Observer | None = None,
         manual_timers: bool = False,
     ) -> None:
-        """keep_finished: how long a finished tree of runs is kept before tick
+        """owner_check_ms: how often a resident process checks whether the
+        owners of other leases are gone (default: a sixth of lease_ms, at
+        least 1 s), to take their work up before their leases expire (ADR
+        0086), where the store can tell (SQLite files, PostgreSQL).
+
+        keep_finished: how long a finished tree of runs is kept before tick
         removes it (ms; ADR 0054); None keeps it. Default: KAIRO_KEEP_FINISHED
         ("30m", "24h", "7d", "forever"), or 24 hours.
 
@@ -172,6 +178,11 @@ class Embedded:
         self.now = now
         self._manual_timers = manual_timers
         self.lease_ms = lease_ms
+        self.owner_check_ms = owner_check_ms if owner_check_ms is not None else max(1000, lease_ms // 6)
+        # This process's liveness mark (ADR 0086), if the store has one; and
+        # what is told when it is lost (the process must stop).
+        self._live: Any = None
+        self.on_lost: Callable[[], None] | None = None
         self.keep_ms = keep_finished_ms(keep_finished)
         self.owner = owner or str(uuid.uuid4())
         self._named = owner is not None
@@ -203,12 +214,25 @@ class Embedded:
         self.wake_parent: Callable[[str], None] | None = None
         self.plan_for: Callable[[str], dict[str, Any] | None] | None = None
         self.admit: Admit | None = None
+        # admit_now lets a real step being dispatched pass its limits at
+        # once, if it can: what gives its slots back, or None. Its intent is
+        # recorded with its dispatch only then; one that is to wait records
+        # it once it passes (ADR 0085). Without it, every real step's intent
+        # goes with its dispatch.
+        self.admit_now: Callable[[str, dict[str, Any]], Callable[[Result], None] | None] | None = None
+        self._admitted_at_once: dict[str, Callable[[Result], None]] = {}
 
     async def open(self) -> Embedded:
         await self.store.init()
         # A process of the same name that stopped: its steps are not running.
         if self._named:
             await self.store.expire_leases(self.owner, self.now())
+        # Its mark, held while it lives (ADR 0086).
+        liveness = getattr(self.store, "liveness", None)
+        live = liveness() if liveness is not None else None
+        if live is not None:
+            await live.hold(self.owner)
+            self._live = live
         listen = getattr(self.store, "listen", None)
         if listen is not None:
             self._unlisten = await listen(self._settled_elsewhere)
@@ -373,6 +397,16 @@ class Embedded:
     async def children(self, run_id: str) -> list[dict[str, Any]]:
         return [info(row) for row in await self.store.children(run_id)]
 
+    async def tree(self, run_id: str) -> list[tuple[dict[str, Any], list[dict[str, Any]]]] | None:
+        """Run run_id and every run under it, each with its recorded events,
+        read in one transaction (ADR 0088); None if there is no such run.
+        Reads only."""
+        read = getattr(self.store, "tree", None)
+        if read is None:
+            raise NotImplementedError("this store cannot read runs' events")
+        tree = await read(run_id)
+        return None if tree is None else [(info(t.run), t.events) for t in tree]
+
     def reach(self, run_id: str, on: bool) -> None:
         n = self._reached.get(run_id, 0)
         if on:
@@ -414,30 +448,44 @@ class Embedded:
                     self.logger.warning("kairo: run %s: putting off a timer: %s", run_id, put_off_error)
                 raise
 
-    async def wait(self, run_id: str) -> dict[str, Any]:
+    async def wait(self, run_id: str, until: frozenset[str] | set[str] = SETTLED) -> dict[str, Any]:
         """Waits until the run has finished or stopped for review (in this
-        process's view, and other processes' with a store that listens)."""
-        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self._waiters.setdefault(run_id, set()).add(fut)
-        try:
-            # Registered first, then read: an end between the two still wakes us.
-            now = await self.get(run_id)
-            if now["status"] in SETTLED:
-                return now
-            return await fut
-        finally:
-            ws = self._waiters.get(run_id)
-            if ws is not None:
-                ws.discard(fut)
-                if not ws:
-                    del self._waiters[run_id]
+        process's view, and other processes' with a store that listens);
+        with until DONE, only until it has finished."""
+        while True:
+            fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+            self._waiters.setdefault(run_id, set()).add(fut)
+            try:
+                # Registered first, then read: an end between the two still wakes us.
+                now = await self.get(run_id)
+                if now["status"] in until:
+                    return now
+                r = await fut
+                if r["status"] in until:
+                    return r
+                # Woken as it stopped for review: wait on, from a new read.
+            finally:
+                ws = self._waiters.get(run_id)
+                if ws is not None:
+                    ws.discard(fut)
+                    if not ws:
+                        del self._waiters[run_id]
+
+    async def wait_done(self, run_id: str) -> dict[str, Any]:
+        """Waits until the run has finished: one stopped for review waits for
+        its review (ADR 0058)."""
+        return await self.wait(run_id, DONE)
 
     async def signal(self, run_id: str, name: str, payload: Any = None) -> None:
         await self.signal_applied(run_id, name, payload)
 
-    async def signal_applied(self, run_id: str, name: str, payload: Any = None) -> bool:
-        """Applies a signal and says whether its event was recorded (ADR 0064)."""
-        out = await self._process_report(run_id, [{"kind": "signal", "at": self.now(), "name": name, "data": payload}])
+    async def signal_applied(self, run_id: str, name: str, payload: Any = None, meta: Any = None) -> bool:
+        """Applies a signal and says whether its event was recorded (ADR 0064).
+        meta, if any, is kept in the wait's outcome as "_kairo_signal" (ADR 0071)."""
+        ev: dict[str, Any] = {"kind": "signal", "at": self.now(), "name": name, "data": payload}
+        if meta is not None:
+            ev["meta"] = meta
+        out = await self._process_report(run_id, [ev])
         return bool(out["applied"])
 
     async def cancel(self, run_id: str) -> None:
@@ -478,6 +526,11 @@ class Embedded:
         it is logged and observed (RUN_STUCK), and put off a lease period, so
         that it does not stay first of what each tick takes up. Raises only
         when the store fails."""
+        # Owners whose mark is gone first: their leases expire now (ADR 0086).
+        try:
+            await self.check_owners()
+        except Exception as e:
+            self.logger.warning("kairo: checking owners: %s", e)
         self._last_sweep = self.now()
         for lease in await self.store.expired_leases(self.now(), 1000):
             if self._closed:
@@ -534,7 +587,31 @@ class Embedded:
         await self.idle()
         if self._unlisten is not None:
             await self._unlisten()
+        if self._live is not None:
+            await self._live.close()
         await self.store.close()
+
+    async def check_owners(self) -> bool:
+        """Takes up the leases of owners whose mark is provably gone, without
+        waiting for them to expire (ADR 0086): whether there were any. A
+        process that lost its own mark is told to stop (on_lost)."""
+        live = self._live
+        owners = getattr(self.store, "lease_owners", None)
+        if live is None or self._closed or owners is None:
+            return False
+        if live.lost():
+            if self.on_lost is not None:
+                self.on_lost()
+            return False
+        took = False
+        for o in await owners(self.now()):
+            if o == self.owner or not await live.gone(o):
+                continue
+            await self.store.expire_leases(o, self.now())
+            took = True
+        if live.lost() and self.on_lost is not None:
+            self.on_lost()
+        return took
 
     # --- internals ---------------------------------------------------------
 
@@ -642,6 +719,43 @@ class Embedded:
         return _sdk_plan(plan["name"]) and not _strictly_real(plan) and bool(self.core.inspect(row.state).get("intent_durable"))
 
     async def _recover(self, lease: LeaseRow) -> bool:
+        """The process that had lease's step stopped. A real step whose intent
+        was recorded may have acted: its outcome is unknown. One without its
+        intent was still waiting to pass its limits and never acted (ADR
+        0085): the core's recovery dispatches it again, once no step of its
+        run is still out elsewhere (it recovers the whole run)."""
+        row = await self.store.get(lease.run)
+        if row is not None:
+            ins = self.core.inspect(row.state)
+            dispatched = ins.get("dispatched") or []
+            intents = ins.get("intents") or []
+            if lease.act in dispatched and lease.act not in intents:
+                leases, _ = await self.store.recoverable(lease.run, self.now())
+                lost = {x.act for x in leases if x.act != 0}
+                if not all(a in lost for a in dispatched):
+                    return False  # another step of the run is still out: later
+                # Steps of the run that may have acted are settled as unknown
+                # first (their leases end with it); then the rest go again.
+                for a in intents:
+                    x = next((y for y in leases if y.act == a), None)
+                    if x is not None:
+                        await self._unknown_outcome(x)
+                # Still never acted: another recovery (this process's replay, or
+                # another process) may have dispatched it again meanwhile, its
+                # intent recorded; that one is not recovered twice.
+                def still(r: RunRow | None) -> bool:
+                    if r is None:
+                        return False
+                    now = self.core.inspect(r.state)
+                    return lease.act in (now.get("dispatched") or []) and lease.act not in (now.get("intents") or [])
+
+                async def again() -> bool:
+                    return bool((await self._process_report(lease.run, [{"kind": "recover", "at": self.now()}], when=still))["existing"])
+
+                return await self._advance(lease.run, again)
+        return await self._unknown_outcome(lease)
+
+    async def _unknown_outcome(self, lease: LeaseRow) -> bool:
         return await self._advance(
             lease.run,
             lambda: self._process(lease.run, [
@@ -686,17 +800,24 @@ class Embedded:
     async def _process_report(
         self, run_id: str, events: list[dict[str, Any]], begin: dict[str, Any] | None = None,
         shared_rates: list[SharedRateSettlement] | None = None,
+        when: Callable[[RunRow | None], bool] | None = None,
     ) -> dict[str, bool]:
         """Applies events to run_id in one transaction, then carries out the
         commands. With begin, a new run of its plan (or the existing one: the
         answer says which)."""
         start = begin["plan"] if begin is not None else None
+        # Steps admitted at once, in any try of the transaction below: given
+        # back unless carried out.
+        admitted: dict[str, Callable[[Result], None]] = {}
 
         def change(row: RunRow | None) -> Changes[dict[str, Any]]:
             # A step's outcome ends its lease, applied or not (a stale one).
             end_leases = [e["act"] for e in events if e["kind"] in OUTCOMES and e.get("act") is not None]
             if row is not None and start is not None:
                 return Changes({"existing": True, "applied": False, "started": False, "settled": False, "commands": [], "row": row})
+            # Applied only if the run is still as it was seen.
+            if when is not None and not when(row):
+                return Changes({"existing": row is not None, "applied": False, "started": False, "settled": False, "commands": [], "row": row})
             if row is None and start is None:
                 return Changes({"existing": False, "applied": False, "started": False, "settled": False, "commands": [], "row": None}, end_leases=end_leases)
             plan = start if start is not None else self._plan(row.plan)  # type: ignore[union-attr]
@@ -724,8 +845,16 @@ class Embedded:
                 res = {"status": r["status"], "output": r.get("output"), "error": r.get("error")}
                 for c in r["commands"]:
                     commands.append(c)
-                    # A real step's intent, committed with what dispatched it.
+                    # A real step's intent, committed with what dispatched it if
+                    # it passes its limits at once; else once it does (ADR 0085).
                     if c["kind"] == "dispatch" and c.get("effect") == "real":
+                        k = f"{c['act']}\0{c.get('attempt', 0)}"
+                        if self.admit_now is not None and k not in admitted:
+                            finish = self.admit_now(run_id, c)
+                            if finish is None:
+                                continue
+                            admitted[k] = finish
+                        c["intent"] = True
                         apply({"kind": "intent", "at": ev["at"], "act": c["act"], "attempt": c.get("attempt", 0)})
 
             for ev in events:
@@ -782,7 +911,18 @@ class Embedded:
                 ch.set_leases.append(LeaseRow(nxt.parent, 0, new_token(), self.owner, at + self.lease_ms))
             return ch
 
-        out = await self.store.with_run(run_id, change)
+        try:
+            out = await self.store.with_run(run_id, change)
+        except BaseException:
+            for finish in admitted.values():
+                finish(Result())
+            raise
+        carried = set() if self._closed else {f"{c['act']}\0{c.get('attempt', 0)}" for c in out["commands"] if c.get("intent")}
+        for k, finish in admitted.items():
+            if k in carried:
+                self._admitted_at_once[f"{run_id}\0{k}"] = finish
+            else:
+                finish(Result())
         if self._closed:
             return {"existing": bool(out["existing"]), "applied": bool(out["applied"])}
         row = out["row"]
@@ -865,10 +1005,29 @@ class Embedded:
         release: Callable[[], None] | None = None
         began = 0.0
         try:
-            # Over a limit, the step waits here for a slot, leased (ADR 0059).
+            # Over a limit, the step waits here for a slot, leased (ADR 0059);
+            # unless it passed at once, its intent recorded with its dispatch.
+            at_once = self._admitted_at_once.pop(f"{run_id}\0{c['act']}\0{c.get('attempt', 0)}", None)
             while True:
+                if at_once is not None:
+                    got = at_once
+                    break
                 try:
                     got = await self.admit(task, ctx) if self.admit is not None else None
+                    if callable(got) and c.get("effect") == "real" and self.admit_now is not None:
+                        # A real step dispatched without its intent: recorded now
+                        # that it passed, before it acts (ADR 0085, invariant 4).
+                        try:
+                            recorded = (await self._process_report(run_id, [{"kind": "intent", "at": self.now(), "act": c["act"], "attempt": c.get("attempt", 0)}]))["applied"]
+                        except BaseException:
+                            got(Result())
+                            raise
+                        if not recorded:
+                            # Cancelled meanwhile, or taken up elsewhere: not this attempt's to run.
+                            got(Result())
+                            self._running.pop(key, None)
+                            self._renew()
+                            return
                     break
                 except Exception as e:
                     if not is_workflow_retry(e):

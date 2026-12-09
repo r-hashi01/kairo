@@ -22,6 +22,7 @@ import { randomInt, randomUUID } from 'node:crypto';
 
 import { consoleLogger, observe, stepStatus, type Logger, type Observation, type Observer } from './observe.ts';
 import { isWorkflowRetry, retryingStore, type LeaseRow, type ListFilter, type RunRow, type SharedRateRequest, type SharedRateSettlement, type Store, type TimerRow } from './store.ts';
+import type { Liveness } from './liveness.ts';
 import type { TaskContext } from './worker.ts';
 
 /** Runs the actions of dispatched steps in this process. */
@@ -34,6 +35,13 @@ export interface EmbeddedOptions {
 	now?: () => number;
 	/** How long a step is leased to this process without renewal (ms; default 30 s). */
 	leaseMs?: number;
+	/**
+	 * How often a resident process checks whether the owners of other
+	 * leases are gone (ms; default: a sixth of leaseMs, at least 1 s), to
+	 * take their work up before their leases expire (ADR 0086). Only where
+	 * the store can tell (SQLite files, PostgreSQL).
+	 */
+	ownerCheckMs?: number;
 	/**
 	 * This process's name in the leases (default: random). A process that
 	 * gives the name its earlier self had takes that self's steps as
@@ -110,6 +118,8 @@ export class Embedded {
 	private readonly waiters = new Map<string, Set<(r: RunInfo) => void>>();
 	/** Called with each run that settles in this process. */
 	private readonly settledHooks = new Set<(r: RunInfo) => void>();
+	/** Called with each run heard of settling in another process. */
+	private readonly heardHooks = new Set<(runId: string) => void>();
 	private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
 	private readonly running = new Map<string, AbortController>();
 	private readonly reached = new Map<string, number>();
@@ -120,6 +130,7 @@ export class Embedded {
 	private draining = false;
 	readonly owner: string;
 	private readonly leaseMs: number;
+	readonly ownerCheckMs: number;
 	private readonly keepMs: number;
 	private renewal?: ReturnType<typeof setInterval>;
 	private lastSweep = 0;
@@ -147,6 +158,7 @@ export class Embedded {
 		this.manualTimers = !!opts.manualTimers;
 		this.owner = opts.owner ?? randomUUID();
 		this.leaseMs = opts.leaseMs ?? 30_000;
+		this.ownerCheckMs = opts.ownerCheckMs ?? Math.max(1000, Math.floor(this.leaseMs / 6));
 		this.keepMs = keepFinished(opts.keepFinished);
 		this.logger = opts.logger ?? consoleLogger;
 		this.observer = opts.observe;
@@ -174,17 +186,34 @@ export class Embedded {
 		await e.store.init();
 		// A process of the same name that stopped: its steps are not running.
 		if (opts.owner) await e.store.expireLeases(opts.owner, e.now());
+		// Its mark, held while it lives (ADR 0086).
+		const live = e.store.liveness?.();
+		if (live) {
+			await live.hold(e.owner);
+			e.live = live;
+		}
 		// Runs that settle in other processes wake the waits here.
 		if (e.store.listen) e.unlisten = await e.store.listen((id) => e.settledElsewhere(id));
 		return e;
 	}
 
 	private settledElsewhere(runId: string): void {
+		for (const h of this.heardHooks) h(runId);
 		const ws = this.waiters.get(runId);
 		if (!ws || ws.size === 0) return;
 		this.track(this.get(runId).then((r) => {
 			if (SETTLED.has(r.status)) for (const w of this.waiters.get(runId) ?? []) w(r);
 		}));
+	}
+
+	/**
+	 * Calls hook with the id of each run heard of settling in another
+	 * process (the store's notifications, when it has them: a hint only);
+	 * returns how to stop.
+	 */
+	onSettledElsewhere(hook: (runId: string) => void): () => void {
+		this.heardHooks.add(hook);
+		return () => this.heardHooks.delete(hook);
 	}
 
 	/** Calls hook with each run that settles in this process; returns how to stop. */
@@ -237,6 +266,15 @@ export class Embedded {
 		if (c || !this.planFor) return c;
 		const def = this.planFor(name);
 		return def ? this.registerPlan(def) : undefined;
+	}
+
+	/**
+	 * Whether runs of plan name can be applied events here: its plan is
+	 * registered, or made from planFor (ADR 0088: the run viewer checks it
+	 * before an operation, so as not to apply one in part).
+	 */
+	knowsPlan(name: string): boolean {
+		return this.plan(name) !== undefined;
 	}
 
 	/** The lease period (ms). */
@@ -293,6 +331,16 @@ export class Embedded {
 		return (await this.store.list(f)).map(info);
 	}
 
+	/**
+	 * Run runId and every run under it, each with its recorded events, read
+	 * in one transaction (ADR 0088); undefined if there is no such run.
+	 * Reads only.
+	 */
+	async tree(runId: string): Promise<{ info: RunInfo; events: CoreEvent[] }[] | undefined> {
+		if (!this.store.tree) throw new Error("this store cannot read runs' events");
+		return (await this.store.tree(runId))?.map((t) => ({ info: info(t.run), events: t.events }));
+	}
+
 	/** Direct children of runId (ADR 0054, 0062). */
 	async children(runId: string): Promise<RunInfo[]> {
 		return (await this.store.children(runId)).map(info);
@@ -345,17 +393,23 @@ export class Embedded {
 		return info(row);
 	}
 
-	/** Waits until the run has finished or stopped for review (in this process's view). */
-	async wait(runId: string, signal?: AbortSignal): Promise<RunInfo> {
+	/**
+	 * Waits until the run has finished or stopped for review (in this
+	 * process's view); with until DONE, only until it has finished.
+	 */
+	async wait(runId: string, signal?: AbortSignal, until: ReadonlySet<string> = SETTLED): Promise<RunInfo> {
 		let resolve!: (r: RunInfo) => void;
 		const done = new Promise<RunInfo>((r) => (resolve = r));
+		const wake = (r: RunInfo) => {
+			if (until.has(r.status)) resolve(r);
+		};
 		let set = this.waiters.get(runId);
 		if (!set) this.waiters.set(runId, (set = new Set()));
-		set.add(resolve);
+		set.add(wake);
 		try {
 			// Registered first, then read: an end between the two still wakes us.
 			const now = await this.get(runId);
-			if (SETTLED.has(now.status)) return now;
+			if (until.has(now.status)) return now;
 			if (!signal) return await done;
 			return await new Promise<RunInfo>((res, rej) => {
 				const abort = () => rej(signal.reason ?? new Error('aborted'));
@@ -367,18 +421,28 @@ export class Embedded {
 				});
 			});
 		} finally {
-			set.delete(resolve);
+			set.delete(wake);
 			if (set.size === 0) this.waiters.delete(runId);
 		}
+	}
+
+	/** Waits until the run has finished: one stopped for review waits for its review (ADR 0058). */
+	waitDone(runId: string, signal?: AbortSignal): Promise<RunInfo> {
+		return this.wait(runId, signal, DONE);
 	}
 
 	async signal(runId: string, name: string, payload: unknown = null): Promise<void> {
 		await this.signalApplied(runId, name, payload);
 	}
 
-	/** Applies a signal and says whether its event was recorded (ADR 0064). */
-	async signalApplied(runId: string, name: string, payload: unknown = null): Promise<boolean> {
-		return (await this.processReported(runId, [{ kind: 'signal', at: this.now(), name, data: payload }])).applied;
+	/**
+	 * Applies a signal and says whether its event was recorded (ADR 0064).
+	 * meta, if any, is kept in the wait's outcome as "_kairo_signal" (ADR 0071).
+	 */
+	async signalApplied(runId: string, name: string, payload: unknown = null, meta?: unknown): Promise<boolean> {
+		const ev: CoreEvent = { kind: 'signal', at: this.now(), name, data: payload };
+		if (meta !== undefined) ev.meta = meta;
+		return (await this.processReported(runId, [ev])).applied;
 	}
 
 	async cancel(runId: string): Promise<void> {
@@ -424,6 +488,7 @@ export class Embedded {
 	 * store fails.
 	 */
 	async tick(): Promise<void> {
+		await this.checkOwners().catch((e) => this.logger.warn('kairo: checking owners', { err: e }));
 		this.lastSweep = this.now();
 		for (const l of await this.store.expiredLeases(this.now(), 1000)) {
 			if (this.closed) return;
@@ -467,13 +532,47 @@ export class Embedded {
 		}
 	}
 
-	private recordStuck(runId: string, e: unknown): void {
+	/** Logs and observes a run that could not go on now. */
+	recordStuck(runId: string, e: unknown): void {
 		this.logger.warn('kairo: a run cannot go on', { run: runId, err: e });
 		this.observe({ kind: 'run.stuck', runId, error: String((e as Error)?.message ?? e) });
 	}
 
-	/** The process that ran l's step stopped: its outcome is unknown. */
-	private recover(l: LeaseRow): Promise<boolean> {
+	/**
+	 * The process that had l's step stopped. A real step whose intent was
+	 * recorded may have acted: its outcome is unknown. One without its
+	 * intent was still waiting to pass its limits and never acted (ADR
+	 * 0085): the core's recovery dispatches it again, once no step of its
+	 * run is still out elsewhere (it recovers the whole run).
+	 */
+	private async recover(l: LeaseRow): Promise<boolean> {
+		const row = await this.store.get(l.run);
+		if (row) {
+			const ins = this.core.inspect(row.state);
+			if (ins.dispatched?.includes(l.act) && !ins.intents?.includes(l.act)) {
+				const { leases } = await this.store.recoverable(l.run, this.now());
+				const lost = new Set(leases.filter((x) => x.act !== 0).map((x) => x.act));
+				if (!(ins.dispatched ?? []).every((a) => lost.has(a))) return false; // another step of the run is still out: later
+				// Steps of the run that may have acted are settled as unknown
+				// first (their leases end with it); then the rest go again.
+				for (const a of ins.intents ?? []) {
+					const x = leases.find((y) => y.act === a);
+					if (x) await this.unknownOutcome(x);
+				}
+				// Still never acted: another recovery (this process's replay, or
+				// another process) may have dispatched it again meanwhile, its
+				// intent recorded; that one is not recovered twice.
+				return this.advance(l.run, async () => (await this.processReported(l.run, [{ kind: 'recover', at: this.now() }], undefined, [], (r) => {
+					if (!r) return false;
+					const now = this.core.inspect(r.state);
+					return !!now.dispatched?.includes(l.act) && !now.intents?.includes(l.act);
+				})).existing);
+			}
+		}
+		return this.unknownOutcome(l);
+	}
+
+	private unknownOutcome(l: LeaseRow): Promise<boolean> {
 		return this.advance(l.run, () => this.process(l.run, [{ kind: 'step_err', at: this.now(), act: l.act, attempt: l.attempt, unknown: true, retryable: true,
 			error: 'the process running the step stopped', error_type: 'process_lost' }]));
 	}
@@ -510,7 +609,35 @@ export class Embedded {
 		this.renew();
 		while (this.busy.size > 0) await Promise.allSettled([...this.busy]);
 		await this.unlisten?.();
+		await this.live?.close();
 		await this.store.close();
+	}
+
+	/** This process's liveness mark (ADR 0086), if the store has one. */
+	private live: Liveness | undefined;
+	/** Told when this process lost its mark: it must stop (ADR 0086). */
+	onLost?: () => void;
+
+	/**
+	 * Takes up the leases of owners whose mark is provably gone, without
+	 * waiting for them to expire (ADR 0086): whether there were any. A
+	 * process that lost its own mark is told to stop (onLost).
+	 */
+	async checkOwners(): Promise<boolean> {
+		const live = this.live;
+		if (!live || this.closed || !this.store.leaseOwners) return false;
+		if (live.lost()) {
+			this.onLost?.();
+			return false;
+		}
+		let took = false;
+		for (const o of await this.store.leaseOwners(this.now())) {
+			if (o === this.owner || !(await live.gone(o))) continue;
+			await this.store.expireLeases(o, this.now());
+			took = true;
+		}
+		if (live.lost()) this.onLost?.();
+		return took;
 	}
 
 	/** Renews this process's leases while it runs steps; one timer for all of them. */
@@ -539,16 +666,62 @@ export class Embedded {
 		return (await this.processReported(runId, events, start, sharedRates)).existing;
 	}
 
+	/**
+	 * Set by the runtime's host (the SDK's Kairo): whether a real step being
+	 * dispatched passes its limits at once, its slots then taken for it.
+	 * Its intent is recorded with its dispatch only then; one that is to
+	 * wait records it once it passes (recordIntent, ADR 0085). Without it,
+	 * every real step's intent goes with its dispatch.
+	 */
+	admitNow?: (runId: string, c: CoreCommand) => boolean;
+	/** Gives back what admitNow took for a step that is not carried out. */
+	unadmit?: (runId: string, c: CoreCommand) => void;
+
+	/**
+	 * Records the intent of a real step that passed its limits after it was
+	 * dispatched (ADR 0085): whether it was (not if the step is no longer
+	 * that attempt's, cancelled or taken up elsewhere).
+	 */
+	async recordIntent(runId: string, act: number, attempt: number): Promise<boolean> {
+		return (await this.processReported(runId, [{ kind: 'intent', at: this.now(), act, attempt }])).applied;
+	}
+
 	private async processReported(
 		runId: string,
 		events: CoreEvent[],
 		start?: RunStart & { plan: Compiled; at: number },
 		sharedRates: SharedRateSettlement[] = [],
+		when?: (row: RunRow | undefined) => boolean,
 	): Promise<{ existing: boolean; applied: boolean }> {
-		const out = await this.store.withRun(runId, (row) => {
+		// Steps admitted at once, in any try of the transaction below: given
+		// back unless carried out.
+		const admitted = new Map<string, CoreCommand>();
+		let out: Awaited<ReturnType<Embedded["transact"]>>;
+		try {
+			out = await this.transact(runId, events, start, sharedRates, admitted, when);
+		} catch (e) {
+			for (const c of admitted.values()) this.unadmit?.(runId, c);
+			throw e;
+		}
+		const carried = new Set(this.closed ? [] : out.commands.filter((c) => c.intent).map((c) => `${c.act}\0${c.attempt}`));
+		for (const [k, c] of admitted) if (!carried.has(k)) this.unadmit?.(runId, c);
+		return this.afterTransaction(runId, out);
+	}
+
+	private transact(
+		runId: string,
+		events: CoreEvent[],
+		start: (RunStart & { plan: Compiled; at: number }) | undefined,
+		sharedRates: SharedRateSettlement[],
+		admitted: Map<string, CoreCommand>,
+		when?: (row: RunRow | undefined) => boolean,
+	) {
+		return this.store.withRun(runId, (row) => {
 			// A step's outcome ends its lease, applied or not (a stale one).
 			const endLeases = events.filter((e) => OUTCOMES.has(e.kind) && e.act !== undefined).map((e) => e.act!);
 			if (row && start) return { events: [], result: { existing: true, applied: false, started: false, settled: false, commands: [] as CoreCommand[], row } };
+			// Applied only if the run is still as it was seen.
+			if (when && !when(row)) return { events: [], result: { existing: !!row, applied: false, started: false, settled: false, commands: [] as CoreCommand[], row } };
 			if (!row && !start)
 				return { events: [], endLeases, result: { existing: false, applied: false, started: false, settled: false, commands: [] as CoreCommand[], row: undefined } };
 			const plan = start ? start.plan : this.plan(row!.plan);
@@ -567,8 +740,16 @@ export class Embedded {
 				res = { status: r.status, output: r.output, error: r.error };
 				for (const c of r.commands) {
 					commands.push(c);
-					// A real step's intent, committed with what dispatched it.
-					if (c.kind === 'dispatch' && c.effect === 'real') apply({ kind: 'intent', at: ev.at, act: c.act, attempt: c.attempt });
+					// A real step's intent, committed with what dispatched it if
+					// it passes its limits at once; else once it does (ADR 0085).
+					if (c.kind === 'dispatch' && c.effect === 'real') {
+						const k = `${c.act}\0${c.attempt}`;
+						if (!this.admitNow || admitted.has(k) || this.admitNow(runId, c)) {
+							if (this.admitNow) admitted.set(k, c);
+							c.intent = true;
+							apply({ kind: 'intent', at: ev.at, act: c.act, attempt: c.attempt });
+						}
+					}
 				}
 			};
 			for (const ev of events) apply(ev);
@@ -625,6 +806,9 @@ export class Embedded {
 				result: { existing: false, applied: true, started: !row, settled, commands, row: next },
 			};
 		});
+	}
+
+	private afterTransaction(runId: string, out: Awaited<ReturnType<Embedded['transact']>>): { existing: boolean; applied: boolean } {
 		if (this.closed) return { existing: out.existing, applied: out.applied };
 		const row = out.row;
 		if (out.started && row) this.observe({ kind: 'run.started', runId, ...runAttrs(row) });

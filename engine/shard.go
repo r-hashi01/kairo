@@ -29,15 +29,23 @@ import (
 // to the dispatcher, and all of them answer by pushing a message back into
 // the inbox. There are no per-run goroutines and no locks around run state.
 type shard struct {
-	e     *Engine
-	id    int
-	inbox *mpsc.Queue[msg]
-	runs  map[string]*run
-	pins  map[string]*run // finished runs whose snapshot is being deleted
-	wheel *timerwheel.Wheel[timerRef]
-	timer *time.Timer
-	armed int64 // tick the OS timer is armed for, 0 if none
-	logs  [tierCount]*shardLog
+	afterStop []msg // messages that came after mStop (finishAfterStop)
+	e         *Engine
+	id        int
+	inbox     *mpsc.Queue[msg]
+	runs      map[string]*run
+	pins      map[string]*run // finished runs whose snapshot is being deleted
+	// abandoned: runs an operator abandoned (ADR 0094), whose records are
+	// kept: they say which generation the kept snapshot and blobs belong to.
+	abandoned []*run
+	// ownLog: runs restored from their own records only (recovered.ownLog).
+	// They stay in memory and are not checkpointed: a snapshot of theirs
+	// would overwrite the one an abandoned run left under the same key.
+	ownLog map[*run]bool
+	wheel  *timerwheel.Wheel[timerRef]
+	timer  *time.Timer
+	armed  int64 // tick the OS timer is armed for, 0 if none
+	logs   [tierCount]*shardLog
 	// doneLog holds finished-run markers (ADR 0027); nil if disabled.
 	doneLog *doneLog
 	cmds    []core.Command
@@ -48,8 +56,13 @@ type shard struct {
 	feedOut   []FeedEntry
 	feedBound [tierCount]uint64
 	feedWait  []*run
-	fired     []timerRef
-	now       int64
+	// Per tier: the last LSN of traces handed to the feed, and the LSN up
+	// to which the feed was told the log is durable (it delivers them only
+	// once they are).
+	feedLogged [tierCount]uint64
+	feedTold   [tierCount]uint64
+	fired      []timerRef
+	now        int64
 	// inputWaits: GetInput's replies for evicted runs being loaded for
 	// them (made on first use: no cost to runs nobody asks about).
 	inputWaits map[*run][]chan queryReply
@@ -82,17 +95,23 @@ type shardLog struct {
 	retired   uint64 // last Retire boundary handed to the committer
 	checkedAt uint64 // external growth (durable - own) at the last compaction check
 	own       uint64 // checkpoint records written by compaction itself
+	// stopped: the log failed and the lane stopped (ADR 0093); frozen is
+	// how many runs it held then. Read by Submit and Stats.
+	stopped atomic.Bool
+	frozen  atomic.Int64
+	stopCh  chan struct{} // closed when the lane stops: wakes starts waiting for admission
 }
 
 type heldKind uint8
 
 const (
-	hDispatch heldKind = iota
-	hDone
+	hDone heldKind = iota
 	hEvict
 	hCheckpoint // a checkpoint record became durable: advance the run's base
 	hStarted    // the start is durable: answer Submit
 	hCallback   // a callback decision is durable: answer its HTTP request
+	hAdmitted   // an admitted real step's intent is durable: hand it over (ADR 0085)
+	hCleanup    // a run's cleanup record is durable: delete its snapshot and blobs (ADR 0090)
 )
 
 type held struct {
@@ -102,10 +121,12 @@ type held struct {
 	task    *task.Task
 	snapLSN uint64 // hCheckpoint
 	reply   chan error
+	after   func() // hCleanup: deletes the run's snapshot and blobs (I/O)
 }
 
 type run struct {
 	id            string
+	gen           runGen // ADR 0092; zero for a legacy run
 	parent        string
 	workflow      string
 	meta          json.RawMessage
@@ -135,7 +156,13 @@ type run struct {
 	postSnap    uint64 // first own record after cpLSN, 0 if none yet
 	pendSnap    uint64 // LSN of a snapshot being written, not yet checkpointed
 	pendFirst   uint64 // first own record after pendSnap
-	finishJob   func() // finished while a snapshot write was in flight: run after it
+	finishJob   func() // finished while a snapshot write or result blobs were in flight: run after them
+	queued      *run   // another finished generation of this id, pinned behind this one (pin)
+	afterPin    func() // its cleanup, waiting for the generation ahead of it
+	afterNotify func() // its cleanup, waiting for its output to be inlined (issue 159)
+	notifying   bool   // its output, which refers to blobs, is being inlined for its waiters
+	notifyErr   bool   // inlining it failed: its blobs are kept
+	storing     int    // results whose large parts are being stored (storeResult)
 	afterFeed   func() // waits for the feed's acknowledgements (ADR 0034)
 	feedLSN     uint64 // LSN of the run's last event that produced traces
 	started     bool   // the start is durable (Submit answered)
@@ -143,6 +170,7 @@ type run struct {
 	compactCP   bool        // the snapshot in flight was requested by compaction
 	starts      []*startReq // runs reusing this id, started once the snapshot is deleted
 	holds       int
+	admReleased bool // its shared admission slot was given back (releaseAdmission)
 	done        bool
 	status      core.RunStatus
 	reviews     []Review    // steps needing review (kept outside the state so an evicted run can report them)
@@ -172,6 +200,7 @@ type timerRef struct {
 
 type startReq struct {
 	runID         string
+	gen           runGen // drawn by Submit: a new run's generation (ADR 0092)
 	generated     bool
 	parent        string
 	workflow      string
@@ -197,6 +226,7 @@ type startReply struct {
 	existing  bool
 	collision bool
 	err       error
+	proceed   bool // mLaneStart: not the stopped lane's to answer; start as usual
 }
 
 type attachReply struct {
@@ -225,6 +255,12 @@ const (
 	mDetach
 	mChildDone
 	mQueryChildren
+	mQueryGen     // a run's generation (ADR 0092)
+	mStored       // a result's large parts are stored (storeResult)
+	mCleanup      // a finished run's cleanup may start: log its cleanup record (ADR 0090)
+	mNotified     // a finished run's output was inlined and its waiters woken (issue 159)
+	mQueryStoring // how many results of a run are being stored (tests)
+	mLaneStart    // a start on a stopped lane (ADR 0093)
 	mGuardedEvent
 	mList
 	mQueryQuiescent
@@ -236,6 +272,7 @@ const (
 	mDriveRelease
 	mCallback
 	mApplySignal
+	mAdmitted // the dispatcher admitted a real step held for its intent (ADR 0085)
 )
 
 type listItem struct {
@@ -245,9 +282,13 @@ type listItem struct {
 }
 
 type msg struct {
-	kind          msgKind
-	runID         string
-	ev            core.Event
+	kind  msgKind
+	runID string
+	ev    core.Event
+	// fromTask: ev is the result of a task sent for generation gen of the
+	// run (ADR 0092). It applies to that generation only.
+	fromTask      bool
+	gen           runGen
 	start         *startReq
 	tier          Tier
 	lsn           uint64
@@ -258,6 +299,9 @@ type msg struct {
 	child         string
 	attachReply   chan attachReply
 	childrenReply chan []string
+	genReply      chan runGen
+	intReply      chan int
+	startReply    chan startReply
 	errReply      chan error
 	appliedReply  chan signalDecision
 	listFilter    ListFilter
@@ -273,6 +317,8 @@ type msg struct {
 	feedReply chan [tierCount]uint64
 	// mKept: the marker to add once the output is kept (ADR 0050)
 	after func()
+	// mAdmitted
+	task *task.Task
 }
 
 type queryReply struct {
@@ -299,7 +345,7 @@ func newShard(e *Engine, id int, sinks [tierCount]wal.Sink, done wal.Sink) *shar
 			continue
 		}
 		t := t
-		l := &shardLog{tier: t, sink: sinks[t]}
+		l := &shardLog{tier: t, sink: sinks[t], stopCh: make(chan struct{})}
 		l.committer = wal.NewCommitter(sinks[t], func(lsn uint64, err error) {
 			s.inbox.Push(msg{kind: mAck, tier: t, lsn: lsn, err: err})
 		})
@@ -340,6 +386,8 @@ func (s *shard) loop() {
 		for i := range batch {
 			if batch[i].kind == mStop {
 				s.flush()
+				// What came after the stop is kept for finishAfterStop.
+				s.afterStop = append(s.afterStop[:0], batch[i+1:]...)
 				return
 			}
 			s.handle(&batch[i])
@@ -399,6 +447,11 @@ func (s *shard) handle(m *msg) {
 			m.attachReply <- attachReply{err: ErrParentUnavailable}
 			return
 		}
+		if s.laneRefuses(r) {
+			// Its lane stopped: no new work on its behalf (ADR 0093).
+			m.attachReply <- attachReply{err: errLaneRefused}
+			return
+		}
 		cs := s.children[m.runID]
 		if cs == nil {
 			cs = map[string]bool{}
@@ -423,6 +476,20 @@ func (s *shard) handle(m *msg) {
 			}
 		}
 		s.driveReady(m.runID)
+	case mLaneStart:
+		s.laneStart(m)
+	case mQueryStoring:
+		n := 0
+		if r := s.runs[m.runID]; r != nil {
+			n = r.storing
+		}
+		m.intReply <- n
+	case mQueryGen:
+		var g runGen
+		if r := s.runs[m.runID]; r != nil {
+			g = r.gen
+		}
+		m.genReply <- g
 	case mQueryChildren:
 		var ids []string
 		for id := range s.children[m.runID] {
@@ -434,6 +501,10 @@ func (s *shard) handle(m *msg) {
 		r := s.runs[m.runID]
 		if r == nil || r.done {
 			m.errReply <- ErrUnknownRun
+			return
+		}
+		if s.laneRefuses(r) {
+			m.errReply <- errLaneRefused
 			return
 		}
 		for _, done := range s.children[m.runID] {
@@ -498,7 +569,7 @@ func (s *shard) handle(m *msg) {
 		out := make([]DriveCandidate, 0, len(s.drives))
 		for id, d := range s.drives {
 			r := s.runs[id]
-			if r == nil || r.done || r.unreached {
+			if r == nil || r.done || r.unreached || s.laneRefuses(r) {
 				continue
 			}
 			if d.token != "" && d.until <= s.now {
@@ -514,6 +585,11 @@ func (s *shard) handle(m *msg) {
 		if d != nil && d.token != "" && d.until <= s.now {
 			d.token, d.owner, d.until = "", "", 0
 			d.ready++
+		}
+		if r != nil && !r.done && s.laneRefuses(r) {
+			// Asked for by its id: say why it cannot be claimed (ADR 0093).
+			m.driveReply <- driveReply{err: errLaneRefused}
+			return
 		}
 		if r == nil || r.done || r.unreached || d == nil || d.token != "" || d.ready <= d.seen {
 			m.driveReply <- driveReply{}
@@ -549,22 +625,50 @@ func (s *shard) handle(m *msg) {
 		if r == nil || r.done {
 			return
 		}
+		if m.fromTask && m.gen != r.gen {
+			// A result sent for an earlier run with this id: not this
+			// run's, whatever its step and attempt (ADR 0092).
+			log.Printf("kairo: run %s: dropping a result for generation %s (the run is %s)", r.id, m.gen, r.gen)
+			return
+		}
+		if m.fromTask && s.e.hasLargeParts(m.ev) {
+			s.storeResult(r, m.task, m.ev, nil)
+			return
+		}
 		s.event(r, m.ev)
 	case mCallback:
 		r := s.runs[m.runID]
+		if r != nil && m.gen != r.gen {
+			// A callback for another run with this id (ADR 0092).
+			m.errReply <- ErrUnknownRun
+			return
+		}
+		if r != nil && s.laneRefuses(r) {
+			// A callback may repeat one recorded before the failure (ADR
+			// 0070): not "not accepted" (ADR 0093).
+			m.errReply <- errLaneUnknown
+			return
+		}
 		if r == nil {
-			if s.e.Finished(m.runID) {
-				m.errReply <- nil
-			} else if _, ok := s.e.marker(m.runID); ok {
-				m.errReply <- nil
-			} else {
-				m.errReply <- ErrUnknownRun
-			}
+			// Finished: a retry of this run's callback is accepted again,
+			// another run's is not (ADR 0070, ADR 0092).
+			m.errReply <- s.e.finishedAs(m.runID, m.gen)
+			return
+		}
+		if s.e.hasLargeParts(m.ev) {
+			s.storeResult(r, m.task, m.ev, m.errReply)
 			return
 		}
 		s.eventReply(r, m.ev, m.errReply, nil, true)
 	case mApplySignal:
 		r := s.runs[m.runID]
+		if r != nil && s.laneRefuses(r) {
+			// A signal carries its id: it may repeat one recorded before
+			// the failure, so not "not accepted" (ADR 0093, ADR 0071).
+			m.appliedReply <- signalDecision{}
+			m.errReply <- errLaneUnknown
+			return
+		}
 		if r == nil {
 			m.appliedReply <- signalDecision{}
 			m.errReply <- nil
@@ -612,12 +716,27 @@ func (s *shard) handle(m *msg) {
 		m.feedReply <- at
 	case mLoaded:
 		s.loaded(m.run, m.data, m.err)
+	case mStored:
+		s.stored(m)
+	case mCleanup:
+		s.cleanupRun(m.run, m.after)
+	case mNotified:
+		r := m.run
+		r.notifying = false
+		if m.err != nil {
+			r.notifyErr = true
+			log.Printf("kairo: shard %d: run %s: %v (its blobs and records are kept)", s.id, r.id, m.err)
+		}
+		if f := r.afterNotify; f != nil {
+			r.afterNotify = nil
+			f()
+		}
 	case mSnapStored:
 		r := m.run
 		r.writing = false
 		if r.done {
 			// Deleting only now orders the delete after the write.
-			if r.finishJob != nil {
+			if r.finishJob != nil && r.storing == 0 {
 				s.e.doIO(r.finishJob)
 				r.finishJob = nil
 			}
@@ -640,6 +759,8 @@ func (s *shard) handle(m *msg) {
 		}
 		// Evicted again with newer state while the write was in progress.
 		s.writeSnapshot(r)
+	case mAdmitted:
+		s.admitted(m.task)
 	case mSnapDeleted:
 		r := m.run
 		if m.err != nil {
@@ -647,7 +768,17 @@ func (s *shard) handle(m *msg) {
 			return
 		}
 		if s.pins[r.id] == r {
-			delete(s.pins, r.id)
+			if q := r.queued; q != nil {
+				// The next generation's cleanup may go now. New runs with
+				// this id wait for it in turn (startRun sees its pin).
+				s.pins[r.id] = q
+				if f := q.afterPin; f != nil {
+					q.afterPin = nil
+					f()
+				}
+			} else {
+				delete(s.pins, r.id)
+			}
 		}
 		// A new run reusing this id waited for the old snapshot to go, so
 		// that delete cannot remove the new run's snapshot.
@@ -702,7 +833,7 @@ func (s *shard) answerInputs(r *run) {
 
 func (s *shard) info(r *run) RunInfo {
 	ri := RunInfo{RunID: r.id, Parent: r.parent, Workflow: r.workflow, Meta: r.meta, Plan: r.plan.Name, Tenant: r.tenant, Tier: r.tier,
-		Status: r.status.String(), Evicted: r.st == nil, Reviews: r.reviews, Waits: r.waits, creationOrder: r.creationOrder}
+		Status: r.status.String(), Evicted: r.st == nil, Reviews: r.reviews, Waits: r.waits, creationOrder: r.creationOrder, gen: r.gen, Generation: r.genString()}
 	ri.CreatedAt, ri.UpdatedAt = r.created, r.updated
 	if st := r.st; st != nil {
 		ri.Output, ri.Error, ri.Exceptions = st.Output, st.Error, int(st.Exceptions)
@@ -811,6 +942,12 @@ func (s *shard) startRun(sr *startReq) {
 		}
 		// The id is an idempotency key: answer for the existing run.
 		s.e.adm.Release(sr.tenant)
+		if !r.started && s.laneRefuses(r) {
+			// Its start may or may not be durable, and nobody will tell any
+			// more: its lane stopped (ADR 0093).
+			sr.reply <- startReply{err: errLaneUnknown}
+			return
+		}
 		if r.unreached {
 			r.unreached = false
 			s.event(r, core.Event{Kind: core.EvRecover})
@@ -834,6 +971,10 @@ func (s *shard) startRun(sr *startReq) {
 			return
 		}
 	}
+	if l := s.logs[sr.tier]; l != nil && l.stopped.Load() {
+		s.refuseStart(sr) // its lane stopped: nothing would be recorded (ADR 0093)
+		return
+	}
 	if old := s.pins[sr.runID]; old != nil {
 		if sr.generated {
 			s.e.starts.Drop(sr.startTicket)
@@ -841,10 +982,14 @@ func (s *shard) startRun(sr *startReq) {
 			sr.reply <- startReply{collision: true}
 			return
 		}
+		if s.cleanupStops(old) {
+			s.refuseStart(sr) // the cleanup it would wait for does not end
+			return
+		}
 		old.starts = append(old.starts, sr)
 		return
 	}
-	r := &run{id: sr.runID, parent: sr.parent, workflow: sr.workflow, meta: sr.meta, creationOrder: sr.creationOrder, plan: sr.plan, tenant: sr.tenant, tier: sr.tier, keep: sr.keep, startTicket: sr.startTicket,
+	r := &run{id: sr.runID, gen: sr.gen, parent: sr.parent, workflow: sr.workflow, meta: sr.meta, creationOrder: sr.creationOrder, plan: sr.plan, tenant: sr.tenant, tier: sr.tier, keep: sr.keep, startTicket: sr.startTicket,
 		st: core.NewState(sr.runID), timers: map[uint32]timerwheel.Handle{}}
 	s.forgetMarker(r.id) // an expired marker of an earlier run with this id
 	s.forgetTree(r.id)
@@ -891,7 +1036,7 @@ func (s *shard) startRun(sr *startReq) {
 }
 
 func (s *shard) meta(r *run) *startMeta {
-	return &startMeta{RunID: r.id, Parent: r.parent, Plan: r.plan.Name, PlanHash: r.plan.Hash, Tenant: r.tenant, Workflow: r.workflow,
+	return &startMeta{RunID: r.id, Gen: r.gen, Parent: r.parent, Plan: r.plan.Name, PlanHash: r.plan.Hash, Tenant: r.tenant, Workflow: r.workflow,
 		Meta: r.meta, CreationOrder: r.creationOrder, Created: r.created, Updated: r.updated, Tier: r.tier, Keep: r.keep}
 }
 
@@ -908,6 +1053,18 @@ func (s *shard) event(r *run, ev core.Event) {
 }
 
 func (s *shard) eventReply(r *run, ev core.Event, reply chan error, applied chan signalDecision, record bool) {
+	if s.laneRefuses(r) {
+		// Its lane stopped: nothing more is applied or recorded (ADR 0093).
+		// Whoever waits for an answer sent a keyed request (a signal with
+		// its id, a callback), which may repeat a recorded one: unknown.
+		if applied != nil {
+			applied <- signalDecision{}
+		}
+		if reply != nil {
+			reply <- errLaneUnknown
+		}
+		return
+	}
 	if r.done {
 		if applied != nil {
 			applied <- signalDecision{}
@@ -979,6 +1136,12 @@ func (s *shard) ackEvent(r *run, reply chan error) {
 	if reply == nil {
 		return
 	}
+	if s.laneRefuses(r) {
+		// Its lane stopped: whether its end is durable will not be known
+		// before a restart (ADR 0093). Not held where nothing is released.
+		reply <- errLaneUnknown
+		return
+	}
 	if l := s.logFor(r); l != nil {
 		s.holdAt(l, held{lsn: r.lastLSN, kind: hCallback, run: r, reply: reply})
 		return
@@ -1034,7 +1197,7 @@ func (s *shard) dispatch(r *run, c *core.Command) {
 	t := &task.Task{
 		RunID: r.id, StepID: c.StepID, Act: c.Act, Attempt: c.Attempt, IdemKey: c.IdemKey,
 		Action: n.Spec.Action, Destination: c.Destination, Tenant: r.tenant,
-		Effect: n.Spec.Effect, Input: c.Input, Params: n.Params, Deadline: c.At,
+		Effect: n.Spec.Effect, Input: c.Input, Params: n.Params, Deadline: c.At, Gen: r.gen,
 	}
 	t.EstTokens = s.e.cfg.EstimateTokens(t)
 	t.EstWeight = t.EstTokens
@@ -1048,14 +1211,43 @@ func (s *shard) dispatch(r *run, c *core.Command) {
 		s.e.disp.Submit(t)
 		return
 	}
-	// Real: record the intent, and release the command only once the log is
-	// durable up to the intent, which also covers every transition before it.
-	ev := core.Event{Kind: core.EvIntent, At: s.now, Act: c.Act, Attempt: c.Attempt}
+	// Real: its intent is recorded once the dispatcher admits it, not while
+	// it waits there (ADR 0085): a step that waited and never ran is then no
+	// outcome unknown after a crash. It goes to its worker only once the log
+	// is durable up to the intent, which covers every transition before it
+	// (admitted).
+	t.HoldForIntent = true
+	s.e.disp.Submit(t)
+}
+
+// admitted records the intent of real step t, which the dispatcher admitted
+// and holds, its credit taken; t goes to its worker once the intent is
+// durable (ADR 0085). One aborted meanwhile gives its credit back.
+func (s *shard) admitted(t *task.Task) {
+	r := s.runs[t.RunID]
+	if r == nil || r.done || r.st == nil || runGen(t.Gen) != r.gen || !core.Dispatched(r.st, t.Act, t.Attempt) {
+		s.e.disp.Finish(t, sched.Outcome{})
+		return
+	}
+	l := s.logFor(r)
+	if l == nil {
+		s.e.disp.Deliver(t)
+		return
+	}
+	if l.failed != nil {
+		// The log can no longer be made durable: the step cannot go on, and
+		// waiting here would hold its credit from other shards' work. It
+		// stays dispatched; a restart recovers it (it has no intent).
+		s.e.disp.Finish(t, sched.Outcome{})
+		return
+	}
+	ev := core.Event{Kind: core.EvIntent, At: s.now, Act: t.Act, Attempt: t.Attempt}
 	if _, err := core.Apply(r.plan, r.st, &ev, nil); err != nil {
+		s.e.disp.Finish(t, sched.Outcome{})
 		return
 	}
 	s.record(r, &ev)
-	s.hold(l, r, hDispatch, t)
+	s.hold(l, r, hAdmitted, t)
 }
 
 func (s *shard) hold(l *shardLog, r *run, k heldKind, t *task.Task) {
@@ -1081,13 +1273,30 @@ func (s *shard) ack(t Tier, lsn uint64, err error) {
 		if l.failed == nil {
 			s.failedLogs.Add(1)
 		}
+		first := l.failed == nil
 		l.failed = err
+		s.e.checkFenced(err)
 		s.e.starts.FailRound(sched.StartKey{Shard: s.id, Tier: int(t)}, lsn)
 		log.Printf("kairo: shard %d: %s log write failed: %v", s.id, t, err)
+		s.dropAdmitted(l)
+		if first && !errors.Is(err, wal.ErrFenced) {
+			// Taken over: the whole engine stops instead (ADR 0091).
+			s.stopLane(t, l)
+			log.Printf("kairo: shard %d: the %s lane stopped with %d runs; it resumes when the engine restarts (ADR 0093)", s.id, t, l.frozen.Load())
+		}
+		return
+	}
+	if l.failed != nil {
+		// A write after the failure cannot make what came before it
+		// durable (the committer writes nothing more once a log fails):
+		// what is held stays held.
 		return
 	}
 	if lsn > l.durable {
 		l.durable = lsn
+	}
+	if s.e.feed != nil && t >= TierFile && l.failed == nil {
+		s.feedDurable(t, l.durable)
 	}
 	i := 0
 	var starts []*sched.StartTicket
@@ -1116,13 +1325,34 @@ func (s *shard) ack(t Tier, lsn uint64, err error) {
 	s.maybeCompact(l)
 }
 
+// dropAdmitted gives back the credit of the real steps held on failed log l
+// for their intent (ADR 0085), as admitted does for one admitted after the
+// failure: their intent will never be durable, so they are never handed
+// over, and their workers serve other shards meanwhile. The steps stay
+// dispatched; a restart recovers them. Whatever else is held stays held.
+func (s *shard) dropAdmitted(l *shardLog) {
+	kept := l.held[:0]
+	for _, h := range l.held {
+		if h.kind != hAdmitted {
+			kept = append(kept, h)
+			continue
+		}
+		h.run.holds--
+		s.e.disp.Finish(h.task, sched.Outcome{})
+	}
+	clear(l.held[len(kept):])
+	l.held = kept
+}
+
 func (s *shard) release(h held) {
 	switch h.kind {
-	case hDispatch:
+	case hAdmitted:
 		// Not if the step was aborted while its intent was becoming durable
 		// (a failed map element, a timeout, ADR 0032).
 		if r := h.run; !r.done && r.st != nil && core.Dispatched(r.st, h.task.Act, h.task.Attempt) {
-			s.e.disp.Submit(h.task)
+			s.e.disp.Deliver(h.task)
+		} else {
+			s.e.disp.Finish(h.task, sched.Outcome{})
 		}
 	case hDone:
 		s.finish(h.run)
@@ -1137,6 +1367,8 @@ func (s *shard) release(h held) {
 		r.startWait = nil
 	case hCallback:
 		h.reply <- nil
+	case hCleanup:
+		s.e.doIO(h.after)
 	case hCheckpoint:
 		r, snap := h.run, h.snapLSN
 		if r.done || snap < r.cpLSN {
@@ -1159,6 +1391,34 @@ func (s *shard) release(h held) {
 const compactStale = 4
 
 // pin is the lowest LSN r still needs (ADR 0016).
+// pin keeps the records of finished run r until its snapshot and blobs are
+// gone. Two generations of an id are cleaned up one after the other: after
+// a restart, one may still wait for its cleanup when another finishes (both
+// were left without a cleanup record, ADR 0090). The later one stays pinned
+// behind the first, and its cleanup starts once the first is done. The
+// order is only the order recovery read them in: it says nothing about
+// which generation is older (ADR 0092), and nothing may read it so.
+func (s *shard) pin(r *run) {
+	p := s.pins[r.id]
+	if p == nil {
+		s.pins[r.id] = r
+		return
+	}
+	for p.queued != nil {
+		p = p.queued
+	}
+	p.queued = r
+}
+
+// genString is r's generation as RunInfo.Generation and FeedEntry say it.
+// It is made when asked, not kept: every run would pay for it (ADR 0041).
+func (r *run) genString() string {
+	if r.gen.legacy() {
+		return ""
+	}
+	return r.gen.String()
+}
+
 func (r *run) pin() uint64 {
 	if r.cpRec == 0 {
 		return r.startLSN
@@ -1231,11 +1491,18 @@ func (s *shard) maybeCompact(l *shardLog) {
 			s.checkpointRecord(r, r.cpLSN, true) // evicted: log the checkpoint again, further ahead
 		}
 	}
+	for _, r := range s.abandoned {
+		if r.tier == l.tier {
+			bound = min(bound, r.pin())
+		}
+	}
 	// Finished runs whose snapshot is still being deleted keep their
 	// records, so a crash before the delete cannot resurrect them.
 	for _, r := range s.pins {
-		if r.tier == l.tier {
-			bound = min(bound, r.pin())
+		for ; r != nil; r = r.queued {
+			if r.tier == l.tier {
+				bound = min(bound, r.pin())
+			}
 		}
 	}
 	if bound > l.retired {
@@ -1248,13 +1515,13 @@ func (s *shard) maybeCompact(l *shardLog) {
 // so its old records can be retired. Only durable state is snapshotted.
 func (s *shard) checkpointLive(r *run) {
 	l := s.logFor(r)
-	if r.tier < TierFile || r.st == nil || r.writing || l == nil || l.durable < r.lastLSN || !s.feedOK(r) {
+	if r.tier < TierFile || r.st == nil || r.writing || l == nil || l.durable < r.lastLSN || !s.feedOK(r) || s.ownLog[r] {
 		return
 	}
 	r.writing, r.compactCP = true, true
 	data, lsn := s.startSnapshot(r), r.lastLSN
 	s.e.doIO(func() {
-		err := s.e.snaps.Put("snap/"+r.id, data)
+		err := s.e.snaps.Put(snapKey(r.id, r.gen), data)
 		s.inbox.Push(msg{kind: mSnapStored, run: r, lsn: lsn, err: err})
 	})
 }
@@ -1282,6 +1549,7 @@ func (s *shard) finish(r *run) {
 		s.forgetTree(r.id)
 	}
 	delete(s.runs, r.id)
+	delete(s.ownLog, r)
 	if _, ok := s.drives[r.id]; ok {
 		delete(s.drives, r.id)
 		s.e.notifyDrive()
@@ -1296,7 +1564,7 @@ func (s *shard) finish(r *run) {
 	}
 	s.inMemory.Add(-1)
 	s.e.obs.Emit(obs.Record{At: s.now, Type: "run.done", RunID: r.id, Tenant: r.tenant, Data: r.st.Output, Err: r.st.Error})
-	s.e.adm.Release(r.tenant)
+	s.releaseAdmission(r)
 
 	// The run's blobs are deleted now (ADR 0024). If its output refers to
 	// blobs, it is inlined first, and waiters are told only after that, so
@@ -1307,52 +1575,88 @@ func (s *shard) finish(r *run) {
 	} else {
 		s.e.finish(ri)
 	}
-	id, tier := r.id, r.tier
-	job := func() {
+	id, gen, tier := r.id, r.gen, r.tier
+	// notify inlines an output that refers to blobs and wakes the waiters.
+	// It inlines into its own copy: the loop goes on reading ri.
+	notify := func() error {
+		if !inline {
+			return nil
+		}
+		ri := ri
 		var err error
-		if inline {
-			if out, resolveErr := s.e.ResolveInput(ri.Output); resolveErr == nil {
-				ri.Output = out
-			} else {
-				err = fmt.Errorf("inlining output: %w", resolveErr)
-			}
+		if out, resolveErr := s.e.ResolveInput(ri.Output); resolveErr == nil {
+			ri.Output = out
+		} else {
+			err = fmt.Errorf("inlining output: %w", resolveErr)
+		}
+		// Waiters are woken either way (issue #96). If inlining
+		// failed, they get the reference: its blobs are not deleted.
+		s.e.finish(ri)
+		return err
+	}
+	if tier < TierFile {
+		job := func() {
+			err := notify()
 			if err == nil {
-				s.e.finish(ri)
+				err = s.e.deleteBlobs(id, gen)
 			}
-		}
-		if err == nil {
-			err = s.e.deleteBlobs(id)
-			if tier >= TierFile {
-				err = errors.Join(err, s.e.snaps.Delete("snap/"+id))
-			}
-		}
-		if tier < TierFile {
 			if err != nil {
 				log.Printf("kairo: run %s: deleting blobs: %v", id, err)
 			}
+		}
+		if r.storing > 0 {
+			r.finishJob = job // after the results being stored (storeResult)
+			s.e.cleanupStarts(id, true)
 			return
 		}
-		s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
-	}
-	if tier < TierFile {
+		s.e.cleanupStarts(id, false)
 		s.e.doIO(job)
 		return
 	}
+	// Its end is durable: waiters are woken now, as they are above for an
+	// output that refers to no blob. They do not wait for what the cleanup
+	// waits for: the marker, the kept output, the feed and the cleanup
+	// record (issue 159). The cleanup waits for the inlining instead, so
+	// the blobs it reads are still there.
+	if inline {
+		r.notifying = true
+		s.e.doIO(func() {
+			s.inbox.Push(msg{kind: mNotified, run: r, err: notify()})
+		})
+	}
+	// Its snapshot and blobs go only after its cleanup record is durable
+	// (ADR 0090).
+	del := func() {
+		err := errors.Join(s.e.deleteBlobs(id, gen), s.e.deleteSnap(id, gen))
+		s.inbox.Push(msg{kind: mSnapDeleted, run: r, err: err})
+	}
+	job := func() { s.inbox.Push(msg{kind: mCleanup, run: r, after: del}) }
 	// Keep the run's records until its snapshot and blobs are gone, so a
 	// crash in between cannot resurrect it (ADR 0016).
-	s.pins[r.id] = r
+	s.pin(r)
 	var start func()
 	start = func() {
+		if s.pins[r.id] != r {
+			r.afterPin = start // after the generation ahead of it (pin)
+			return
+		}
 		if !s.feedOK(r) {
 			// The records must stay until the feed has its traces (ADR 0034).
 			s.waitFeed(r, start)
 			return
 		}
-		if r.writing {
-			r.finishJob = job // after the in-flight snapshot write
+		if r.notifying {
+			r.afterNotify = start // after its output is inlined
 			return
 		}
-		s.e.doIO(job)
+		if r.notifyErr {
+			return // its waiters hold references to its blobs: they stay, and so do its records
+		}
+		if r.writing || r.storing > 0 {
+			r.finishJob = job // after the in-flight snapshot write and results being stored
+			return
+		}
+		s.cleanupRun(r, del)
 	}
 	if s.doneLog == nil {
 		start()
@@ -1369,13 +1673,13 @@ func (s *shard) finish(r *run) {
 	// between leaves the run's records: recovery finishes it again.
 	// Its generation: the log position of the event that finished it,
 	// which recovery finds again if it has to keep the output itself.
-	out, status, gen := ri.Output, ri.Status, r.lastLSN
+	out, status, lsn := ri.Output, ri.Status, r.lastLSN
 	s.e.doIO(func() {
-		err := s.e.keepOutput(id, gen, out)
+		err := s.e.keepOutput(id, gen, lsn, out)
 		if err != nil {
 			log.Printf("kairo: run %s: keeping its output: %v", id, err)
 		}
-		s.inbox.Push(msg{kind: mKept, runID: id, run: r, data: []byte(status), lsn: gen, err: err, after: start})
+		s.inbox.Push(msg{kind: mKept, runID: id, run: r, data: []byte(status), lsn: lsn, err: err, after: start})
 	})
 }
 
@@ -1387,7 +1691,7 @@ func (s *shard) forgetTree(id string) {
 // maybeEvict snapshots a run that is only waiting (timers far away,
 // signals, operator review) and drops its state from memory.
 func (s *shard) maybeEvict(r *run) {
-	if r.st == nil || r.done || s.e.cfg.EvictAfter < 0 || !r.st.Quiescent() || r.holds > 0 {
+	if r.st == nil || r.done || s.e.cfg.EvictAfter < 0 || !r.st.Quiescent() || r.holds > 0 || s.ownLog[r] {
 		return
 	}
 	next := int64(-1)
@@ -1425,7 +1729,7 @@ func (s *shard) writeSnapshot(r *run) {
 	r.writing = true
 	data, lsn := r.snap, r.lastLSN
 	s.e.doIO(func() {
-		err := s.e.snaps.Put("snap/"+r.id, data)
+		err := s.e.snaps.Put(snapKey(r.id, r.gen), data)
 		s.inbox.Push(msg{kind: mSnapStored, run: r, lsn: lsn, err: err})
 	})
 }
@@ -1439,9 +1743,9 @@ func (s *shard) load(r *run) {
 		return
 	}
 	r.loading = true
-	id := r.id
+	key := snapKey(r.id, r.gen)
 	s.e.doIO(func() {
-		data, err := s.e.snaps.Get("snap/" + id)
+		data, err := s.e.snaps.Get(key)
 		s.inbox.Push(msg{kind: mLoaded, run: r, data: data, err: err})
 	})
 }

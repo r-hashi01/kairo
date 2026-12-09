@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/r-hashi01/kairo/blob"
 	"github.com/r-hashi01/kairo/core"
 	"github.com/r-hashi01/kairo/ir"
 	opmetrics "github.com/r-hashi01/kairo/metrics"
@@ -533,6 +536,90 @@ func TestRecoveryRealStepNeedsReview(t *testing.T) {
 	}
 }
 
+// Real steps that wait in the dispatcher (here for the one executor slot)
+// have no intent yet: after a crash only the step that was running is left
+// for review; the ones that waited run once each (ADR 0085, issue #114).
+func TestRecoveryWaitingRealStepsRunAgain(t *testing.T) {
+	dir := t.TempDir()
+	plan := `{"name":"one","root":{"kind":"step","id":"send","action":"send"}}`
+	block := make(chan struct{})
+	var mu sync.Mutex
+	sent := map[string]int{}
+	hang := ExecutorFunc(func(ctx context.Context, t *task.Task, _ func([]byte)) task.Result {
+		mu.Lock()
+		sent[t.RunID]++
+		mu.Unlock()
+		select {
+		case <-block:
+		case <-ctx.Done():
+		}
+		return task.Result{Unknown: true, Err: "shutdown"}
+	})
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(sent)
+	}
+	e1 := newEngine(t, Config{Shards: 1, DataDir: dir, NoSync: true})
+	mustPlan(t, e1, plan)
+	e1.RegisterExecutor([]string{"send"}, 1, hang)
+	e1.Start()
+	var ids []string
+	for range 5 {
+		id, err := submit(e1, SubmitRequest{Plan: "one", Tenant: "t"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	waitFor(t, func() bool { return count() == 1 }) // one runs; four wait for the slot
+	// Simulate a crash: stop without letting results reach the shard.
+	for _, s := range e1.shards {
+		s.inbox.Push(msg{kind: mStop})
+	}
+	e1.wg.Wait()
+	close(block)
+	e1.Close()
+
+	e2 := newEngine(t, Config{Shards: 1, DataDir: dir, NoSync: true})
+	defer e2.Close()
+	mustPlan(t, e2, plan)
+	e2.RegisterExecutor([]string{"send"}, 4, ExecutorFunc(func(_ context.Context, t *task.Task, _ func([]byte)) task.Result {
+		mu.Lock()
+		sent[t.RunID]++
+		mu.Unlock()
+		return task.Result{Output: json.RawMessage(`"sent"`)}
+	}))
+	e2.Start()
+	var blocked, completed int
+	waitFor(t, func() bool {
+		blocked, completed = 0, 0
+		for _, id := range ids {
+			ri, _ := e2.Get(context.Background(), id)
+			switch ri.Status {
+			case "blocked":
+				blocked++
+			case "completed":
+				completed++
+			}
+		}
+		return blocked+completed == len(ids)
+	})
+	if blocked != 1 || completed != 4 {
+		t.Fatalf("blocked %d, completed %d", blocked, completed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for id, n := range sent {
+		if n != 1 {
+			t.Errorf("%s sent %d times", id, n)
+		}
+	}
+	if len(sent) != len(ids) {
+		t.Fatalf("sent %v", sent)
+	}
+}
+
 func TestEvictionAndTimers(t *testing.T) {
 	e := newEngine(t, Config{Shards: 2, EvictAfter: 50 * time.Millisecond})
 	defer e.Close()
@@ -669,14 +756,56 @@ func TestIdleEngineDoesNotWake(t *testing.T) {
 	}
 }
 
+// waitingRunMemoryChild marks the test process that a case of
+// TestWaitingRunMemory starts to measure in.
+const waitingRunMemoryChild = "KAIRO_WAITING_RUN_MEMORY_CHILD"
+
+// measureInOwnProcess runs test case t, a subtest of TestWaitingRunMemory,
+// alone in a test process of its own, and logs its measurement here. The
+// process is given a time limit, so that one that hangs does not hold the
+// test run.
+func measureInOwnProcess(t *testing.T) {
+	const limit = 5 * time.Minute
+	ctx, cancel := context.WithTimeout(context.Background(), limit+30*time.Second)
+	defer cancel()
+	parent, sub, _ := strings.Cut(t.Name(), "/")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+regexp.QuoteMeta(parent)+"$/^"+regexp.QuoteMeta(sub)+"$",
+		"-test.count=1", "-test.v", "-test.timeout="+limit.String())
+	cmd.Env = append(os.Environ(), waitingRunMemoryChild+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("measuring in a process of its own: %v\n%s", err, out)
+	}
+	n := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.Contains(line, "heap per waiting run") {
+			t.Log(strings.TrimSpace(line))
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("the process of its own made %d measurements, not 1:\n%s", n, out)
+	}
+}
+
 // Memory of a waiting run. Eviction is disabled here: this is the in-memory
 // cost; evicted runs cost only their snapshot bytes.
+//
+// Each case is measured in a test process of its own. In one shared with the
+// other tests, heap that they still held when the measurement began (after a
+// GC) can be freed during it, and the difference is then not the runs'
+// (issue #179). A heap that shrank anyway is reported as a measurement that
+// does not hold, not as a cost.
 func TestWaitingRunMemory(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
 	for _, evict := range []time.Duration{-1, time.Millisecond} {
 		t.Run(fmt.Sprint("evict=", evict > 0), func(t *testing.T) {
+			if os.Getenv(waitingRunMemoryChild) == "" {
+				measureInOwnProcess(t)
+				return
+			}
 			e := newEngine(t, Config{Shards: 4, EvictAfter: evict})
 			defer e.Close()
 			mustPlan(t, e, `{"name":"w","root":{"kind":"seq","nodes":[
@@ -700,8 +829,12 @@ func TestWaitingRunMemory(t *testing.T) {
 			})
 			runtime.GC()
 			runtime.ReadMemStats(&m1)
-			per := float64(m1.HeapAlloc-m0.HeapAlloc) / n
-			t.Logf("heap per waiting run: %.0f bytes", per)
+			before, after := m0.HeapAlloc, m1.HeapAlloc
+			if after < before {
+				t.Fatalf("the measurement does not hold: the heap shrank while %d runs waited (HeapAlloc before=%d, after=%d)", n, before, after)
+			}
+			per := float64(after-before) / n
+			t.Logf("heap per waiting run: %.0f bytes (HeapAlloc before=%d, after=%d)", per, before, after)
 			if per > 20*1024 {
 				t.Fatalf("waiting run costs %.0f bytes (> 20 KB)", per)
 			}
@@ -911,17 +1044,23 @@ func TestLogCompaction(t *testing.T) {
 	}
 	// Compaction is checked only as the log grows (no timer), so keep a
 	// trickle of work going while checkpoints and snapshot deletes finish.
+	// Retirement removes segments one after another off the shard loop:
+	// the oldest one gone does not mean the rest are. Wait for both, with
+	// the same bound (not a count taken mid-retirement).
 	var segs []string
-	waitFor(t, func() bool {
+	for deadline := time.Now().Add(10 * time.Second); ; {
 		id, _ := submit(e1, SubmitRequest{Plan: "five", Input: json.RawMessage(`{"q":"y"}`), Tenant: "t", Tier: &ft})
 		wait(t, e1, id)
 		segs = walSegments(t, dir)
-		return !strings.HasSuffix(filepath.Base(segs[0]), ".L00000000000000000001.wal")
-	})
-	t.Logf("%d segments left after ~%d records", len(segs), 450*13)
-	if len(segs) > 30 {
-		t.Fatalf("log not compacted: %d segments", len(segs))
+		if !strings.HasSuffix(filepath.Base(segs[0]), ".L00000000000000000001.wal") && len(segs) <= 30 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("log not compacted: %d segments, the oldest %s", len(segs), filepath.Base(segs[0]))
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
+	t.Logf("%d segments left after ~%d records", len(segs), 450*13)
 	// Crash without draining the blocked task.
 	for _, s := range e1.shards {
 		s.inbox.Push(msg{kind: mStop})
@@ -958,7 +1097,20 @@ func TestLogCompaction(t *testing.T) {
 func TestCompactionDoesNotWakeIdleEngine(t *testing.T) {
 	for _, evict := range []time.Duration{20 * time.Millisecond, -1} {
 		t.Run(fmt.Sprint("evict=", evict > 0), func(t *testing.T) {
-			e := newEngine(t, Config{Shards: 1, DataDir: t.TempDir(), NoSync: true, CompactEvery: 8, EvictAfter: evict})
+			dir := t.TempDir()
+			var io ioCount
+			e := newEngine(t, Config{Shards: 1, DataDir: dir, NoSync: true, CompactEvery: 8, EvictAfter: evict,
+				Snapshots: countedStore{Store: mustDir(t, filepath.Join(dir, "snapshots")), io: &io},
+				Sinks: func(tier Tier, shard int) (wal.Sink, error) {
+					if tier != TierFile {
+						return nil, nil
+					}
+					fs, err := wal.OpenFile(filepath.Join(dir, "wal"), fmt.Sprintf("shard-%03d", shard), true)
+					if err != nil {
+						return nil, err
+					}
+					return countedSink{Sink: fs, io: &io}, nil
+				}})
 			defer e.Close()
 			mustPlan(t, e, `{"name":"w","root":{"kind":"wait","id":"w","signal":"never"}}`)
 			e.Start()
@@ -967,14 +1119,22 @@ func TestCompactionDoesNotWakeIdleEngine(t *testing.T) {
 				submit(e, SubmitRequest{Plan: "w", Tenant: "t", Tier: &ft})
 			}
 			waitFor(t, func() bool { st := e.Stats(); return st.InMemory+st.Evicted == 40 })
-			wakes := func() uint64 { return e.shards[0].wakeups.Load() }
-			// Let in-flight snapshot writes and checkpoints settle.
+			s := e.shards[0]
+			wakes := func() uint64 { return s.wakeups.Load() }
+			// Settled: no snapshot write or log append is under way or
+			// queued, and nothing reached the shard, at both ends of a
+			// window. A write in flight, however slow the disk, keeps it
+			// unsettled (issue #89: not a quiet window alone).
+			idle := func() bool { return io.inFlight.Load() == 0 && e.ioq.Len() == 0 && s.inbox.Len() == 0 }
 			var w0 uint64
 			waitFor(t, func() bool {
-				a := wakes()
+				a, done := wakes(), io.done.Load()
+				if !idle() {
+					return false
+				}
 				time.Sleep(100 * time.Millisecond)
 				w0 = wakes()
-				return a == w0
+				return idle() && a == w0 && done == io.done.Load()
 			})
 			time.Sleep(300 * time.Millisecond)
 			if w1 := wakes(); w1 != w0 {
@@ -982,6 +1142,59 @@ func TestCompactionDoesNotWakeIdleEngine(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ioCount counts I/O the engine does: under way, and done.
+type ioCount struct{ inFlight, done atomic.Int64 }
+
+func (c *ioCount) do(f func() error) error {
+	c.inFlight.Add(1)
+	defer func() {
+		c.done.Add(1)
+		c.inFlight.Add(-1)
+	}()
+	return f()
+}
+
+// countedStore counts a blob store's writes and deletes.
+type countedStore struct {
+	blob.Store
+	io *ioCount
+}
+
+func (s countedStore) Put(key string, data []byte) error {
+	return s.io.do(func() error { return s.Store.Put(key, data) })
+}
+
+func (s countedStore) Delete(key string) error {
+	return s.io.do(func() error { return s.Store.Delete(key) })
+}
+
+// countedSink counts a log's appends and retirements.
+type countedSink struct {
+	wal.Sink
+	io *ioCount
+}
+
+func (s countedSink) Append(batch []byte) error {
+	return s.io.do(func() error { return s.Sink.Append(batch) })
+}
+
+func (s countedSink) Retire(lsn uint64) error {
+	r, ok := s.Sink.(wal.Retirer)
+	if !ok {
+		return nil
+	}
+	return s.io.do(func() error { return r.Retire(lsn) })
+}
+
+func mustDir(t *testing.T, dir string) blob.Store {
+	t.Helper()
+	s, err := blob.NewDir(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 
 // Reusing the id of a finished run: the new run must survive a restart

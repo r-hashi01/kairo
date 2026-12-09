@@ -39,6 +39,7 @@ from typing import Any
 
 from .backend import Backend, HttpBackend
 from .client import KairoError, finished
+from .divergence import DivergedError, Divergence
 from .embedded import EffectWeakenedError, Embedded, new_token
 from .http import SignatureError, check_url, normalize_max_body, post, sign, verify
 from .metrics import (
@@ -50,7 +51,8 @@ from .metrics import (
     MetricEmitter,
     MetricSink,
 )
-from .observe import LOGGER, STEP_FINISHED, STEP_STARTED, Observation, Observer, observe, step_status
+from .observe import LOGGER, RUN_STUCK, STEP_FINISHED, STEP_STARTED, Observation, Observer, observe, step_status
+from .progress import RunProgress, progress_run
 from .protocol import Result
 from .store import ChildrenUnsettledError, LeaseRow, ParentUnavailableError, SharedRateRequest, SharedRateSettlement, WorkflowRetryError, is_workflow_retry
 from .worker import Task, TaskContext
@@ -66,8 +68,24 @@ class ResultLostError(Exception):
     """The workflow ran into a call whose result kairo no longer keeps."""
 
 
+CODE_RUN_ABANDONED = "run_abandoned"
+"""kairod's error_code of a run an operator abandoned (ADR 0094)."""
+
+
+class RunAbandonedError(Exception):
+    """An operator abandoned the run because kairod could not restore its
+    state (ADR 0094). It is neither a ResultLostError nor an ordinary
+    failure, though kairod reports it trimmed and failed: real steps it had
+    started may or may not have taken effect, and must be checked in the
+    systems they act on. Nothing retries it. A call raises it as a
+    CallError too, a child workflow as a WorkflowError too."""
+
+
 class Cancelled(Exception):
-    """The workflow was cancelled."""
+    """The workflow was cancelled. A workflow function that ends with an
+    exception that is, or whose __cause__ chain reaches, a Cancelled (a
+    cancelled call, wait or child workflow it did not catch) ends
+    cancelled, not failed (ADR 0089)."""
 
 
 class RunSettledError(Exception):
@@ -168,22 +186,43 @@ class CallError(RuntimeError):
     run_id: the call's run. action: the action called ("" for a wait).
     status: "failed" or "cancelled". message: the failure as recorded."""
 
-    def __init__(self, run_id: str, action: str, status: str, message: str = "") -> None:
+    def __init__(self, run_id: str, action: str, status: str, message: str = "", code: str = "") -> None:
         what = f"{run_id} ({action})" if action else run_id
         super().__init__(f"call {what} {status}: {message}" if message else f"call {what} {status}")
         self.run_id = run_id
         self.action = action
         self.status = status
         self.message = message
+        # kairod's error_code: CODE_RUN_ABANDONED for an abandoned run.
+        self.code = code
 
 
 class _CancelledCall(CallError, Cancelled):
     """A call that was cancelled: caught as CallError or as Cancelled."""
 
 
-def _call_error(run_id: str, plan: str, status: str, message: str = "") -> CallError:
+class _AbandonedCall(CallError, RunAbandonedError):
+    """A call whose run was abandoned: caught as CallError or as
+    RunAbandonedError."""
+
+
+def _caused_by_cancellation(e: BaseException | None) -> bool:
+    """Whether a function ended with a cancellation it did not catch: what
+    it raised, or its __cause__ chain, is a Cancelled (ADR 0089)."""
+    for _ in range(64):
+        if e is None:
+            return False
+        if isinstance(e, Cancelled):
+            return True
+        e = e.__cause__
+    return False
+
+
+def _call_error(run_id: str, plan: str, status: str, message: str = "", code: str = "") -> CallError:
     # The action a call's plan calls ("" for a wait).
     action = plan[len(PLAN_CALL) :] if plan.startswith(PLAN_CALL) else ""
+    if code == CODE_RUN_ABANDONED:
+        return _AbandonedCall(run_id, action, status, message, code)
     if status == "cancelled":
         return _CancelledCall(run_id, action, status, message)
     return CallError(run_id, action, status, message)
@@ -197,6 +236,15 @@ class WorkflowError(RuntimeError):
         super().__init__(f"workflow {id} failed: {message}")
         self.id = id
         self.message = message
+
+
+class _AbandonedWorkflow(WorkflowError, RunAbandonedError):
+    """A child workflow whose run was abandoned: caught as WorkflowError or
+    as RunAbandonedError."""
+
+
+def _abandoned(info: dict[str, Any]) -> bool:
+    return info.get("error_code") == CODE_RUN_ABANDONED
 
 
 def _now_ms() -> int:
@@ -259,6 +307,9 @@ def _workflow_input(name: str, version: str, input: Any, external_parent: bool =
     if external_parent:
         w["external_parent"] = True
     return w
+
+
+_CALL_ID = re.compile(r"[0-9a-f]{24}\.")
 
 
 def _externally_attached(input: Any) -> bool:
@@ -356,6 +407,12 @@ def _canonical(v: Any) -> str:
     out: list[str] = []
     _write_canonical(out, v)
     return "".join(out)
+
+
+def _signal_meta(signal_id: str, early: bool, only_if_waiting: bool) -> dict[str, Any]:
+    """The "_kairo_signal" a wait's outcome keeps, so a retry with the same
+    ID finds it (ADR 0071; issue #102)."""
+    return {"id": signal_id, "early": early, "only_if_waiting": only_if_waiting}
 
 
 def _recorded_signal(output: Any, payload: Any, signal_id: str, only_if_waiting: bool) -> bool | None:
@@ -598,6 +655,9 @@ class Kairo:
                 self._rt.logger = logger
             if observe is not None:
                 self._rt.observer = observe
+            # A process that lost its liveness mark may have had its work taken
+            # up already: it stops, as a process that stops (ADR 0086).
+            self._rt.on_lost = self._lost_mark
         self._logger = logger or (self._rt.logger if self._rt is not None else LOGGER)
         # The clock (unix ms): the embedded runtime's (its now), or the system's.
         self._now: Callable[[], int] = self._rt.now if self._rt is not None else _now_ms
@@ -613,6 +673,7 @@ class Kairo:
         self._life: asyncio.Future[None] | None = None
         # Wait mode: the sweep, once a lease period, of what stopped processes left (ADR 0059).
         self._sweeper: asyncio.Future[None] | None = None
+        self._owner_watch: asyncio.Future[None] | None = None
         # Limits (ADR 0059): steps at once in this process (embedded), and by destination.
         self._slots: _Slots | None = None
         self._limits: dict[str, _Limiter] = {}
@@ -754,6 +815,9 @@ class Kairo:
         if rt is not None and (self._slots or self._limits or self._destination_limits or any(a.shared_limits for a in self._actions.values())):
             # Steps wait for their slots on the event loop, before their thread.
             rt.admit = self._admit_step
+            # A real step's intent goes with its dispatch only if it passes its
+            # limits at once; one that waits records it once it passes (ADR 0085).
+            rt.admit_now = self._admit_now
         await self.backend.start(specs, self._serve_observed if self._observer is not None else self._serve)
         for s in specs:
             await self._plan(PLAN_CALL + s["action"], {"kind": "step", "id": "call", "action": s["action"],
@@ -779,6 +843,30 @@ class Kairo:
             # processes that stopped left (ADR 0059): their workflows, steps and
             # timers. One task for the process, not one for each run.
             self._sweeper = asyncio.ensure_future(self._sweep(rt))
+            # Between sweeps: owners whose mark is gone have their work taken
+            # up at once, without waiting for their leases (ADR 0086).
+            self._owner_watch = asyncio.ensure_future(self._watch_owners(rt))
+
+    def _lost_mark(self) -> None:
+        if self._closing:
+            return
+        self._logger.warning("kairo: this process lost its liveness mark; it stops")
+        fut = asyncio.ensure_future(self.close())
+        self._background.add(fut)
+        fut.add_done_callback(self._background.discard)
+
+    async def _watch_owners(self, rt: Embedded) -> None:
+        life = self._life_future()
+        while not self._closing:
+            try:
+                if not self._draining and await rt.check_owners():
+                    await rt.tick()
+            except Exception as e:
+                if not self._closing:
+                    self._logger.warning("kairo: checking owners: %s", e)
+            if self._closing:
+                return
+            await asyncio.wait({life}, timeout=rt.owner_check_ms / 1000)
 
     async def _sweep(self, rt: Embedded) -> None:
         life = self._life_future()
@@ -870,7 +958,7 @@ class Kairo:
             _set(stop)
         # The drives here end; their leases are left expired, for another
         # process to take up (ADR 0059).
-        waits = [*self._drives, *self._redrives] + ([self._sweeper] if self._sweeper is not None else [])
+        waits = [*self._drives, *self._redrives] + [f for f in (self._sweeper, self._owner_watch) if f is not None]
         await asyncio.gather(*waits, return_exceptions=True)
         await self.backend.close()
         if self._metrics is not None:
@@ -941,6 +1029,8 @@ class Kairo:
 
     def _redrive(self, id: str) -> None:
         """Suspend mode: drives workflow id on (again, if it is being driven now)."""
+        if self._closing:
+            return  # nothing more is driven here (issue #116)
         if id in self._redriving:
             self._again.add(id)
             return
@@ -966,7 +1056,7 @@ class Kairo:
                         # Suspended again, failed (recorded), cancelled, driven
                         # elsewhere, or of a version not here.
                         pass
-                    if id not in self._again:
+                    if id not in self._again or self._closing:
                         return
             finally:
                 self._redriving.discard(id)
@@ -1097,6 +1187,44 @@ class Kairo:
                 self._limits.pop(destination, None)
             return
         asyncio.get_running_loop().call_later(after + 0.001, self._retire_limiter, destination, limiter)
+
+    def _admit_now(self, run_id: str, c: dict[str, Any]) -> Callable[[Result], None] | None:
+        """_admit, without waiting: what gives back the slots of a real step
+        that passes its limits at once, or None. Limits shared through the
+        store are read there, so a step with them never passes at once."""
+        action = c.get("action", "")
+        destination = c.get("destination") or action
+        a = self._actions.get(action)
+        if a is None or action in BUILTIN:
+            return lambda _result: None
+        limits = DestinationLimits(a.limit, a.rate, a.weight_rate, a.shared_limits)
+        if self._destination_limits is not None:
+            dynamic = self._destination_limits(destination)
+            limits = DestinationLimits(
+                _stricter(limits.concurrency, dynamic.concurrency),
+                _stricter(limits.requests_per_minute, dynamic.requests_per_minute),
+                _stricter(limits.weight_per_minute, dynamic.weight_per_minute),
+                a.shared_limits or dynamic.shared,
+            )
+        lim = self._limits.setdefault(destination, _Limiter())
+        lim.declare(DestinationLimits(a.limit, a.rate, a.weight_rate, a.shared_limits))
+        limits = lim.resolve(limits)
+        if limits.shared or not lim.try_admit(limits):
+            return None
+        slots = self._slots
+        if slots is not None and not slots.try_take():
+            lim.finish(0, 0)
+            self._retire_limiter(destination, lim)
+            return None
+
+        def finish(result: Result) -> None:
+            if slots is not None:
+                slots.give()
+            retry_after = result.retry_after_ms if result.retryable and not result.unknown else 0
+            lim.finish(result.weight or result.tokens, retry_after)
+            self._retire_limiter(destination, lim)
+
+        return finish
 
     async def _admit_step(self, task: Task, ctx: TaskContext) -> Callable[[], None] | Result:
         """The embedded runtime's admission of a dispatched step (ADR 0059)."""
@@ -1453,6 +1581,19 @@ class Kairo:
         """Runs made directly by id: calls, waits and child workflows."""
         return await self.backend.children(id)
 
+    async def progress(self, id: str) -> RunProgress:
+        """Workflow id's tree (it and every run under it: its calls, waits and
+        child workflows), each run with its recorded events (ADR 0088): the
+        attempts, their outcomes, steps whose process stopped. Only what was
+        recorded; it changes nothing. The embedded runtime only; KairoError
+        404 if there is no such run."""
+        if self._rt is None:
+            raise RuntimeError("reading progress needs the embedded runtime")
+        tree = await self._rt.tree(id)
+        if tree is None:
+            raise KairoError(404, f"no run {id}")
+        return RunProgress(id, [progress_run(info, events) for info, events in tree])
+
     async def replay(self, id: str) -> ReplayResult:
         """Evaluates an existing embedded code workflow using saved terminal
         call records only. It does not run actions or child workflows,
@@ -1691,7 +1832,7 @@ class Kairo:
                 # This no-op transaction is the linearization point for
                 # "not present now". A wait created first accepts it here.
                 applied = (
-                    {"applied": await rt.signal_applied(run_id, name, payload), "early": False}
+                    {"applied": await rt.signal_applied(run_id, name, payload, _signal_meta(signal_id, False, only_if_waiting)), "early": False}
                     if rt is not None
                     else await self.backend.apply_signal(
                         run_id, name, payload, signal_id=signal_id, only_if_waiting=only_if_waiting
@@ -1722,7 +1863,7 @@ class Kairo:
                 n += 1
                 continue
             applied = (
-                {"applied": await rt.signal_applied(run_id, name, payload), "early": False}
+                {"applied": await rt.signal_applied(run_id, name, payload, _signal_meta(signal_id, False, only_if_waiting)), "early": False}
                 if rt is not None
                 else await self.backend.apply_signal(
                     run_id, name, payload, signal_id=signal_id, only_if_waiting=only_if_waiting
@@ -1756,7 +1897,7 @@ class Kairo:
         if finished(wf):
             raise LookupError(f"workflow {id} has finished")
         kw = (
-            {"then": [{"kind": "signal", "name": name, "data": payload}]}
+            {"then": [{"kind": "signal", "name": name, "data": payload, "meta": _signal_meta(signal_id, True, False)}]}
             if self._rt is not None
             else {"initial_signal": {"name": name, "payload": payload, "signal_id": signal_id}}
         )
@@ -1780,14 +1921,7 @@ class Kairo:
             _set(stop)
         settled = False
         try:
-            while True:
-                await self._settle_descendants(id)
-                try:
-                    await self.backend.cancel(id)
-                    break
-                except ChildrenUnsettledError:
-                    pass
-            await self._settle_descendants(id)
+            await self._cancel_tree(id)
             info = await self.backend.wait(id)
             settled = True
             if info.get("status") != "cancelled":
@@ -1831,6 +1965,35 @@ class Kairo:
         finally:
             if self._rt is not None and parent is not None:
                 self._rt.reach(id, False)
+
+    def _action_has_effect(self, action: str) -> bool:
+        """Whether action acts outside: not unprotected, or not declared here (ADR 0084)."""
+        if action in BUILTIN:
+            return False
+        a = self._actions.get(action)
+        return a is None or a.effect != "unprotected"
+
+    def _has_effect(self, workflow: str, r: dict[str, Any]) -> bool:
+        """Whether recorded child r of workflow is a call with an effect (ADR 0084, decision 4)."""
+        rid = r.get("run_id", "")
+        # Only runs the workflow's calls made: <workflow>/<24 hex>.…
+        if not rid.startswith(workflow + "/") or not _CALL_ID.match(rid[len(workflow) + 1 :]):
+            return False
+        plan = r.get("plan") or ""
+        if plan == PLAN_WORKFLOW:
+            return not _externally_attached(r.get("input"))
+        if not plan.startswith(PLAN_CALL):
+            return False
+        return self._action_has_effect(plan[len(PLAN_CALL) :])
+
+    def _report_stuck(self, run_id: str, error: Exception) -> None:
+        """Logs and observes a workflow that cannot go on now."""
+        if self._rt is not None:
+            self._rt._record_stuck(run_id, error)
+            return
+        self._logger.warning("kairo: run %s cannot go on: %s", run_id, error)
+        if self._observer is not None:
+            observe(self._observer, self._logger, self._now, Observation(RUN_STUCK, run_id=run_id, error=str(error)))
 
     async def _run_child_as(self, name: str, input: Any, id: str, parent: str, up: Context) -> Any:
         if not isinstance(self.backend, HttpBackend):
@@ -1927,8 +2090,10 @@ class Kairo:
 
             watcher = asyncio.ensure_future(watch())
         self._driving_ids.add(id)
-        ctx = Context(self, id, stop, cancelled)
-        # A function that raises, at once or later, fails the workflow; one
+        div = Divergence(id, lambda: self.backend.children(id), lambda r: self._has_effect(id, r))
+        ctx = Context(self, id, stop, cancelled, div=div)
+        # A function that raises, at once or later, fails the workflow
+        # (unless what it raises comes from a cancellation, ADR 0089); one
         # that does not stop when the workflow is cancelled or the process
         # closes is left behind.
         body = asyncio.ensure_future(_call(fn, ctx, input))
@@ -1955,6 +2120,14 @@ class Kairo:
                             pass
                     raise Cancelled(f"workflow {id} cancelled")
                 raise StoppedError(f"workflow {id}: not driven here any more")
+            if div.err is not None:
+                # Left its record (ADR 0084): nothing more was made, and no
+                # outcome is recorded, even if the workflow caught the error.
+                # The drive is given up for a lease period, as for a
+                # transient error (ADR 0063).
+                _set(stop)
+                self._report_stuck(id, div.err)
+                raise WorkflowRetryError(str(div.err)) from div.err
             failed = False
             cause: BaseException | None = None
             value: Any = None
@@ -1993,8 +2166,13 @@ class Kairo:
                 failed, cause = True, e
             if failed:
                 assert cause is not None
-                error = str(cause) or type(cause).__name__
                 _set(stop)
+                if _caused_by_cancellation(cause):
+                    # A cancellation the function did not catch cancels the
+                    # workflow, from whichever process it came (ADR 0089).
+                    await self._cancel_tree(id)
+                    return await self._workflow_outcome(id, cause)
+                error = str(cause) or type(cause).__name__
                 await self._finish_workflow(id, {"ok": False, "error": error})
                 return await self._workflow_outcome(id, cause)
             _set(stop)
@@ -2012,6 +2190,18 @@ class Kairo:
             if watcher is not None:
                 watcher.cancel()
             _set(stop)
+
+    async def _cancel_tree(self, id: str) -> None:
+        """Cancels workflow id as a tree: its unfinished descendants deepest
+        first, then it, then what was made meanwhile (ADR 0062). Idempotent."""
+        while True:
+            await self._settle_descendants(id)
+            try:
+                await self.backend.cancel(id)
+                break
+            except ChildrenUnsettledError:
+                pass
+        await self._settle_descendants(id)
 
     async def _finish_workflow(self, id: str, payload: Any) -> None:
         """Atomically finishes after the last descendant scan (ADR 0065)."""
@@ -2112,15 +2302,14 @@ class Kairo:
             else:
                 await self.backend.idle()
                 r = await self.backend.get(run_id)
-            if not finished(r) and r.get("status") != "blocked":
+            # Waiting, or stopped for review until it is resolved (ADR 0058).
+            if not finished(r):
                 raise Suspended(f"call {run_id} waits")
         else:
-            r = await self.backend.wait(run_id)
-        if r.get("trimmed"):
-            raise ResultLostError(f"call {run_id} finished, but kairo no longer keeps its result")
-        if r.get("status") != "completed":
-            raise _call_error(run_id, plan, str(r.get("status")), r.get("error") or "")
-        return r.get("output")
+            # A call stopped for review waits for it (ADR 0058, 0066).
+            wait_done = getattr(self.backend, "wait_done", None)
+            r = await (wait_done or self.backend.wait)(run_id)
+        return _call_result(run_id, plan, r)
 
 
 def tick_handler(make: Callable[[], Awaitable[Kairo]]) -> Callable[..., Awaitable[dict[str, Any]]]:
@@ -2170,7 +2359,22 @@ def _duration_ms(d: str | None) -> int | None:
     return int(float(m.group(1)) * {"ms": 1, "s": 1000, "m": 60_000, "h": 3_600_000}[m.group(2)])
 
 
+def _call_result(run_id: str, plan: str, r: dict[str, Any]) -> Any:
+    """What a finished call r returns. An abandoned run (kairod, ADR 0094)
+    is told apart from a run whose result is no longer kept, though kairod
+    reports it trimmed too."""
+    if _abandoned(r):
+        raise _call_error(run_id, plan, str(r.get("status")), r.get("error") or "", CODE_RUN_ABANDONED)
+    if r.get("trimmed"):
+        raise ResultLostError(f"call {run_id} finished, but kairo no longer keeps its result")
+    if r.get("status") != "completed":
+        raise _call_error(run_id, plan, str(r.get("status")), r.get("error") or "")
+    return r.get("output")
+
+
 def _done(id: str, info: dict[str, Any], cause: BaseException | None = None) -> Any:
+    if _abandoned(info):
+        raise _AbandonedWorkflow(id, f"{info.get('status')}: {info.get('error', '')}")
     if info.get("trimmed"):
         raise ResultLostError(f"workflow {id} finished, but kairo no longer keeps its result")
     if info.get("status") == "cancelled":
@@ -2214,6 +2418,13 @@ class _Slots:
         self.size = size
         self._free = size
         self._queue: collections.deque[asyncio.Future[None]] = collections.deque()
+
+    def try_take(self) -> bool:
+        """Takes a slot if one is free and nobody waits for one."""
+        if self._free > 0 and not self._queue:
+            self._free -= 1
+            return True
+        return False
 
     async def take(self, stop: asyncio.Future[None]) -> None:
         """Takes a slot, waiting for one; raises _StepStopped when stop is set first."""
@@ -2327,6 +2538,23 @@ class _Limiter:
             self.changed.set_result(None)
         self.changed = None
 
+    def try_admit(self, limits: DestinationLimits) -> bool:
+        """admit, if the step may start now and nobody waits before it."""
+        if self.changed is not None and not self.changed.done():
+            return False
+        self.configure(limits)
+        now = time.time()
+        self._refill(now)
+        at = max(now, self.pause_until, self.next)
+        if self.weight_rate > 0 and self.weight < 0:
+            at = max(at, now + (-self.weight / self.weight_rate))
+        if (self.concurrency > 0 and self.active >= self.concurrency) or at > now:
+            return False
+        self.active += 1
+        if self.every > 0:
+            self.next = now + self.every
+        return True
+
     async def admit(self, limits: DestinationLimits, stop: asyncio.Future[None]) -> None:
         while True:
             self.configure(limits)
@@ -2381,9 +2609,12 @@ class Context:
         stop: asyncio.Future[None] | None = None,
         cancelled: Callable[[], bool] | None = None,
         replay: _ReplayDrive | None = None,
+        div: Divergence | None = None,
     ) -> None:
         self.id = id
         self._k = k
+        # Checks that this drive's replay keeps to its record (ADR 0084); none in replay().
+        self._div = div
         self._seen: dict[str, int] = {}
         # Set when the workflow stops being driven here (cancelled, or the process closes).
         self._stop = stop if stop is not None else asyncio.get_running_loop().create_future()
@@ -2404,6 +2635,21 @@ class Context:
             return await self._replay.read(run_id, "call", plan[len(PLAN_CALL) :], input)
         if self._stop.done():
             raise StoppedError(f"call {run_id}: stopped before it started")
+        if self._div is None:
+            return await self._call(plan, root, input, run_id, destination)
+        if plan.startswith(PLAN_WAIT):
+            kind = "wait"
+        elif plan.startswith(PLAN_CALL) and self._k._action_has_effect(plan[len(PLAN_CALL) :]):
+            kind = "effect"
+        else:
+            kind = "call"
+        await self._div.enter(run_id, kind)
+        try:
+            return await self._call(plan, root, input, run_id, destination)
+        finally:
+            self._div.leave(run_id)
+
+    async def _call(self, plan: str, root: dict[str, Any] | None, input: Any, run_id: str, destination: str) -> Any:
         try:
             return await self._k._call_run(plan, root, input, run_id, self.id, destination)
         except asyncio.CancelledError:
@@ -2453,4 +2699,10 @@ class Context:
         run_id = self._next("kairo.workflow/" + name, input)
         if self._replay is not None:
             return await self._replay.read(run_id, "workflow", name, input)
-        return await self._k._run_child_as(name, input, run_id, self.id, self)
+        if self._div is None:
+            return await self._k._run_child_as(name, input, run_id, self.id, self)
+        await self._div.enter(run_id, "effect")
+        try:
+            return await self._k._run_child_as(name, input, run_id, self.id, self)
+        finally:
+            self._div.leave(run_id)

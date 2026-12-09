@@ -52,6 +52,12 @@ type Retirer interface {
 // log fails.
 var ErrTransient = errors.New("wal: transient failure, nothing written")
 
+// ErrFenced: the storage was taken over by a newer owner (ADR 0020, ADR
+// 0091). Nothing can be changed through this handle any more. A store
+// shared with the log (snapshots, blobs) reports it too. An engine that
+// sees it stops and does not take the storage back.
+var ErrFenced = errors.New("storage taken over by a newer owner")
+
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
 // Frame appends one framed record: uvarint length, crc32c, payload.
@@ -198,6 +204,10 @@ type Committer struct {
 	done  chan struct{}
 	pool  sync.Pool
 	close chan struct{}
+	// failed: an Append whose outcome is unknown. The log has failed:
+	// nothing after it is written (its records would land at the wrong
+	// LSNs, after a gap), and every later batch is acknowledged with it.
+	failed error
 }
 
 type batch struct {
@@ -207,7 +217,9 @@ type batch struct {
 }
 
 // NewCommitter starts a committer. ack is called from the committer's
-// goroutine after each durable write.
+// goroutine after each durable write. It is also called with lsn 0 and
+// ErrFenced when a retire was refused because the storage was taken over:
+// the log has failed then, as after a refused append.
 func NewCommitter(sink Sink, ack func(lsn uint64, err error)) *Committer {
 	c := &Committer{sink: sink, q: mpsc.New[batch](), ack: ack, done: make(chan struct{}), close: make(chan struct{})}
 	go c.loop()
@@ -273,9 +285,15 @@ func (c *Committer) process(bufs []batch, joined *[]byte) {
 	if len(data) > 0 {
 		c.write(data, joined)
 	}
-	if r, ok := c.sink.(Retirer); ok && retire != 0 {
+	if r, ok := c.sink.(Retirer); ok && retire != 0 && c.failed == nil {
 		if err := r.Retire(retire); err != nil {
 			log.Printf("kairo: wal retire below %d: %v", retire, err)
+			if errors.Is(err, ErrFenced) {
+				// Taken over (ADR 0091): nothing can be written any more.
+				// The owner learns it now, not at its next write.
+				c.failed = err
+				c.ack(0, err)
+			}
 		}
 	}
 }
@@ -291,7 +309,10 @@ func (c *Committer) write(bufs []batch, joined *[]byte) {
 		}
 		data = *joined
 	}
-	err := c.sink.Append(data)
+	err := c.failed
+	if err == nil {
+		err = c.sink.Append(data)
+	}
 	for backoff := 10 * time.Millisecond; errors.Is(err, ErrTransient); backoff = min(2*backoff, time.Second) {
 		// Nothing was written: try the same batch again. The shard keeps
 		// running; only its acknowledgements wait.
@@ -302,6 +323,9 @@ func (c *Committer) write(bufs []batch, joined *[]byte) {
 			return // shutting down: the batch was never acknowledged
 		}
 		err = c.sink.Append(data)
+	}
+	if err != nil && c.failed == nil {
+		c.failed = err
 	}
 	lsn := bufs[len(bufs)-1].lsn
 	for _, b := range bufs {

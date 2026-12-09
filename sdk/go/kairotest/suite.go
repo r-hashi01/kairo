@@ -9,7 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,10 +41,15 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 		"ExternalParentSettlementRace":       testExternalParentSettlementRace,
 		"StopWaitingIsNotCancel":             testStopWaitingIsNotCancel,
 		"CancelReachesChildren":              testCancelReachesChildren,
+		"UncaughtCancellation":               testUncaughtCancellation,
 		"PanicIsAFailure":                    testPanicIsAFailure,
 		"StoppedDriverIsTakenUp":             testStoppedDriverIsTakenUp,
+		"WaitingStepsAreNotLeftForReview":    testWaitingStepsAreNotLeftForReview,
 		"LiveDriverIsNotDoubled":             testLiveDriverIsNotDoubled,
 		"SignalBeforeTheWait":                testSignalBeforeTheWait,
+		"SignalIDKeptByTheWait":              testSignalIDKeptByTheWait,
+		"DivergedReplayStopsBeforeEffects":   testDivergedReplayStopsBeforeEffects,
+		"BranchesAreJudgedApart":             testBranchesAreJudgedApart,
 		"SignalReceiptsAndOnlyIfWaiting":     testSignalReceiptsAndOnlyIfWaiting,
 		"WaitTimesOut":                       testWaitTimesOut,
 		"Limits":                             testLimits,
@@ -57,6 +65,8 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 		"WaitInAParallelBranch":              testWaitInAParallelBranch,
 		"DrainKeepsTheOutcome":               testDrainKeepsTheOutcome,
 		"UnreachedChildIsCancelled":          testUnreachedChildIsCancelled,
+		"Progress":                           testProgress,
+		"StoreTree":                          testStoreTree,
 	} {
 		t.Run(name, func(t *testing.T) { test(t, fresh(t)) })
 	}
@@ -393,9 +403,19 @@ func testUnreachedChildIsCancelled(t *testing.T, open Opener) {
 
 func waitUntil(t *testing.T, cond func() bool) {
 	t.Helper()
+	waitUntilOr(t, cond, nil)
+}
+
+// waitUntilOr is waitUntil that, if the condition is not reached, says
+// what state things were in (state, when not nil).
+func waitUntilOr(t *testing.T, cond func() bool, state func() string) {
+	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for !cond() {
 		if time.Now().After(deadline) {
+			if state != nil {
+				t.Fatalf("condition not reached: %s", state())
+			}
 			t.Fatal("condition not reached")
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -874,6 +894,68 @@ func testCancelReachesChildren(t *testing.T, open Opener) {
 	<-stopped
 }
 
+// Cancelling only a child: a parent that does not handle it ends cancelled
+// too; one that handles it ends as it returns (ADR 0089).
+func testUncaughtCancellation(t *testing.T, open Opener) {
+	for _, caught := range []bool{false, true} {
+		t.Run(fmt.Sprintf("caught=%v", caught), func(t *testing.T) {
+			k, err := kairo.Open(context.Background(), kairo.Options{Store: open()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k.Close()
+			kairo.Workflow(k, "inner", func(ctx *kairo.Context, _ any) (string, error) { return kairo.WaitFor[string](ctx, "go") })
+			kairo.Workflow(k, "outer", func(ctx *kairo.Context, _ any) (string, error) {
+				out, err := kairo.Child[string](ctx, "inner", nil)
+				if caught && errors.Is(err, kairo.ErrCancelled) {
+					return "caught", nil
+				}
+				return out, err
+			})
+			k.Start(context.Background())
+			id := fmt.Sprintf("uncaught-%v", caught)
+			type result struct {
+				out string
+				err error
+			}
+			res := make(chan result, 1)
+			go func() {
+				out, err := kairo.Run[string](context.Background(), k, "outer", nil, kairo.WithID(id))
+				res <- result{out, err}
+			}()
+			var inner string
+			waitUntil(t, func() bool {
+				kids, err := k.Children(context.Background(), id)
+				if err != nil || len(kids) == 0 {
+					return false
+				}
+				inner = kids[0].RunID
+				waits, err := k.Children(context.Background(), inner)
+				return err == nil && len(waits) > 0
+			})
+			if err := k.Cancel(context.Background(), inner); err != nil {
+				t.Fatal(err)
+			}
+			r := <-res
+			want := "cancelled"
+			if caught {
+				want = "completed"
+				if r.err != nil || r.out != "caught" {
+					t.Fatalf("outer: %q %v", r.out, r.err)
+				}
+			} else if !errors.Is(r.err, kairo.ErrCancelled) {
+				t.Fatalf("outer: %q %v", r.out, r.err)
+			}
+			if ri, err := k.Get(context.Background(), id); err != nil || ri.Status != want {
+				t.Fatalf("outer after the child's cancel: %+v %v", ri, err)
+			}
+			if ri, err := k.Get(context.Background(), inner); err != nil || ri.Status != "cancelled" {
+				t.Fatalf("inner: %+v %v", ri, err)
+			}
+		})
+	}
+}
+
 // A workflow that panics fails; the process goes on.
 func testPanicIsAFailure(t *testing.T, open Opener) {
 	k, err := kairo.Open(context.Background(), kairo.Options{Store: open()})
@@ -908,26 +990,57 @@ type deadStore struct {
 	dead atomic.Bool
 }
 
+// onceStore, once armed, fails one transition: the one that creates the
+// next call of workflow parent (a run under parent that does not exist
+// yet). Other writes, such as a call's recorded outcome, pass, so the
+// failure lands on the same boundary however the goroutines interleave
+// (issue #84).
 type onceStore struct {
 	kairo.Store
-	fail atomic.Bool
+	parent string
+	fail   atomic.Bool
+	handed sync.Map // workflows whose drive was handed to nobody
+}
+
+// HandOver records a drive given up: from then on, its lease expires when
+// the test moves the clock past it.
+func (s *onceStore) HandOver(ctx context.Context, l kairo.LeaseRow) error {
+	err := s.Store.HandOver(ctx, l)
+	if err == nil && l.Act == 0 && l.Owner == "" {
+		s.handed.Store(l.Run, true)
+	}
+	return err
+}
+
+func (s *onceStore) handedOver(run string) bool {
+	_, ok := s.handed.Load(run)
+	return ok
 }
 
 var errStoreBusy = errors.New("store busy")
 
 func (s *onceStore) WithRun(ctx context.Context, id string, fn func(*kairo.RunRow) (*kairo.Changes, error)) error {
-	if s.fail.Swap(false) {
-		return errStoreBusy
+	if s.fail.Load() && strings.HasPrefix(id, s.parent+"/") {
+		if row, err := s.Store.Get(ctx, id); err == nil && row == nil && s.fail.CompareAndSwap(true, false) {
+			return errStoreBusy
+		}
 	}
 	return s.Store.WithRun(ctx, id, fn)
 }
 
 // A transient Store failure gives up only the current drive. The lease
 // expiry replays it, completed calls are reused, and no failure is recorded
-// (ADR 0063). The public marker has the same meaning.
+// (ADR 0063). The public marker has the same meaning. The clock is the
+// test's: a lease expires when the test moves it, not because a loaded
+// machine renewed it late (issue #84).
 func testTransientStoreErrorRetriesWorkflow(t *testing.T, open Opener) {
-	s := &onceStore{Store: open()}
-	k, err := kairo.Open(context.Background(), kairo.Options{Store: s, Lease: 50 * time.Millisecond})
+	const lease = 50 * time.Millisecond
+	var now atomic.Int64
+	now.Store(time.Now().UnixMilli())
+	expire := func() { now.Add(2 * lease.Milliseconds()) } // past every lease taken so far
+	s := &onceStore{Store: open(), parent: "store-retry-1"}
+	k, err := kairo.Open(context.Background(), kairo.Options{Store: s, Lease: lease,
+		Now: func() time.Time { return time.UnixMilli(now.Load()) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -964,8 +1077,26 @@ func testTransientStoreErrorRetriesWorkflow(t *testing.T, open Opener) {
 	if err := k.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := kairo.Run[string](context.Background(), k, "store-retry", nil, kairo.WithID("store-retry-1")); err != nil || out != "onetwo" {
-		t.Fatalf("%q %v", out, err)
+	type result struct {
+		out string
+		err error
+	}
+	run := func(workflow, id string) chan result {
+		c := make(chan result, 1)
+		go func() {
+			out, err := kairo.Run[string](context.Background(), k, workflow, nil, kairo.WithID(id))
+			c <- result{out, err}
+		}()
+		return c
+	}
+	res := run("store-retry", "store-retry-1")
+	// The failure was injected and the drive gave it up: its lease expires.
+	// The clock moves only after the hand-over, whose expiry is read from
+	// the clock (issue #99).
+	waitUntil(t, func() bool { return s.handedOver("store-retry-1") })
+	expire()
+	if r := <-res; r.err != nil || r.out != "onetwo" {
+		t.Fatalf("%q %v", r.out, r.err)
 	}
 	if first.Load() != 1 || second.Load() != 1 || attempts.Load() < 2 {
 		t.Fatalf("first %d second %d attempts %d", first.Load(), second.Load(), attempts.Load())
@@ -973,8 +1104,11 @@ func testTransientStoreErrorRetriesWorkflow(t *testing.T, open Opener) {
 	if info, err := k.Get(context.Background(), "store-retry-1"); err != nil || info.Status != "completed" {
 		t.Fatalf("run %+v: %v", info, err)
 	}
-	if out, err := kairo.Run[string](context.Background(), k, "explicit-retry", nil, kairo.WithID("explicit-retry-1")); err != nil || out != "ok" {
-		t.Fatalf("explicit: %q %v", out, err)
+	res = run("explicit-retry", "explicit-retry-1")
+	waitUntil(t, func() bool { return s.handedOver("explicit-retry-1") })
+	expire()
+	if r := <-res; r.err != nil || r.out != "ok" {
+		t.Fatalf("explicit: %q %v", r.out, r.err)
 	}
 	if explicit.Load() != 2 {
 		t.Fatalf("explicit attempts %d", explicit.Load())
@@ -1013,6 +1147,13 @@ func (d *deadStore) DueTimers(ctx context.Context, now int64, limit int) ([]kair
 
 func (d *deadStore) Recoverable(ctx context.Context, run string, now int64) ([]kairo.LeaseRow, []kairo.TimerRow, error) {
 	return d.Store.Recoverable(ctx, run, now)
+}
+
+func (d *deadStore) HandOver(ctx context.Context, l kairo.LeaseRow) error {
+	if d.dead.Load() {
+		return errDead
+	}
+	return d.Store.HandOver(ctx, l)
 }
 
 func (d *deadStore) EndDrive(ctx context.Context, run, owner string, token int32, now int64, resume bool) error {
@@ -1056,6 +1197,12 @@ func testStoppedDriverIsTakenUp(t *testing.T, open Opener) {
 		t.Fatal(err)
 	}
 	waitUntil(t, func() bool { return runs.get("write") == 1 })
+	// The write's outcome recorded: otherwise the real call would stop for
+	// review when its lease expires, rightly (invariant 5; issue #99).
+	waitUntil(t, func() bool {
+		cs, err := k1.Children(context.Background(), "taken-1")
+		return err == nil && slices.ContainsFunc(cs, func(c kairo.RunInfo) bool { return c.Status == "completed" })
+	})
 	a.dead.Store(true) // stops: its lease is not renewed
 
 	k2 := start(open(), false)
@@ -1071,12 +1218,152 @@ func testStoppedDriverIsTakenUp(t *testing.T, open Opener) {
 	}
 }
 
+// Real steps that wait for a slot have no intent yet: a process that stops
+// leaves for review only the steps it was running; the others go again
+// elsewhere, each once (ADR 0085, issue #114). The clock is the test's: the
+// leases expire once, when the test moves it, not because a loaded machine
+// renewed one late.
+func testWaitingStepsAreNotLeftForReview(t *testing.T, open Opener) {
+	const lease = 200 * time.Millisecond
+	var now atomic.Int64
+	now.Store(time.Now().UnixMilli())
+	var mu sync.Mutex
+	started := map[int]int{}
+	release := make(chan struct{})
+	defer close(release)
+	start := func(store kairo.Store, hang bool) *kairo.Kairo {
+		k, err := kairo.Open(context.Background(), kairo.Options{Store: store, Lease: lease, Concurrency: 2,
+			Now: func() time.Time { return time.UnixMilli(now.Load()) }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		kairo.Action(k, "write", kairo.Real, func(tc *kairo.TaskContext, n int) (int, error) {
+			mu.Lock()
+			started[n]++
+			mu.Unlock()
+			if hang {
+				select { // as a process that stops mid-call
+				case <-release:
+				case <-tc.Done():
+				}
+			}
+			return n, nil
+		})
+		kairo.Workflow(k, "w", func(ctx *kairo.Context, _ any) ([]int, error) {
+			out := make([]int, 10)
+			fns := make([]func(*kairo.Context) error, 10)
+			for i := range fns {
+				fns[i] = func(ctx *kairo.Context) error {
+					v, err := kairo.Call[int](ctx, "write", i)
+					out[i] = v
+					return err
+				}
+			}
+			return out, kairo.Parallel(ctx, fns...)
+		})
+		if err := k.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(started)
+	}
+	a := &deadStore{Store: open()}
+	k1 := start(a, true)
+	defer k1.Close()
+	if _, err := k1.Submit(context.Background(), "w", nil, kairo.WithID("slots-1")); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, func() bool { return count() == 2 }) // two run; eight wait for a slot
+	a.dead.Store(true)                                // stops: its leases are not renewed
+	now.Add(2 * lease.Milliseconds())                 // and they expire
+	mu.Lock()
+	running := []int{}
+	for n := range started {
+		running = append(running, n)
+	}
+	mu.Unlock()
+
+	k2 := start(open(), false)
+	defer k2.Close()
+	ctx := context.Background()
+	calls := func() (blocked, completed []kairo.RunInfo) {
+		cs, err := k2.Children(ctx, "slots-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range cs {
+			switch c.Status {
+			case "blocked":
+				blocked = append(blocked, c)
+			case "completed":
+				completed = append(completed, c)
+			}
+		}
+		return blocked, completed
+	}
+	waitUntil(t, func() bool { b, c := calls(); return len(b) == 2 && len(c) == 8 })
+	if count() != 10 {
+		t.Fatalf("started %v", started)
+	}
+	mu.Lock()
+	for n, times := range started {
+		if times != 1 {
+			t.Errorf("step %d ran %d times", n, times)
+		}
+	}
+	mu.Unlock()
+	// The two that were running are for review; told that they acted, the
+	// workflow ends.
+	blocked, _ := calls()
+	var review []int
+	for _, b := range blocked {
+		var in struct {
+			In int `json:"in"`
+		}
+		if err := json.Unmarshal(b.Input, &in); err != nil {
+			t.Fatal(err)
+		}
+		review = append(review, in.In)
+		if err := k2.Resolve(ctx, b.RunID, in.In); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sort.Ints(review)
+	sort.Ints(running)
+	if !equalJSON(review, running) {
+		t.Fatalf("for review %v, running when it stopped %v", review, running)
+	}
+	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := kairo.Await[[]int](wctx, k2, "slots-1")
+	if err != nil || !equalJSON(out, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+		t.Fatalf("%v %v", out, err)
+	}
+}
+
 // While a process drives a workflow, another one that runs it does not
 // drive it too: it waits for the result.
 func testLiveDriverIsNotDoubled(t *testing.T, open Opener) {
+	// The clock is the test's: the driver's lease outlives its first period
+	// only by its renewals, and the other process's sweeps see it alive
+	// whatever the machine's load (issue #86).
+	const lease = 200                    // ms
+	var now, renewed, swept atomic.Int64 // the clock; k1's latest renewed lease end; k2's latest sweep clock
+	now.Store(1_000_000_000)
 	runs := &counts{m: map[string]int{}}
 	start := func(name string) *kairo.Kairo {
-		k, err := kairo.Open(context.Background(), kairo.Options{Store: open(), Lease: 200 * time.Millisecond})
+		store := &watchedStore{Store: open()}
+		if name == "k1" {
+			store.renewed = &renewed
+		} else {
+			store.swept = &swept
+		}
+		k, err := kairo.Open(context.Background(), kairo.Options{Store: store, Lease: lease * time.Millisecond,
+			Now: func() time.Time { return time.UnixMilli(now.Load()) }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1104,7 +1391,15 @@ func testLiveDriverIsNotDoubled(t *testing.T, open Opener) {
 		}
 		res <- out
 	}()
-	time.Sleep(300 * time.Millisecond) // a lease period and more: k1 renews it
+	// Steps shorter than the lease, three of them: past its first period.
+	for range 3 {
+		at := now.Add(150)
+		waitUntil(t, func() bool { return renewed.Load() >= at+lease }) // k1 is alive: it renews
+		waitUntil(t, func() bool { return swept.Load() >= at })         // k2's sweep looks, and finds it alive
+		if n := runs.get("k2"); n != 0 {
+			t.Fatalf("k2 drove it %d times", n)
+		}
+	}
 	if err := k2.Signal(context.Background(), "one-1", "go", "went"); err != nil {
 		t.Fatal(err)
 	}
@@ -1114,6 +1409,29 @@ func testLiveDriverIsNotDoubled(t *testing.T, open Opener) {
 	if runs.get("k2") != 0 {
 		t.Fatalf("k2 drove it %d times", runs.get("k2"))
 	}
+}
+
+// watchedStore records the lease ends a process renews to and the clock
+// its sweeps look for expired leases at.
+type watchedStore struct {
+	kairo.Store
+	renewed, swept *atomic.Int64
+}
+
+func (s *watchedStore) RenewLeases(ctx context.Context, owner string, until int64) error {
+	if s.renewed != nil {
+		for v := s.renewed.Load(); until > v && !s.renewed.CompareAndSwap(v, until); v = s.renewed.Load() {
+		}
+	}
+	return s.Store.RenewLeases(ctx, owner, until)
+}
+
+func (s *watchedStore) ExpiredLeases(ctx context.Context, now int64, limit int) ([]kairo.LeaseRow, error) {
+	if s.swept != nil {
+		for v := s.swept.Load(); now > v && !s.swept.CompareAndSwap(v, now); v = s.swept.Load() {
+		}
+	}
+	return s.Store.ExpiredLeases(ctx, now, limit)
 }
 
 // Signals sent before the workflow reaches its waits are received there,
@@ -1155,6 +1473,234 @@ func testSignalBeforeTheWait(t *testing.T, open Opener) {
 	close(gate)
 	out, err := kairo.Await[[]string](context.Background(), k, "ahead-1")
 	if err != nil || !equalJSON(out, []string{"first", "second"}) {
+		t.Fatalf("%v %v", out, err)
+	}
+}
+
+// replayed opens a runtime on open() with a clock of the test's, whose
+// workflows give up their drive with RetryWorkflow to be replayed: the
+// returned func waits until the drive of id was handed over, calls then,
+// and moves the clock past the lease (ADR 0063).
+func replayed(t *testing.T, open Opener, observe func(kairo.Observation)) (*kairo.Kairo, func(id string, then func())) {
+	t.Helper()
+	const lease = 50 * time.Millisecond
+	var now atomic.Int64
+	now.Store(time.Now().UnixMilli())
+	s := &onceStore{Store: open()}
+	k, err := kairo.Open(context.Background(), kairo.Options{Store: s, Lease: lease, Observe: observe,
+		Now: func() time.Time { return time.UnixMilli(now.Load()) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { k.Close() })
+	return k, func(id string, then func()) {
+		t.Helper()
+		waitUntil(t, func() bool { return s.handedOver(id) })
+		s.handed.Delete(id)
+		if then != nil {
+			then()
+		}
+		now.Add(2 * lease.Milliseconds())
+	}
+}
+
+// A workflow whose replay makes a real call it did not make before, while
+// the call it made then is not reached, is stopped before the new call
+// runs: nothing is made, no outcome is recorded even if the workflow
+// catches the error, and it goes on once code that replays as it first ran
+// drives it (ADR 0084).
+func testDivergedReplayStopsBeforeEffects(t *testing.T, open Opener) {
+	var stuck atomic.Value
+	k, expire := replayed(t, open, func(o kairo.Observation) {
+		if o.Kind == kairo.ObsRunStuck {
+			stuck.Store(o.Error)
+		}
+	})
+	paid := &counts{m: map[string]int{}}
+	kairo.Action(k, "pay", kairo.Real, func(_ *kairo.TaskContext, amount int) (string, error) {
+		paid.add(strconv.Itoa(amount))
+		return "paid", nil
+	})
+	var amount, drives atomic.Int32
+	amount.Store(1)
+	kairo.Workflow(k, "w", func(ctx *kairo.Context, _ any) (string, error) {
+		// The amount comes from outside the record: not deterministic.
+		_, _ = kairo.Call[string](ctx, "pay", int(amount.Load())) // even caught, it stops
+		if drives.Add(1) == 1 {
+			return "", kairo.RetryWorkflow(errors.New("replay me"))
+		}
+		return "done", nil
+	})
+	if err := k.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	res := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, err := kairo.Run[string](ctx, k, "w", nil, kairo.WithID("diverged-1"))
+		res <- err
+	}()
+	expire("diverged-1", func() { amount.Store(2) }) // the replay pays another amount
+	waitUntil(t, func() bool { e, _ := stuck.Load().(string); return strings.Contains(e, "left its record") })
+	if paid.get("2") != 0 || paid.get("1") != 1 {
+		t.Fatalf("paid %v", paid.m)
+	}
+	if info, err := k.Get(context.Background(), "diverged-1"); err != nil || info.Finished() {
+		t.Fatalf("the diverged workflow: %+v %v", info, err)
+	}
+	// Code that replays as the workflow first ran: it goes on.
+	expire("diverged-1", func() { amount.Store(1) })
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
+	if paid.get("1") != 1 || paid.get("2") != 0 {
+		t.Fatalf("paid %v", paid.m)
+	}
+}
+
+// A branch of Parallel that makes a new real call is judged by its own
+// record only: another branch's recorded call, not reached yet, is not a
+// divergence (ADR 0084, decision 2).
+func testBranchesAreJudgedApart(t *testing.T, open Opener) {
+	k, expire := replayed(t, open, nil)
+	calls := &counts{m: map[string]int{}}
+	kairo.Action(k, "act", kairo.Real, func(_ *kairo.TaskContext, what string) (string, error) {
+		calls.add(what)
+		return what, nil
+	})
+	var drives atomic.Int32
+	gate := make(chan struct{})
+	kairo.Workflow(k, "w", func(ctx *kairo.Context, _ any) (string, error) {
+		second := drives.Add(1) > 1
+		err := kairo.Parallel(ctx, func(ctx *kairo.Context) error {
+			if _, err := kairo.Call[string](ctx, "act", "a1"); err != nil {
+				return err
+			}
+			if second {
+				// New, after this branch's record; b1 is not reached yet.
+				_, err := kairo.Call[string](ctx, "act", "a2")
+				close(gate)
+				return err
+			}
+			return nil
+		}, func(ctx *kairo.Context) error {
+			if second {
+				<-gate
+			}
+			_, err := kairo.Call[string](ctx, "act", "b1")
+			return err
+		})
+		if err == nil && !second {
+			return "", kairo.RetryWorkflow(errors.New("replay me"))
+		}
+		return "done", err
+	})
+	if err := k.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	res := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, err := kairo.Run[string](ctx, k, "w", nil, kairo.WithID("branches-1"))
+		res <- err
+	}()
+	expire("branches-1", nil)
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
+	if calls.get("a1") != 1 || calls.get("b1") != 1 || calls.get("a2") != 1 {
+		t.Fatalf("calls %v", calls.m)
+	}
+}
+
+// A signal sent again with its logical ID returns the first receipt, both
+// when a wait took it and when it was sent ahead of its wait: the wait's
+// outcome keeps the ID (ADR 0071; issue #102).
+func testSignalIDKeptByTheWait(t *testing.T, open Opener) {
+	k, err := kairo.Open(context.Background(), kairo.Options{Store: open()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	gate := make(chan struct{})
+	kairo.Action(k, "gate", kairo.Unprotected, func(*kairo.TaskContext, any) (any, error) {
+		<-gate
+		return nil, nil
+	})
+	kairo.Workflow(k, "w", func(ctx *kairo.Context, gated bool) ([]string, error) {
+		if gated {
+			if _, err := kairo.Call[any](ctx, "gate", nil); err != nil {
+				return nil, err
+			}
+		}
+		var got []string
+		for range 2 {
+			p, err := kairo.WaitFor[string](ctx, "s")
+			if err != nil {
+				return nil, err
+			}
+			got = append(got, p)
+		}
+		return got, nil
+	})
+	k.Start(context.Background())
+	ctx := context.Background()
+	send := func(id, p, sid string) kairo.SignalReceipt {
+		t.Helper()
+		r, err := k.SendSignal(ctx, id, "s", p, kairo.SignalID(sid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	again := func(id, p, sid string, want kairo.SignalReceipt) {
+		t.Helper()
+		if got := send(id, p, sid); got != want {
+			t.Fatalf("sent again: %+v, first: %+v", got, want)
+		}
+		if _, err := k.SendSignal(ctx, id, "s", "other", kairo.SignalID(sid)); err == nil {
+			t.Fatal("the same id with another payload was accepted")
+		}
+	}
+
+	// Taken by a wait that was there.
+	if _, err := k.Submit(ctx, "w", false, kairo.WithID("sid-waiting")); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, func() bool {
+		cs, err := k.Children(ctx, "sid-waiting")
+		return err == nil && slices.ContainsFunc(cs, func(c kairo.RunInfo) bool { return !c.Finished() })
+	})
+	first := send("sid-waiting", "a", "x")
+	if first.Index != 0 || first.Early {
+		t.Fatalf("first: %+v", first)
+	}
+	again("sid-waiting", "a", "x", first)
+	if r := send("sid-waiting", "b", "y"); r.Index != 1 {
+		t.Fatalf("second: %+v", r)
+	}
+	out, err := kairo.Await[[]string](ctx, k, "sid-waiting")
+	if err != nil || !equalJSON(out, []string{"a", "b"}) {
+		t.Fatalf("%v %v", out, err)
+	}
+
+	// Sent ahead of its wait.
+	if _, err := k.Submit(ctx, "w", true, kairo.WithID("sid-ahead")); err != nil {
+		t.Fatal(err)
+	}
+	first = send("sid-ahead", "a", "x")
+	if first.Index != 0 || !first.Early {
+		t.Fatalf("first: %+v", first)
+	}
+	again("sid-ahead", "a", "x", first)
+	if r := send("sid-ahead", "b", "y"); r.Index != 1 {
+		t.Fatalf("second: %+v", r)
+	}
+	close(gate)
+	out, err = kairo.Await[[]string](ctx, k, "sid-ahead")
+	if err != nil || !equalJSON(out, []string{"a", "b"}) {
 		t.Fatalf("%v %v", out, err)
 	}
 }
@@ -1517,6 +2063,226 @@ func testSubmitAwaitAndList(t *testing.T, open Opener) {
 	}
 }
 
+// Progress gives the tree and its recorded attempts, and reading it changes
+// nothing (ADR 0088).
+func testProgress(t *testing.T, open Opener) {
+	ctx := context.Background()
+	store := open()
+	k, err := kairo.Open(ctx, kairo.Options{Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	kairo.Action(k, "llm", kairo.Unprotected, func(_ *kairo.TaskContext, q map[string]string) (string, error) { return q["q"], nil })
+	kairo.Action(k, "flaky", kairo.Unprotected, func(tc *kairo.TaskContext, _ any) (string, error) {
+		if tc.Attempt == 1 {
+			return "", kairo.Retryable(errors.New("not yet"))
+		}
+		return "ok", nil
+	}, kairo.MaxAttempts(3), kairo.Backoff(time.Millisecond))
+	kairo.Action(k, "write", kairo.Real, func(_ *kairo.TaskContext, _ map[string]string) (string, error) { return "written", nil })
+	kairo.Workflow(k, "progress", func(ctx *kairo.Context, _ any) (string, error) {
+		if _, err := kairo.Call[string](ctx, "llm", map[string]string{"q": "a"}); err != nil {
+			return "", err
+		}
+		if _, err := kairo.Call[string](ctx, "flaky", nil); err != nil {
+			return "", err
+		}
+		if _, err := kairo.Call[string](ctx, "write", map[string]string{"path": "p"}); err != nil {
+			return "", err
+		}
+		return kairo.WaitFor[string](ctx, "approve")
+	})
+	if err := k.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const id = "progress-1"
+	out := make(chan string, 1)
+	go func() {
+		got, err := kairo.Run[string](ctx, k, "progress", nil, kairo.WithID(id))
+		if err != nil {
+			t.Error(err)
+		}
+		out <- got
+	}()
+	waitUntil(t, func() bool {
+		kids, _ := k.Children(ctx, id)
+		return slices.ContainsFunc(kids, func(c kairo.RunInfo) bool { return c.Plan == "kairo.wait/approve" })
+	})
+
+	rows := func() []*kairo.RunRow {
+		t.Helper()
+		kids, err := store.Children(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := store.Get(ctx, id)
+		if err != nil || root == nil {
+			t.Fatalf("%v %v", root, err)
+		}
+		out := []*kairo.RunRow{root}
+		for i := range kids {
+			out = append(out, &kids[i])
+		}
+		return out
+	}
+	before := rows()
+	p, err := k.Progress(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Root != id || p.Runs[0].RunID != id || p.Runs[0].Kind != "workflow" || p.Runs[0].Name != "progress" {
+		t.Fatalf("root: %q %+v", p.Root, p.Runs[0])
+	}
+	var shape []string
+	for _, r := range p.Runs[1:] {
+		shape = append(shape, r.Kind+" "+r.Name)
+	}
+	if want := []string{"call llm", "call flaky", "call write", "wait approve"}; !slices.Equal(shape, want) {
+		t.Fatalf("runs %q, want %q", shape, want)
+	}
+	run := func(p kairo.RunProgress, name string) kairo.ProgressRun {
+		for _, r := range p.Runs {
+			if r.Name == name {
+				return r
+			}
+		}
+		t.Fatalf("no run %s", name)
+		return kairo.ProgressRun{}
+	}
+	kinds := func(name string) string {
+		var s []string
+		for _, e := range run(p, name).Events {
+			s = append(s, fmt.Sprintf("%s/%d", e.Kind, e.Attempt))
+		}
+		return strings.Join(s, " ")
+	}
+	for name, want := range map[string]string{
+		"llm":     "started/0 succeeded/1",
+		"flaky":   "started/0 failed/1 timer/0 succeeded/2",
+		"write":   "started/0 dispatched/1 succeeded/1",
+		"approve": "started/0",
+	} {
+		if got := kinds(name); got != want {
+			t.Fatalf("%s: %s, want %s", name, got, want)
+		}
+	}
+	if failed := run(p, "flaky").Events[1]; !failed.Retryable || failed.Error != "not yet" || failed.Unknown {
+		t.Fatalf("the failed attempt: %+v", failed)
+	}
+	for _, r := range p.Runs {
+		for _, e := range r.Events {
+			if e.At.UnixMilli() <= 0 || e.Signal != "" || !e.Deadline.IsZero() {
+				t.Fatalf("%s: %+v", r.RunID, e)
+			}
+		}
+	}
+
+	// Reading changed nothing.
+	if after := rows(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("the rows changed:\n%+v\n%+v", before, after)
+	}
+	if again, err := k.Progress(ctx, id); err != nil || !reflect.DeepEqual(again, p) {
+		t.Fatalf("read again: %v\n%+v\n%+v", err, p, again)
+	}
+
+	if err := k.Signal(ctx, id, "approve", "yes"); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-out; got != "yes" {
+		t.Fatalf("%q", got)
+	}
+	done, err := k.Progress(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var approve []string
+	for _, e := range run(done, "approve").Events {
+		approve = append(approve, string(e.Kind)+" "+e.Signal)
+	}
+	if want := []string{"started ", "signal approve"}; !slices.Equal(approve, want) {
+		t.Fatalf("approve: %q, want %q", approve, want)
+	}
+	if done.Runs[0].Status != "completed" {
+		t.Fatalf("root: %+v", done.Runs[0])
+	}
+	if _, err := k.Progress(ctx, id+"-absent"); !errors.Is(err, kairo.ErrUnknownRun) {
+		t.Fatalf("absent: %v", err)
+	}
+}
+
+// A store's Tree is the run and every run under it, the root first and the
+// others in creation order, each with its own events in the order recorded;
+// nothing of another tree; nil for a run that is not there (ADR 0088).
+func testStoreTree(t *testing.T, open Opener) {
+	ctx := context.Background()
+	store := open()
+	if err := store.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	trees, ok := store.(kairo.TreeStore)
+	if !ok {
+		t.Skip("the store cannot read runs' events")
+	}
+	put := func(id, parent, workflow string, events ...string) {
+		t.Helper()
+		err := store.WithRun(ctx, id, func(*kairo.RunRow) (*kairo.Changes, error) {
+			ch := &kairo.Changes{Row: &kairo.RunRow{ID: id, Plan: "p", Hash: "h", State: []byte{1}, Status: "running",
+				CreatedAt: 42, UpdatedAt: 42, Parent: parent, Workflow: workflow}}
+			for _, e := range events {
+				ch.Events = append(ch.Events, json.RawMessage(e))
+			}
+			return ch, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ev := func(n int) string { return fmt.Sprintf(`{"kind":"timer","at":%d}`, n) }
+	put("tree-c0", "tree-r", "", ev(1)) // made before its parent's row
+	put("tree-r", "", "w", ev(2))
+	put("tree-other", "", "w", ev(3))
+	put("tree-c1", "tree-r", "", ev(4), ev(5))
+	put("tree-x", "tree-other", "", ev(6))
+	put("tree-g1", "tree-c1", "", ev(7))
+	put("tree-c2", "tree-r", "")
+	put("tree-c1", "tree-r", "", ev(8)) // appended to its earlier events
+
+	got := func(id string) string {
+		t.Helper()
+		tree, err := trees.Tree(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tree == nil {
+			return "nil"
+		}
+		var s []string
+		for _, r := range tree {
+			var evs []string
+			for _, e := range r.Events {
+				var at struct{ At int }
+				if err := json.Unmarshal(e, &at); err != nil {
+					t.Fatal(err)
+				}
+				evs = append(evs, strconv.Itoa(at.At))
+			}
+			s = append(s, r.Run.ID+"["+strings.Join(evs, ",")+"]")
+		}
+		return strings.Join(s, " ")
+	}
+	for id, want := range map[string]string{
+		"tree-r":      "tree-r[2] tree-c0[1] tree-c1[4,5,8] tree-g1[7] tree-c2[]",
+		"tree-c1":     "tree-c1[4,5,8] tree-g1[7]",
+		"tree-other":  "tree-other[3] tree-x[6]",
+		"tree-absent": "nil",
+	} {
+		if g := got(id); g != want {
+			t.Fatalf("%s: %s, want %s", id, g, want)
+		}
+	}
+}
+
 // An action's retryable failures are retried up to its MaxAttempts, its
 // Backoff apart; a call that fails is a CallError, a workflow that fails a
 // WorkflowError with the CallError in it.
@@ -1750,13 +2516,32 @@ func testSettingsChangeUnderACall(t *testing.T, open Opener) {
 func testEffectIsNotWeakened(t *testing.T, open Opener) {
 	var mu sync.Mutex
 	var stuck []string
+	// What each process observed of w-1 and its calls, for a failure to
+	// say how far it got (issue 89): in order, a repeat of the last one
+	// counted instead of listed.
+	var seen []string
+	var repeats []int
 	start := func(mode kairo.Mode, effect kairo.Effect) *kairo.Kairo {
+		process := "wait"
+		if mode == kairo.Suspend {
+			process = "suspend"
+		}
 		k, err := kairo.Open(context.Background(), kairo.Options{Store: open(), Mode: mode, Lease: 100 * time.Millisecond,
 			Observe: func(o kairo.Observation) {
+				mu.Lock()
+				defer mu.Unlock()
 				if o.Kind == kairo.ObsRunStuck {
-					mu.Lock()
 					stuck = append(stuck, o.Error)
-					mu.Unlock()
+				}
+				if strings.HasPrefix(o.RunID, "w-1") {
+					what := fmt.Sprintf("%s %s %s %s", process, o.Kind, o.RunID, o.Error)
+					switch {
+					case len(seen) > 0 && strings.HasSuffix(seen[len(seen)-1], " "+what):
+						repeats[len(repeats)-1]++
+					case len(seen) < 50:
+						seen = append(seen, o.At.Format("15:04:05.000")+" "+what)
+						repeats = append(repeats, 0)
+					}
 				}
 			}})
 		if err != nil {
@@ -1817,12 +2602,33 @@ func testEffectIsNotWeakened(t *testing.T, open Opener) {
 	}
 	// Ticks, as a scheduler's, until pay's expired lease has been seen to
 	// be stuck and nap's timer has fired and nap has finished.
-	waitUntil(t, func() bool {
+	ticks := 0
+	waitUntilOr(t, func() bool {
+		ticks++
 		if _, _, err := k.Tick(context.Background()); err != nil {
 			t.Fatalf("tick: %v", err)
 		}
 		r, err := k.Get(context.Background(), "nap-1")
 		return err == nil && r.Finished() && weakened()
+	}, func() string {
+		run := func(id string) string {
+			r, err := k.Get(context.Background(), id)
+			return fmt.Sprintf("%s: %s %q (err %v)", id, r.Status, r.Error, err)
+		}
+		runs := strings.Join([]string{run("nap-1"), run("w-1"), run(call)}, "\n")
+		mu.Lock()
+		defer mu.Unlock()
+		var b strings.Builder
+		fmt.Fprintf(&b, "after %d ticks, weakened seen: %v, %d stuck observations\n%s\nobserved of w-1 and its calls:",
+			ticks, slices.ContainsFunc(stuck, func(e string) bool { return strings.Contains(e, kairo.ErrEffectWeakened.Error()) }),
+			len(stuck), runs)
+		for i, s := range seen {
+			fmt.Fprintf(&b, "\n%s", s)
+			if repeats[i] > 0 {
+				fmt.Fprintf(&b, " (and %d more times)", repeats[i])
+			}
+		}
+		return b.String()
 	})
 	if out, err := kairo.Run[string](context.Background(), k, "nap", nil, kairo.WithID("nap-1")); err != nil || out != "rested" {
 		t.Fatalf("the other run did not go on: %q %v", out, err)

@@ -24,6 +24,7 @@ const hubShards = 64
 type Hub struct {
 	seed   maphash.Seed
 	shards [hubShards]hubShard
+	closed atomic.Bool
 }
 
 type hubShard struct {
@@ -60,9 +61,35 @@ func (h *Hub) Subscribe(runID string, buffer int) *Sub {
 	s := &Sub{hub: h, runID: runID, ch: make(chan Chunk, buffer)}
 	sh := h.shard(runID)
 	sh.mu.Lock()
+	if h.closed.Load() {
+		sh.mu.Unlock()
+		s.closed.Store(true)
+		close(s.ch) // nothing will be published: ends at once
+		return s
+	}
 	sh.subs[runID] = append(sh.subs[runID], s)
 	sh.mu.Unlock()
 	return s
+}
+
+// CloseAll ends every subscription, as End does for one run, and those
+// made later at once: the engine stopped, nothing will be published.
+func (h *Hub) CloseAll() {
+	h.closed.Store(true)
+	for i := range h.shards {
+		sh := &h.shards[i]
+		sh.mu.Lock()
+		subs := sh.subs
+		sh.subs = map[string][]*Sub{}
+		sh.mu.Unlock()
+		for _, ss := range subs {
+			for _, s := range ss {
+				if s.closed.CompareAndSwap(false, true) {
+					close(s.ch)
+				}
+			}
+		}
+	}
 }
 
 // Publish delivers a chunk to current subscribers without blocking.

@@ -77,6 +77,8 @@ k.workflow('name', async (ctx, input) => { ... });
 
 A workflow must be deterministic between its calls: read the clock and randomness through `ctx.now()` and `ctx.random()`, and do I/O in actions.
 
+If a replay leaves its record — it is about to make a call with an effect (an action that is not unprotected, or a child workflow) while a recorded call with an effect it would have reached first was never reached — nothing is made: the call fails with `DivergedError`, the drive records no outcome even if the workflow catches it, the run is logged and observed as `run.stuck`, and it is replayed again a lease period later. Deploy code that replays as the workflow first ran, start new runs on a new version, or cancel it (ADR 0084). Calls made at once (`ctx.parallel`, `Promise.all`) are judged once the function can go no further without the new call: until then it waits.
+
 To change a workflow's function while runs of it are under way, give it a version. A run keeps the version it started with to its end, and a process drives only the runs whose version it has. New runs start with the current version; keep the old one, `draining`, until no run of it is left (`version` in `get` and `list`).
 
 ```ts
@@ -86,7 +88,7 @@ k.workflow('refund', refundV2, { version: '2' });                 // new runs; o
 
 A change to an action's settings (timeout, retries, backoff) applies to its calls already under way. One exception: while a real call's attempt is out, the call does not go on under settings that are no longer real (it could run twice). The tick reports it as `run.stuck`; restore the action, or settle the call with `k.resolve`, `k.resolveFailed` or `k.cancel`.
 
-A call that fails or is cancelled throws `CallError` (`runId`, `action`, `status`: `'failed'` or `'cancelled'`, `error`: the failure as recorded); a cancelled one has a `CancelledError` as its `cause`. A workflow whose function throws fails: `run` and `result` throw `WorkflowError` (`id`, `error`; `cause` is what the function threw, when it failed in this process). If completion and cancellation race, `run` and child workflows return whichever durable outcome was recorded first, both live and after a restart.
+A call that fails or is cancelled throws `CallError` (`runId`, `action`, `status`: `'failed'` or `'cancelled'`, `error`: the failure as recorded); a cancelled one has a `CancelledError` as its `cause`. A workflow whose function throws fails: `run` and `result` throw `WorkflowError` (`id`, `error`; `cause` is what the function threw, when it failed in this process). A function that ends with a cancellation it does not catch (what it throws has a `CancelledError` among its causes) does not fail the workflow: the workflow is cancelled, with its unfinished calls and child workflows, whichever process the cancellation came from, and `run` throws `CancelledError`. Catch it to end otherwise (ADR 0089). If completion and cancellation race, `run` and child workflows return whichever durable outcome was recorded first, both live and after a restart.
 
 A Store operation that fails while a workflow is being driven does not permanently fail that workflow. The current drive gives up without recording an outcome and the embedded runtime replays it after the drive lease expires; completed calls are read from their records. Throw `WorkflowRetryError` to request the same behavior for another transient application error. This is separate from `RetryableError`, which retries one action attempt. Suspend mode throws `Suspended`; with kairod it throws `StoppedError`, and the same run ID resumes it.
 
@@ -106,12 +108,34 @@ With either backend, calls and child workflows belong to their parent's tree. A 
 | `k.children(id)` | The runs made directly by `id`, over kairod or embedded |
 | `k.list({ workflow?, status?, since?, until?, after?, limit? })` | Workflows (not child workflows or calls), oldest first, with `meta`, `createdAt` and `updatedAt` |
 | `k.replay(id, { signal? })` | Evaluates an embedded code workflow from its saved call records without running or changing anything |
+| `k.progress(id)` | The workflow's tree (its calls, waits and child workflows; the root first, then in creation order), each run with its recorded events: `started`, `dispatched`, `succeeded`, `failed`, `waiting`, `timer`, `signal`, `recovered`, `resolved`, `cancelled` |
+
+`progress` reads the tree and its recorded events in one read-only transaction and changes nothing (ADR 0088). It returns only what was recorded: the attempt of each outcome, a failure's message, type (`process_lost`: the process running the attempt stopped), whether it was retryable or unknown, a signal's name, a wait's deadline. An attempt's start is recorded only for real steps (`dispatched`), and each event's `at` is the clock of the process that applied it. It needs the embedded runtime, on a store with `tree` (`SQLiteStore`, `PostgresStore`); a run that is not there, or was removed with its finished tree, throws a 404 `KairoError`.
+
+### The run viewer
+
+`kairo-view` shows the workflows in a database in the browser: each workflow's calls on a time line, with attempts that failed, were interrupted because their process stopped, or wait; their inputs and outputs; and it updates while the page is open. It reads only through `list` and `progress`, and it can send a signal to a wait, resolve a call stopped for review, and cancel a workflow, through `signal`, `resolve`/`resolveFailed` and `cancel`. It does not drive workflows: the processes that run them take up what it sends.
+
+```sh
+npx kairo-view .kairo/app.db                       # SQLite
+npx kairo-view --postgres "$DATABASE_URL"          # PostgreSQL, with pg installed where it runs
+```
+
+or in the process that runs the workflows, which also lets it cancel and resolve their calls:
+
+```ts
+import { serveViewer } from 'kairo-sdk';
+const viewer = await serveViewer(k); // after k.start()
+console.log(viewer.url);
+```
+
+It listens on loopback only (127.0.0.1, or `::1`), and every request needs the key in the URL it prints: anyone with that URL can read the runs' inputs and outputs and act on them, so do not share it or expose the port. Started on its own, it has the plans of workflows and waits but not your actions': it refuses to cancel a workflow while one of its calls is unfinished, or to resolve a call, rather than do it in part (409). Open it with `serveViewer` in a process that defines the actions for those.
 
 `replay` is a record-only diagnostic. It evaluates the function registered for the run's saved workflow version, and returns the durable `run`, only the `calls` the function reached, and the local `outcome`, `output` or `error`. A missing, unfinished, blocked or trimmed call produces `outcome: 'boundary'` and `boundary`; even if the workflow catches that call's error, the replay remains at the boundary. Actions and child workflow functions do not run, waits do not advance, and no run, lease, timer or signal is changed. A child is one recorded call; replay its `runId` explicitly to inspect its internals. The durable root remains authoritative if its result differs from the local evaluation. This API is available while an embedded store still retains the tree, not with kairod.
 
 To stop a resident process without leaving a real step to review, `await k.drain({ signal? })` before `k.close()`: no new step starts here (workflows stop at their next call, including while a child run's durable start is still unconfirmed, to go on where it is driven next), and the steps already running finish and have their outcomes recorded. With kairod, its worker first retires its credit and waits until kairod accepts every in-flight result. An older kairod that did not negotiate this capability throws `DrainUnsupportedError`; use `close` or another shutdown policy. An aborted `signal` throws `StoppedError`; the same signal passed to `run` also stops an unconfirmed start without recording workflow success or failure. When kairod answers `429`, the SDK honors `Retry-After` and retries that definitely-not-started run with the same RunID; unconfirmed-start and overload retries use stable bounded jitter. `close` alone is a process that stops.
 
-A process that drives a workflow holds a lease on it. If the process stops, another process that has the workflow takes it up once the lease expires; while the lease lives, a `run` elsewhere waits instead of running the workflow twice.
+A process that drives a workflow holds a lease on it. If the process stops, another process that has the workflow takes it up once the lease expires; while the lease lives, a `run` elsewhere waits instead of running the workflow twice. Where the store can tell that a process is gone (a SQLite file: an OS lock of each process's beside it; PostgreSQL: a session advisory lock), a resident process takes a gone process's work up within `ownerCheckMs` (a sixth of the lease by default) instead of waiting for its lease; a process that loses its own mark stops (ADR 0086).
 
 Limits are process-local by default: `concurrency` on `Kairo` (steps at once), and `limit`, `rate` and `weightRate` on an action. `destinationLimits(destination)` may resolve current limits at admission; positive action and resolved limits use the stricter value. An action calls `ctx.setWeight(n)` to report actual non-negative weight; debt delays later work.
 

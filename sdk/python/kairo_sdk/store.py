@@ -20,6 +20,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Generic, Protocol, TypeVar
 
+from .liveness import PgLiveness, SQLiteLiveness
+
 T = TypeVar("T")
 
 
@@ -66,6 +68,14 @@ class RunRow:
     workflow: str | None = None  # a workflow run's workflow (None for a call; ADR 0059)
     meta: str | None = None  # JSON: what the application started it with (ADR 0059)
     created_order: int = 0  # store-local ordinal; zero identifies a legacy row (ADR 0083)
+
+
+@dataclass
+class TreeRun:
+    """A run of a tree and its events (Store.tree, ADR 0088)."""
+
+    run: RunRow
+    events: list[dict[str, Any]]  # the core's events, in the order recorded
 
 
 @dataclass
@@ -161,6 +171,10 @@ class Store(Protocol):
         """Root runs (no parent) in creation order (ADR 0059): of workflow, in
         status, created in [since, until), after the run after, at most limit."""
         ...
+    # Optional (ADR 0088): tree(id) -> list[TreeRun] | None. Run id and every
+    # run under it, each with its events in the order recorded, read in one
+    # read-only transaction: the root first, then the others in creation
+    # order; None if id is absent. A store without it cannot read runs' events.
     async def close(self) -> None: ...
 
 
@@ -174,7 +188,8 @@ class _RetryingStore:
 
     def __getattr__(self, name: str) -> Any:
         value = getattr(self._store, name)
-        if not callable(value):
+        if not callable(value) or name == "liveness":
+            # Not a store operation: what tells liveness (ADR 0086), as it is.
             return value
 
         async def call(*given: Any, **kw: Any) -> Any:
@@ -387,6 +402,28 @@ def _list_query(p: str, ph: str, workflow: str | None, status: str | None, since
     return q, tuple(args)
 
 
+def _tree_runs(p: str, ph: str) -> str:
+    """Store.tree's runs: the tree's rows."""
+    return f"SELECT {_RUN_COLS} FROM {p}run WHERE id IN ({_tree(p, ph)}) ORDER BY {_RUN_ORDER}"
+
+
+def _tree_events(p: str, ph: str) -> str:
+    """Store.tree's events: the tree's, each run's in the order recorded."""
+    return f"SELECT run, seq, body FROM {p}event WHERE run IN ({_tree(p, ph)}) ORDER BY run, seq"
+
+
+def _tree_result(id: str, runs: list[Any], events: list[Any]) -> list[TreeRun] | None:
+    """Store.tree's result from the rows read: the root first."""
+    by_run: dict[str, list[dict[str, Any]]] = {}
+    for run, _seq, body in events:
+        by_run.setdefault(run, []).append(json.loads(body))
+    out = [TreeRun(row, by_run.get(row.id, [])) for r in runs if (row := _row(r)) is not None]
+    i = next((i for i, t in enumerate(out) if t.run.id == id), -1)
+    if i < 0:
+        return None
+    return [out[i], *out[:i], *out[i + 1:]]
+
+
 def _row(r: Any) -> RunRow | None:
     if r is None:
         return None
@@ -440,17 +477,26 @@ class SQLiteStore:
         if self.path != ":memory:":
             self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute(f"PRAGMA synchronous={self.sync}")
-        for q in _ddl(self.p, "BLOB", "INTEGER"):
-            self.db.execute(q)
-        cols = [c[1] for c in self.db.execute(f"PRAGMA table_info({self.p}run)").fetchall()]
-        for col in _ADDED:
-            if col not in cols:
-                self.db.execute(f"ALTER TABLE {self.p}run ADD COLUMN {col} TEXT")
-        if "created_order" not in cols:
-            self.db.execute(f"ALTER TABLE {self.p}run ADD COLUMN created_order INTEGER NOT NULL DEFAULT 0")
-        self.db.execute(f"INSERT INTO {self.p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING")
-        for q in _ddl_removal(self.p):
-            self.db.execute(q)
+        # Processes initializing one file at once take turns: the look at the
+        # columns and the adding of them are one transaction holding the
+        # write lock, so two do not both add a column (duplicate column name).
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            for q in _ddl(self.p, "BLOB", "INTEGER"):
+                self.db.execute(q)
+            cols = [c[1] for c in self.db.execute(f"PRAGMA table_info({self.p}run)").fetchall()]
+            for col in _ADDED:
+                if col not in cols:
+                    self.db.execute(f"ALTER TABLE {self.p}run ADD COLUMN {col} TEXT")
+            if "created_order" not in cols:
+                self.db.execute(f"ALTER TABLE {self.p}run ADD COLUMN created_order INTEGER NOT NULL DEFAULT 0")
+            self.db.execute(f"INSERT INTO {self.p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING")
+            for q in _ddl_removal(self.p):
+                self.db.execute(q)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
 
     async def remove_finished(self, cutoff: int, limit: int) -> int:
         db, p = self.db, self.p
@@ -605,6 +651,20 @@ class SQLiteStore:
         rows = self.db.execute(f"SELECT {_RUN_COLS} FROM {self.p}run WHERE parent = ? ORDER BY {_RUN_ORDER}", (parent,)).fetchall()
         return [row for r in rows if (row := _row(r)) is not None]
 
+    async def tree(self, id: str) -> list[TreeRun] | None:
+        db, p = self.db, self.p
+        assert db is not None
+        # Without awaiting from BEGIN to COMMIT, and one snapshot of the file
+        # (deferred: it takes no write lock) for both reads: a run and its
+        # events agree.
+        db.execute("BEGIN")
+        try:
+            runs = db.execute(_tree_runs(p, "?"), (id,)).fetchall()
+            events = db.execute(_tree_events(p, "?"), (id,)).fetchall()
+        finally:
+            db.execute("COMMIT")
+        return _tree_result(id, runs, events)
+
     async def due_timers(self, now: int, limit: int) -> list[TimerRow]:
         assert self.db is not None
         rows = self.db.execute(f"SELECT run, timer, act, at FROM {self.p}timer WHERE at <= ? ORDER BY at LIMIT ?", (now, limit)).fetchall()
@@ -638,6 +698,15 @@ class SQLiteStore:
     async def expire_leases(self, owner: str, now: int) -> None:
         assert self.db is not None
         self.db.execute(f"UPDATE {self.p}lease SET until = ? WHERE owner = ?", (now - 1, owner))
+
+    def liveness(self) -> SQLiteLiveness | None:
+        """What tells owners' liveness (ADR 0086): a lock file of each owner's."""
+        return None if self.path == ":memory:" else SQLiteLiveness(self.path)
+
+    async def lease_owners(self, now: int) -> list[str]:
+        """Owners of leases not expired at now (ADR 0086)."""
+        assert self.db is not None
+        return [r[0] for r in self.db.execute(f"SELECT DISTINCT owner FROM {self.p}lease WHERE until >= ? AND owner <> ''", (now,))]
 
     async def next_wake(self) -> int | None:
         assert self.db is not None
@@ -766,14 +835,44 @@ class PostgresStore:
             return await cur.fetchall() if cur.description else []
 
     async def init(self) -> None:
-        for q in _ddl(self.p, "BYTEA", "BIGINT"):
-            await self._exec(q)
-        for col in _ADDED:
-            await self._exec(f"ALTER TABLE {self.p}run ADD COLUMN IF NOT EXISTS {col} TEXT")
-        await self._exec(f"ALTER TABLE {self.p}run ADD COLUMN IF NOT EXISTS created_order BIGINT NOT NULL DEFAULT 0")
-        await self._exec(f"INSERT INTO {self.p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING")
-        for q in _ddl_removal(self.p):
-            await self._exec(q)
+        # Processes initializing one database at once take turns: two
+        # sessions making the same table at once can both find it missing.
+        # One session holds an advisory lock of the prefix's while it
+        # initializes, and each statement is a transaction of its own
+        # (autocommit), so no table lock is held from one statement to the
+        # next (holding them, initialization deadlocks with a process already
+        # running on the tables).
+        p = self.p
+        key = "hashtextextended('kairo.schema:' || %s::text, 0)"
+        async with self.pool.connection() as conn:
+            autocommit = conn.autocommit
+            if not autocommit:
+                await conn.set_autocommit(True)
+            unlocked = False
+            try:
+                await conn.execute(f"SELECT pg_advisory_lock({key})", (p,))
+                try:
+                    for q in _ddl(p, "BYTEA", "BIGINT"):
+                        await conn.execute(q)
+                    for col in _ADDED:
+                        await conn.execute(f"ALTER TABLE {p}run ADD COLUMN IF NOT EXISTS {col} TEXT")
+                    await conn.execute(f"ALTER TABLE {p}run ADD COLUMN IF NOT EXISTS created_order BIGINT NOT NULL DEFAULT 0")
+                    await conn.execute(f"INSERT INTO {p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING")
+                    for q in _ddl_removal(p):
+                        await conn.execute(q)
+                finally:
+                    try:
+                        await conn.execute(f"SELECT pg_advisory_unlock({key})", (p,))
+                        unlocked = True
+                    except Exception:
+                        pass
+            finally:
+                if not unlocked:
+                    # A session that could not let go of the lock is not put
+                    # back in the pool: closed, it lets go.
+                    await conn.close()
+                elif not autocommit:
+                    await conn.set_autocommit(False)
 
     async def remove_finished(self, cutoff: int, limit: int) -> int:
         p = self.p
@@ -924,6 +1023,17 @@ class PostgresStore:
         rows = await self._exec(f"SELECT {_RUN_COLS} FROM {self.p}run WHERE parent = %s ORDER BY {_RUN_ORDER}", (parent,))
         return [row for r in rows if (row := _row(r)) is not None]
 
+    async def tree(self, id: str) -> list[TreeRun] | None:
+        p = self.p
+        async with self.pool.connection() as conn:
+            async with conn.transaction():
+                # One snapshot for both reads, writing nothing: a run and its
+                # events agree.
+                await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                runs = await (await conn.execute(_tree_runs(p, "%s::text"), (id,))).fetchall()
+                events = await (await conn.execute(_tree_events(p, "%s::text"), (id,))).fetchall()
+        return _tree_result(id, runs, events)
+
     async def due_timers(self, now: int, limit: int) -> list[TimerRow]:
         rows = await self._exec(f"SELECT run, timer, act, at FROM {self.p}timer WHERE at <= %s ORDER BY at LIMIT %s", (now, limit))
         return [TimerRow(r[0], int(r[1]), int(r[2]), int(r[3])) for r in rows]
@@ -950,6 +1060,14 @@ class PostgresStore:
 
     async def expire_leases(self, owner: str, now: int) -> None:
         await self._exec(f"UPDATE {self.p}lease SET until = %s WHERE owner = %s", (now - 1, owner))
+
+    def liveness(self) -> PgLiveness:
+        """What tells owners' liveness (ADR 0086): a session advisory lock of each owner's."""
+        return PgLiveness(self.pool)
+
+    async def lease_owners(self, now: int) -> list[str]:
+        """Owners of leases not expired at now (ADR 0086)."""
+        return [r[0] for r in await self._exec(f"SELECT DISTINCT owner FROM {self.p}lease WHERE until >= %s AND owner <> ''", (now,))]
 
     async def next_wake(self) -> int | None:
         t = await self._exec(f"SELECT MIN(at) FROM {self.p}timer")

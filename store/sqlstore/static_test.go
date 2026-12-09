@@ -15,7 +15,8 @@ import (
 // That is what keeps SQL injection out (ADR 0020).
 func TestOnlyPreparedQueriesAreExecuted(t *testing.T) {
 	execs := map[string]bool{"ExecContext": true, "QueryContext": true, "QueryRowContext": true, "PrepareContext": true,
-		"Exec": true, "Query": true, "QueryRow": true, "Prepare": true}
+		"Exec": true, "Query": true, "QueryRow": true, "Prepare": true,
+		"exec": true} // Store.exec runs the statement it is given
 	files, _ := filepath.Glob("*.go")
 	fset := token.NewFileSet()
 	for _, f := range files {
