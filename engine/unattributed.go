@@ -203,18 +203,47 @@ func (e *Engine) protects(store, key string, group bool) bool {
 	if !group || store != storeBlobs {
 		return false
 	}
-	// The first key after key itself: one under it ("key/...") sorts
-	// right after key and its other extensions that sort before "/".
-	i, _ := slices.BinarySearch(idx.blobs, key)
-	for ; i < len(idx.blobs) && strings.HasPrefix(idx.blobs[i], key); i++ {
-		if k := idx.blobs[i]; len(k) > len(key) && k[len(key)] == '/' {
+	return idx.under(key)
+}
+
+// under says whether a kept blob key is under key ("key/..."): the first
+// key not before key + "/", found by a binary search without building it.
+func (idx *protectIndex) under(key string) bool {
+	i, _ := slices.BinarySearchFunc(idx.blobs, key, compareToDir)
+	return i < len(idx.blobs) && len(idx.blobs[i]) > len(key) && idx.blobs[i][len(key)] == '/' && strings.HasPrefix(idx.blobs[i], key)
+}
+
+// compareToDir compares e with dir + "/".
+func compareToDir(e, dir string) int {
+	n := min(len(e), len(dir))
+	if c := strings.Compare(e[:n], dir[:n]); c != 0 {
+		return c
+	}
+	if len(e) <= len(dir) {
+		return -1 // e is dir, or a prefix of it
+	}
+	switch b := e[len(dir)]; {
+	case b < '/':
+		return -1
+	case b > '/':
+		return 1
+	case len(e) == len(dir)+1:
+		return 0
+	}
+	return 1
+}
+
+// keptBesides says whether deleting the object, or the group, at key in
+// store would delete data kept for a run other than owner: what protects
+// looks for, but not what is kept for owner itself at key.
+func (e *Engine) keptBesides(store, key string, group bool, owner string) bool {
+	idx := e.protectIndex()
+	for _, o := range idx.owners[storeKey{store, key}] {
+		if o != owner {
 			return true
 		}
-		if k := idx.blobs[i]; len(k) > len(key) && k[len(key)] > '/' {
-			break
-		}
 	}
-	return false
+	return group && store == storeBlobs && idx.under(key)
 }
 
 // keptForOthers returns the runs, other than owner, that the object at key
@@ -388,19 +417,18 @@ func (s *shard) markSharedKeys(rc *recovery) error {
 	return nil
 }
 
-// keepNamed notes the data of the runs named to be abandoned as kept for
-// them, before any shard reads its logs: a run of another shard with the
-// same keys is then not restored from it.
-func (e *Engine) keepNamed() {
+// keepNamed notes the data of the runs named to be abandoned that the
+// shards found in their logs (by id, tier and generation) as kept for
+// them, after every shard has read its logs: a run of another shard with
+// the same keys is then not restored from it. A name that matches no run
+// read keeps nothing.
+func (e *Engine) keepNamed(rcs []*recovery) {
 	for _, a := range e.cfg.Abandon {
-		gen := runGen{}
-		if a.Generation != "legacy" {
-			g, ok := genOf(a.Generation)
-			if !ok {
-				continue // checked by New
+		rc := rcs[e.shardFor(a.RunID).id]
+		for _, x := range slices.Concat(rc.cands[a.RunID], rc.superseded[a.RunID]) {
+			if x.tier == a.Tier && x.meta.Gen.String() == a.Generation {
+				e.keepRunData(a.RunID, x.meta.Gen)
 			}
-			gen = g
 		}
-		e.keepRunData(a.RunID, gen)
 	}
 }

@@ -644,7 +644,6 @@ func (e *Engine) Start() error {
 	// Every shard's logs are read, and every run named to be abandoned is
 	// checked, before any shard logs an abandonment (ADR 0094).
 	rcs := make([]*recovery, len(e.shards))
-	e.keepNamed()
 	for i, s := range e.shards {
 		rc, err := s.loadRecovery()
 		if err != nil {
@@ -652,9 +651,10 @@ func (e *Engine) Start() error {
 		}
 		rcs[i] = rc
 	}
-	// What every shard keeps is noted: a run whose snapshot's key is that
-	// of data kept for another run is marked, then the names are checked
-	// (ADR 0096).
+	// What every shard keeps is noted, with the named runs it found: a run
+	// whose snapshot's key is that of data kept for another run is marked,
+	// then the names are checked (ADR 0096).
+	e.keepNamed(rcs)
 	for i, s := range e.shards {
 		if err := s.markSharedKeys(rcs[i]); err != nil {
 			return fmt.Errorf("shard %d: %w", s.id, err)

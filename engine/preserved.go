@@ -335,6 +335,13 @@ func (e *Engine) checkDelete(n AbandonRun) (p preservation, del bool, err error)
 	if !ok || p.Snapshot != snapKey(p.RunID, gen) || p.Blobs != runGroup(p.RunID, gen) {
 		return p, false, fmt.Errorf("its record names keys that are not its generation's (snapshot %q, blobs %q)", p.Snapshot, p.Blobs)
 	}
+	// Its snapshot and group delete only its own: nothing kept for another
+	// run at those keys, or under its group (which a group delete takes in
+	// some stores).
+	owner := runOwner(p.RunID, p.Generation)
+	if e.keptBesides(storeSnapshots, p.Snapshot, false, owner) || e.keptBesides(storeBlobs, p.Blobs, true, owner) {
+		return p, false, fmt.Errorf("deleting its snapshot %q or its blob group %q would delete data kept for another run", p.Snapshot, p.Blobs)
+	}
 	if inLog {
 		log.Printf("kairo: run %s: its data is kept: its records are still in its log; name it again at a Start after they retire", n)
 		return p, false, nil

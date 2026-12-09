@@ -451,17 +451,21 @@ func TestRunNeedingAKeptKeysSnapshotStopsStart(t *testing.T) {
 // The lookup a run's cleanup makes does not grow with the records (ADR
 // 0041): an index by key, built once after they change.
 func BenchmarkProtects(b *testing.B) {
-	for _, n := range []int{0, 10_000} {
-		b.Run(fmt.Sprint("records=", n), func(b *testing.B) {
+	for _, c := range []struct {
+		name   string
+		n      int
+		prefix string // records' ids: the id looked up, plus this and a number
+	}{{"records=0", 0, ""}, {"records=10000", 10_000, "abandoned-"}, {"records=10000/shared-prefix", 10_000, "#"}} {
+		b.Run(c.name, func(b *testing.B) {
 			e := &Engine{}
-			c := &e.catalog
-			c.entries, c.unattributed, c.keep = map[string]preservation{}, map[string]unattributedEntry{}, map[string]map[string]bool{}
-			for i := 0; i < n; i++ {
-				id := fmt.Sprintf("abandoned-%d", i)
-				c.entries[id] = preservation{RunID: id, Tier: TierFile, Generation: "legacy", Snapshot: snapKey(id, runGen{}), Blobs: runGroup(id, runGen{})}
+			cat := &e.catalog
+			cat.entries, cat.unattributed, cat.keep = map[string]preservation{}, map[string]unattributedEntry{}, map[string]map[string]bool{}
+			for i := 0; i < c.n; i++ {
+				id := fmt.Sprintf("finished%s%d", c.prefix, i)
+				cat.entries[id] = preservation{RunID: id, Tier: TierFile, Generation: "legacy", Snapshot: snapKey(id, runGen{}), Blobs: runGroup(id, runGen{})}
 			}
-			c.stale.Store(true)
-			group, snap := runGroup("finished", runGen{1}), snapKey("finished", runGen{1})
+			cat.stale.Store(true)
+			group, snap := runGroup("finished", runGen{}), snapKey("finished", runGen{})
 			e.protects(storeBlobs, group, true) // the index, built
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -497,5 +501,76 @@ func TestProtectsGroupsUnderIt(t *testing.T) {
 		if got := e.protects(storeBlobs, "run/a", true); got != c.want {
 			t.Errorf("kept %v: protects run/a = %v, want %v", c.kept, got, c.want)
 		}
+	}
+}
+
+// A name to abandon that matches no run in the logs keeps nothing: the run
+// "x" of generation g, restorable from its snapshot (its start record
+// retired), is not stopped by the name of a run without a generation
+// "x#<g>" that is not there, and naming x as well does not abandon it.
+func TestAbandonNameNotInTheLogsKeepsNothing(t *testing.T) {
+	g := runGen{7}
+	// x, its start record retired, restorable from its snapshot. Fresh for
+	// each Start: one closed right after restoring x may leave a newer
+	// checkpoint record than its snapshot.
+	plant := func() *sharedStorage {
+		st := newSharedStorage()
+		p := planOf(t, gatePlan)
+		m := &startMeta{RunID: "x", Plan: "gate", PlanHash: p.Hash, Tenant: "t", Tier: TierFile, Gen: g}
+		if err := st.sink("file-0").Append(wal.Frame(nil, encodeCheckpoint(nil, m, 50))); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.snaps.Put(snapKey("x", g), encodeSnapshot(50, gateState(t, "x", false))); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	ghost := AbandonRun{RunID: "x#" + g.String(), Tier: TierFile, Generation: "legacy"}
+	e, err := preservedStart(t, plant(), func(c *Config) { c.Abandon = []AbandonRun{ghost} })
+	if err != nil {
+		t.Fatalf("Start naming a run not in the logs: %v", err)
+	}
+	if ri, err := e.Get(context.Background(), "x"); err != nil || ri.Status != "running" {
+		t.Fatalf("Get x: %+v %v, want it restored", ri, err)
+	}
+	e.Close()
+	st := plant()
+	x := AbandonRun{RunID: "x", Tier: TierFile, Generation: g.String()}
+	if _, err := preservedStart(t, st, func(c *Config) { c.Abandon = []AbandonRun{ghost, x} }); !errors.Is(err, errAbandonNotStuck) {
+		t.Fatalf("Start naming x too: %v, want errAbandonNotStuck", err)
+	}
+	if n := abandonRecords(t, st.sink("file-0"), "x"); n != 0 {
+		t.Fatalf("%d abandonment records of x, want none", n)
+	}
+}
+
+// A preserved run's data is not deleted by name if its group's delete
+// would take data kept for another run: the blobs of the run without a
+// generation "x#<g>/child" are under run/x#<g>, x's group.
+func TestDeletePreservedRefusesWhatWouldTakeAnotherRunsData(t *testing.T) {
+	st := newSharedStorage()
+	abandonX(t, st)
+	child := "x#" + preservedGen.String() + "/child"
+	plantUncleaned(t, st, child)
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := unattributed(t, e)["blobs:"+runGroup(child, runGen{})]; !ok {
+		t.Fatal("the child's blobs are not listed")
+	}
+	retireX(t, st, e)
+	e.Close()
+	_, err = preservedStart(t, st, func(c *Config) { c.DeletePreserved = []AbandonRun{preservedName()} })
+	if err == nil || !strings.Contains(err.Error(), "no preserved data is deleted") {
+		t.Fatalf("Start: %v, want the delete refused", err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if _, err := st.blobs.Get(runGroup(child, runGen{}) + "/" + name); err != nil {
+			t.Fatalf("the child's blob %s: %v", name, err)
+		}
+	}
+	if snap, blobs, listed, _ := xData(t, st); !snap || !blobs || !listed {
+		t.Fatalf("x: snapshot %v blob %v record %v, want all kept", snap, blobs, listed)
 	}
 }
