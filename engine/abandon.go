@@ -46,6 +46,19 @@ type AbandonRun struct {
 
 func (a AbandonRun) String() string { return a.RunID + "@" + a.Tier.String() + ":" + a.Generation }
 
+// MarshalText writes the form String gives.
+func (a AbandonRun) MarshalText() ([]byte, error) { return []byte(a.String()), nil }
+
+// UnmarshalText reads the form String gives.
+func (a *AbandonRun) UnmarshalText(b []byte) error {
+	r, err := ParseAbandonRun(string(b))
+	if err != nil {
+		return err
+	}
+	*a = r
+	return nil
+}
+
 // ParseAbandonRun reads the form AbandonRun.String writes.
 func ParseAbandonRun(s string) (AbandonRun, error) {
 	i := strings.LastIndexByte(s, '@')
@@ -393,20 +406,28 @@ type preservation struct {
 	Provable bool `json:"provable"`
 }
 
-// preserve makes x's preservation record durable, if it is not yet.
+// preserve makes x's preservation record durable, if it is not yet, and
+// lists it in the catalog (preserved.go). x's abandonment record is in
+// its log: its data is not deleted by this Start.
 func (s *shard) preserve(id string, x *recovered) error {
 	n := AbandonRun{RunID: id, Tier: x.tier, Generation: x.meta.Gen.String()}
-	if _, err := s.e.snaps.Get(preservedKey(n)); err == nil {
-		return nil
-	} else if !errors.Is(err, blob.ErrNotFound) {
-		return err
-	}
-	data, err := json.Marshal(preservation{RunID: id, Tier: x.tier, Generation: n.Generation, AbandonedAt: x.abandonAt,
-		Snapshot: snapKey(id, x.meta.Gen), Blobs: runGroup(id, x.meta.Gen), Provable: !x.meta.Gen.legacy()})
+	s.e.markInLog(n)
+	p, ok, err := s.e.readPreservation(n)
 	if err != nil {
 		return err
 	}
-	return s.e.snaps.Put(preservedKey(n), data)
+	if !ok {
+		p = preservation{RunID: id, Tier: x.tier, Generation: n.Generation, AbandonedAt: x.abandonAt,
+			Snapshot: snapKey(id, x.meta.Gen), Blobs: runGroup(id, x.meta.Gen), Provable: !x.meta.Gen.legacy()}
+		data, err := json.Marshal(p)
+		if err != nil {
+			return err
+		}
+		if err := s.e.snaps.Put(preservedKey(n), data); err != nil {
+			return err
+		}
+	}
+	return s.e.catalogAdd(p)
 }
 
 // legacyPreserved: gen is no generation, and a run of id without one was

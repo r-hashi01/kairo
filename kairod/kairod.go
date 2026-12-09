@@ -66,15 +66,22 @@ func Main(storage Storage) {
 		storeNS      = flag.String("store-namespace", "kairod", "with KAIRO_STORE: the namespace of this kairod's data in the database")
 		storeInsec   = flag.Bool("store-allow-insecure", false, "with KAIRO_STORE: allow a connection without verified TLS (tests and trusted local setups only)")
 		abandon      []engine.AbandonRun
+		importKept   []engine.AbandonRun
+		deleteKept   []engine.AbandonRun
 	)
-	flag.Func("abandon", "abandon a run that stops the start because its state cannot be restored, named as the error names it: <run id>@<tier>:<generation> (repeatable; ADR 0094)", func(v string) error {
-		a, err := engine.ParseAbandonRun(v)
-		if err != nil {
-			return err
+	runNames := func(into *[]engine.AbandonRun) func(string) error {
+		return func(v string) error {
+			a, err := engine.ParseAbandonRun(v)
+			if err != nil {
+				return err
+			}
+			*into = append(*into, a)
+			return nil
 		}
-		abandon = append(abandon, a)
-		return nil
-	})
+	}
+	flag.Func("abandon", "abandon a run that stops the start because its state cannot be restored, named as the error names it: <run id>@<tier>:<generation> (repeatable; ADR 0094)", runNames(&abandon))
+	flag.Func("import-preserved", "list the data kept for an abandoned run whose preservation record was written before they were listed, and whose log has retired: <run id>@<tier>:<generation> (repeatable; ADR 0095)", runNames(&importKept))
+	flag.Func("delete-preserved", "delete the snapshot and blobs kept for an abandoned run with a generation, once its records have retired from its log: <run id>@<tier>:<generation> (repeatable; ADR 0094, 0095)", runNames(&deleteKept))
 	flag.Parse()
 	maxCallbackBody, err := httpaction.NormalizeMaxBody(*callbackMax)
 	if err != nil {
@@ -156,13 +163,15 @@ func Main(storage Storage) {
 	}
 
 	cfg := engine.Config{
-		Shards:         *shards,
-		Registry:       reg,
-		DataDir:        *dataDir,
-		NoSync:         *noSync,
-		DefaultTier:    tier,
-		IdempotencyTTL: *idemTTL,
-		Abandon:        abandon,
+		Shards:          *shards,
+		Registry:        reg,
+		DataDir:         *dataDir,
+		NoSync:          *noSync,
+		DefaultTier:     tier,
+		IdempotencyTTL:  *idemTTL,
+		Abandon:         abandon,
+		ImportPreserved: importKept,
+		DeletePreserved: deleteKept,
 		Admission: sched.AdmissionConfig{
 			MaxActive: *maxActive, MaxQueued: *maxQueued,
 			MaxActivePerTenant: func(string) int { return *perTenant }, MaxStarting: *maxStarting,

@@ -66,6 +66,11 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/workflow-drives/{id}/renew", a.renewWorkflow)
 	mux.HandleFunc("POST /v1/workflow-drives/{id}/release", a.releaseWorkflow)
 	mux.HandleFunc("GET /v1/stats", func(w http.ResponseWriter, r *http.Request) { reply(w, 200, a.E.Stats()) })
+	// The data kept for abandoned runs (ADR 0095), as the engine's Start
+	// found it: deleted by naming the runs at a start (-delete-preserved).
+	mux.HandleFunc("GET /v1/preserved", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, 200, map[string]any{"preserved": a.E.Preserved()})
+	})
 	return mux
 }
 
