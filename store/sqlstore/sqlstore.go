@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/r-hashi01/kairo/blob"
@@ -92,6 +93,7 @@ type queries struct {
 	blobInsert  string
 	blobGet     string
 	blobGroup   string // delete a bounded batch of names in [p1, p2)
+	blobList    string // the parts of the names in [p1, p2), in order (ADR 0096)
 	ownerCheck  string // a namespace's owner epoch (locks the row against a claim)
 	fenceLogs   string // bump the owner epoch of every log in [p1, p2)
 }
@@ -133,6 +135,7 @@ func buildQueries(d *Dialect, prefix string) *queries {
 	q.blobInsert = fmt.Sprintf("INSERT INTO %s (k, part, data) VALUES (%s, %s, %s)", obj, p(1), p(2), p(3))
 	q.blobGet = fmt.Sprintf("SELECT data FROM %s WHERE k = %s ORDER BY part", obj, p(1))
 	q.blobGroup = d.DeleteLimited(obj, fmt.Sprintf("k >= %s AND k < %s", p(1), p(2)), d.RetireBatch)
+	q.blobList = fmt.Sprintf("SELECT k, data FROM %s WHERE k >= %s AND k < %s ORDER BY k, part", obj, p(1), p(2))
 	return q
 }
 
@@ -519,6 +522,55 @@ func (s *Store) Get(key string) ([]byte, error) {
 		out = []byte{}
 	}
 	return out, nil
+}
+
+// ListGroup lists the objects of group (ADR 0096): those whose key is
+// group + "/" + a name with no "/" (not the groups under it), by their
+// keys, in order, with their content. It reads the same byte range as
+// DeleteGroup and keeps the direct ones.
+func (s *Store) ListGroup(group string, fn func(name string, stored []byte) error) error {
+	lo, err := s.name(group + "/")
+	if err != nil {
+		return err
+	}
+	hi := lo[:len(lo)-1] + "0"
+	ctx, cancel := context.WithTimeout(context.Background(), s.o.StatementTimeout)
+	defer cancel()
+	rows, err := s.db.QueryContext(ctx, s.q.blobList, lo, hi)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type object struct {
+		key  string
+		data []byte
+	}
+	var objects []object
+	for rows.Next() {
+		var k string
+		var part []byte // NULL (Oracle's empty BLOB) scans as nil
+		if err := rows.Scan(&k, &part); err != nil {
+			return err
+		}
+		key := strings.TrimPrefix(k, s.o.Namespace+"/")
+		if strings.Contains(key[len(group)+1:], "/") {
+			continue // a group under it
+		}
+		if n := len(objects); n > 0 && objects[n-1].key == key {
+			objects[n-1].data = append(objects[n-1].data, part...)
+			continue
+		}
+		objects = append(objects, object{key: key, data: append([]byte{}, part...)})
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, o := range objects {
+		if err := fn(o.key, o.data); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DeleteGroup deletes every object whose key starts with group + "/"
