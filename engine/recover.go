@@ -90,6 +90,7 @@ func (s *shard) loadRecovery() (*recovery, error) {
 	seen := map[string]bool{}
 	superseded := map[string][]*recovered{}
 	cands := map[string][]*recovered{}
+	var read []*recovered       // every run read, before any is dropped
 	var first [tierCount]uint64 // first retained LSN per tier log
 	for t, l := range s.logs {
 		if l == nil {
@@ -108,6 +109,7 @@ func (s *shard) loadRecovery() (*recovery, error) {
 			if x == nil || x.meta.Gen != m.Gen {
 				x = &recovered{meta: m, tier: Tier(t)}
 				cur[m.RunID] = x
+				read = append(read, x)
 				if !seen[m.RunID] {
 					seen[m.RunID] = true
 					order = append(order, m.RunID)
@@ -167,6 +169,9 @@ func (s *shard) loadRecovery() (*recovery, error) {
 		l.lsn, l.durable, l.retired = next-1, next-1, first[t]
 	}
 	s.now = s.e.cfg.Now().UnixMilli()
+	if err := s.noteUncleaned(read); err != nil {
+		return nil, err
+	}
 	if s.doneLog != nil {
 		if err := s.recoverMarkers(); err != nil {
 			return nil, fmt.Errorf("done log: %w", err)
@@ -491,6 +496,13 @@ func (s *shard) recover(rc *recovery) error {
 		if err := s.writeMarkers(unmarked); err != nil {
 			return fmt.Errorf("done log: %w", err)
 		}
+	}
+	// The data whose run is unknown found here is recorded before its
+	// evidence can retire: the expired markers just below, the logs once
+	// the shard runs (ADR 0096). One that cannot be recorded stops Start
+	// with its evidence kept, for the next Start to read again.
+	if err := s.e.recordUnattributed(); err != nil {
+		return err
 	}
 	if d := s.doneLog; d != nil && d.expired > 0 {
 		d.expired = 0

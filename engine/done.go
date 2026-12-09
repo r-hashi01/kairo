@@ -504,6 +504,12 @@ func (s *shard) recoverMarkers() error {
 			return err
 		}
 		s.e.observeCreationOrder(m.creationOrder)
+		if m.kept && !m.known {
+			// An output kept before generations, its marker expired or
+			// not: kept, and recorded while the marker says so (ADR 0096).
+			s.e.noteUnattributed(unattributedEntry{Reason: reasonKeptOutputUnverified, RunID: m.runID,
+				Store: storeBlobs, Key: keptKey(m.runID, m.run, false, m.gen), FoundAt: s.now})
+		}
 		d.expired++
 		if m.at < cut {
 			if m.kept {

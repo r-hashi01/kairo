@@ -68,8 +68,16 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/stats", func(w http.ResponseWriter, r *http.Request) { reply(w, 200, a.E.Stats()) })
 	// The data kept for abandoned runs (ADR 0095), as the engine's Start
 	// found it: deleted by naming the runs at a start (-delete-preserved).
+	// With it, the data whose run is unknown that the engine recorded, and
+	// its objects there now (ADR 0096).
 	mux.HandleFunc("GET /v1/preserved", func(w http.ResponseWriter, r *http.Request) {
-		reply(w, 200, map[string]any{"preserved": a.E.Preserved()})
+		out := map[string]any{"preserved": a.E.Preserved()}
+		if unattributed, err := a.E.Unattributed(); err != nil {
+			out["unattributed_error"] = err.Error() // the stores could not be read
+		} else {
+			out["unattributed"] = unattributed
+		}
+		reply(w, 200, out)
 	})
 	return mux
 }
