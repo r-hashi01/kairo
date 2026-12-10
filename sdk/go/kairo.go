@@ -1318,12 +1318,20 @@ func (k *Kairo) driveBackground(id, name string, in json.RawMessage, parent stri
 			delete(k.owned, id)
 			k.mu.Unlock()
 		}()
-		if _, err := k.drive(k.bgCtx, id, name, in, parent, token); err != nil && !errors.Is(err, errDrivenElsewhere) && !errors.Is(err, errUnknownPlan) &&
-			!retryWorkflow(err) &&
-			!errors.Is(err, ErrStopped) && !errors.Is(err, ErrCancelled) && k.bgCtx.Err() == nil { // not the process closing
-			k.rt.logger.Warn("kairo: driving a workflow", "workflow", id, "err", err)
-		}
+		_, err := k.drive(k.bgCtx, id, name, in, parent, token)
+		k.logDrive(id, err)
 	}()
+}
+
+// logDrive logs what stopped a background drive of workflow id, unless it
+// is expected: driven elsewhere, retried, stopped or cancelled, or the
+// process closing.
+func (k *Kairo) logDrive(id string, err error) {
+	if err != nil && !errors.Is(err, errDrivenElsewhere) && !errors.Is(err, errUnknownPlan) &&
+		!retryWorkflow(err) &&
+		!errors.Is(err, ErrStopped) && !errors.Is(err, ErrCancelled) && k.bgCtx.Err() == nil { // not the process closing
+		k.rt.logger.Warn("kairo: driving a workflow", "workflow", id, "err", err)
+	}
 }
 
 // lostDrive takes up workflow l.Run, whose driver stopped (its drive lease
@@ -2247,7 +2255,40 @@ func (k *Kairo) wakeTree(parent, root string) {
 		k.redrive(parent)
 		return
 	}
-	k.redrive(root)
+	k.wakeRoot(root)
+}
+
+// wakeRoot, in wait mode, drives root workflow id in the background, unless
+// this process drives it already. As driveBackground, Close stops it and
+// waits for it: a process closed while it read the root drives nothing
+// (issue #193 review).
+func (k *Kairo) wakeRoot(id string) {
+	k.mu.Lock()
+	if k.owned[id] || k.drivingIDs[id] || k.closing.Load() {
+		k.mu.Unlock()
+		return
+	}
+	k.owned[id] = true
+	k.bgWG.Add(1)
+	k.mu.Unlock()
+	go func() {
+		defer k.bgWG.Done()
+		defer func() {
+			k.mu.Lock()
+			delete(k.owned, id)
+			k.mu.Unlock()
+		}()
+		ri, err := k.runs.get(k.bgCtx, id)
+		if err != nil || k.bgCtx.Err() != nil || ri.Plan != planWorkflow || ri.Finished() {
+			return
+		}
+		name, _, input, ok := workflowOf(ri.Input)
+		if !ok {
+			return
+		}
+		_, err = k.drive(k.bgCtx, id, name, input, ri.Parent, 0)
+		k.logDrive(id, err)
+	}()
 }
 
 func (k *Kairo) redrive(id string) {

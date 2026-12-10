@@ -400,6 +400,56 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 		await k2.close();
 	});
 
+	// In wait mode, the root a child's lost step wakes is driven as a
+	// background drive is: a process closed while it read the root drives
+	// nothing (issue #193 review).
+	test('a woken root is not driven once the process closes', async () => {
+		const path = join(dir, 'woken-root.db');
+		// A root workflow suspended elsewhere: no process drives it.
+		const k0 = await open(path, { mode: 'suspend' });
+		k0.workflow('root', async (ctx) => ctx.waitFor<string>('go'));
+		await k0.start();
+		await assert.rejects(k0.run('root', null, { id: 'woken-root' }), Suspended);
+		await k0.close();
+
+		let armed = false;
+		let entered!: () => void;
+		const enteredP = new Promise<void>((resolve) => (entered = resolve));
+		let release!: () => void;
+		const released = new Promise<void>((resolve) => (release = resolve));
+		const inner = new SQLiteStore(path);
+		// Once armed, reads of the root wait until released: a store that answers late.
+		const store = new Proxy(inner, {
+			get(t, p) {
+				if (p === 'get')
+					return async (id: string) => {
+						if (armed && id === 'woken-root') {
+							entered();
+							await released;
+						}
+						return t.get(id);
+					};
+				const v = Reflect.get(t, p, t);
+				return typeof v === 'function' ? v.bind(t) : v;
+			},
+		});
+		const backend = await EmbeddedBackend.open({ store, wasm });
+		const k = new Kairo({ backend });
+		let runs = 0;
+		k.workflow('root', async () => {
+			runs++;
+			return 'driven';
+		});
+		await k.start();
+		armed = true;
+		(backend.runtime as any).wakeTree('woken-root', 'woken-root');
+		await enteredP;
+		const closed = k.close();
+		release();
+		await closed;
+		assert.equal(runs, 0, "the root's function ran while the process closed");
+	});
+
 	// A process that took a workflow up closes while the workflow waits for
 	// calls stopped for review: close returns, and the workflow is left to
 	// go on where it is driven next (issue #116).
