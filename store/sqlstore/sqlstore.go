@@ -633,6 +633,9 @@ func (s *Store) DeleteIf(key string, match func(content []byte) bool) error {
 	return tx.Commit()
 }
 
+// ListedNamesAreKeys: ListGroup gives keys.
+func (s *Store) ListedNamesAreKeys() bool { return true }
+
 // DeleteListed deletes group's object name (its key, as ListGroup gives
 // it), if match takes its content, as DeleteIf.
 func (s *Store) DeleteListed(group, name string, match func(stored []byte) bool) error {

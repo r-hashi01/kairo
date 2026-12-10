@@ -272,6 +272,8 @@ func (s *failingStep) DeleteListed(group, name string, match func([]byte) bool) 
 	return s.Store.(blob.ListedDeleter).DeleteListed(group, name, match)
 }
 
+func (s *failingStep) ListedNamesAreKeys() bool { return blob.ListedNamesAreKeys(s.Store) }
+
 func (s *failingStep) ListGroup(group string, fn func(string, []byte) error) error {
 	return s.Store.(blob.GroupLister).ListGroup(group, fn)
 }

@@ -994,3 +994,36 @@ func TestGroupObjectKeptForAnotherRunNotDeleted(t *testing.T) {
 		t.Fatalf("the object: %v, want it kept", err)
 	}
 }
+
+// In an encrypted store, the name of an object of a group is not a key:
+// one neither listed nor recorded cannot be told gone, and stops Start
+// before the other names are deleted.
+func TestDeleteUnattributedEncryptedNameNotListedStopsStart(t *testing.T) {
+	st := newSharedStorage()
+	st.blobs = blob.Encrypted(st.blobs, testKeys(t, 31))
+	plantOldKept(t, st, "k", 7, time.Now())
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := keptName(t, e, "k", 7)
+	e.Close()
+	// An object of a group no record keeps, by its name in the store.
+	if err := st.blobs.Put(runGroup("z", runGen{1})+"/q", []byte(`"stray"`)); err != nil {
+		t.Fatal(err)
+	}
+	var stray UnattributedObjectName
+	if err := st.blobs.(blob.GroupLister).ListGroup(runGroup("z", runGen{1}), func(name string, stored []byte) error {
+		stray = UnattributedObjectName{Store: storeBlobs, ID: name, Fingerprint: objectOf(name, stored).Fingerprint}
+		return nil
+	}); err != nil || stray.ID == "" {
+		t.Fatalf("listing the stray object: %v", err)
+	}
+	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{k, stray} })
+	if err == nil || !strings.Contains(err.Error(), "cannot be told") {
+		t.Fatalf("Start: %v, want it stopped", err)
+	}
+	if !keptThere(t, st, "k", 7) {
+		t.Fatal("the other named output was deleted")
+	}
+}

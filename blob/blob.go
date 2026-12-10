@@ -86,6 +86,17 @@ type ListedDeleter interface {
 	DeleteListed(group, name string, match func(stored []byte) bool) error
 }
 
+// ListedNamesAreKeys says whether the names s's ListGroup gives are keys
+// that Get and Delete of s take: a store says so by a ListedNamesAreKeys
+// method; one that does not is taken not to (an encrypted store gives its
+// inner store's names, a directory the hashes of keys).
+func ListedNamesAreKeys(s Store) bool {
+	if w, ok := s.(interface{ ListedNamesAreKeys() bool }); ok {
+		return w.ListedNamesAreKeys()
+	}
+	return false
+}
+
 // CanDeleteListed says whether s deletes listed objects (ListedDeleter),
 // asking a store that wraps another whether that one can.
 func CanDeleteListed(s Store) bool {
@@ -221,6 +232,9 @@ func (s *Mem) DeleteIf(key string, match func(content []byte) bool) error {
 	delete(s.m, key)
 	return nil
 }
+
+// ListedNamesAreKeys: ListGroup gives keys.
+func (s *Mem) ListedNamesAreKeys() bool { return true }
 
 // DeleteListed deletes group's object name (its key, as ListGroup gives
 // it), if match takes its content.

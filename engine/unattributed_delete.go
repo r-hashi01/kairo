@@ -221,8 +221,12 @@ func (e *Engine) checkUnattributedDelete(name UnattributedObjectName, listed []U
 		return d, false, fmt.Errorf("data kept as %s is not deleted yet: that nothing refers to it cannot be proven yet", entry.Reason)
 	}
 	// Not listed, and not recorded: passed over only if the store has
-	// nothing at that key (a key: the name of an object of a group, in an
-	// encrypted store, is not one; nothing recorded is deleted for it).
+	// nothing there. The name of an object of a group is a key only where
+	// the store's listing gives keys; elsewhere (an encrypted store) where
+	// it is cannot be read, and so cannot be told gone.
+	if _, grouped := blob.GroupOf(name.ID); grouped && !blob.ListedNamesAreKeys(e.storeOf(name.Store)) {
+		return d, false, errors.New("not listed: whether the store holds an object of a group by that name cannot be told")
+	}
 	switch _, err := e.storeOf(name.Store).Get(name.ID); {
 	case errors.Is(err, blob.ErrNotFound):
 		log.Printf("kairo: %s: not listed, and not in the store: nothing to delete", name)

@@ -114,6 +114,9 @@ func (s *fenceStore) DeleteListed(group, name string, match func(stored []byte) 
 	return err
 }
 
+// ListedNamesAreKeys: as the store says.
+func (s *fenceStore) ListedNamesAreKeys() bool { return blob.ListedNamesAreKeys(s.Store) }
+
 // CanDeleteListed: the store deletes listed objects conditionally.
 func (s *fenceStore) CanDeleteListed() bool { return blob.CanDeleteListed(s.Store) }
 
