@@ -58,6 +58,9 @@ type preservedCatalog struct {
 	// keep when stale is set (they changed).
 	index atomic.Pointer[protectIndex]
 	stale atomic.Bool
+	// legacyIDs: the ids of runs without a generation in the logs this
+	// Start read (ADR 0096, decision 4).
+	legacyIDs map[string]bool
 }
 
 // catalogVersion 2 adds the data whose run is unknown (ADR 0096).

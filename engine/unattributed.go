@@ -260,13 +260,33 @@ func (e *Engine) keptForOthers(store, key, owner string) []string {
 
 // recordUnattributed adds to the catalog what recovery found and it does
 // not have, at once.
+//
+// An output kept before generations that is not there is not recorded: its
+// marker stays in the done log after the output is deleted (by the
+// operator, ADR 0096), and nothing is kept for it any more.
 func (e *Engine) recordUnattributed() error {
 	c := &e.catalog
+	c.mu.Lock()
+	var check []unattributedEntry
+	for _, u := range c.found {
+		if _, ok := c.unattributed[u.id()]; !ok && u.Reason == reasonKeptOutputUnverified {
+			check = append(check, u)
+		}
+	}
+	c.mu.Unlock()
+	gone := map[string]bool{}
+	for _, u := range check {
+		if _, err := e.blobs.Get(u.Key); errors.Is(err, blob.ErrNotFound) {
+			gone[u.id()] = true
+		} else if err != nil {
+			return fmt.Errorf("recording the data whose run is unknown: reading %s: %w", u.Key, err)
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	next := maps.Clone(c.unattributed)
 	for _, u := range c.found {
-		if _, ok := next[u.id()]; !ok {
+		if _, ok := next[u.id()]; !ok && !gone[u.id()] {
 			next[u.id()] = u
 		}
 	}
