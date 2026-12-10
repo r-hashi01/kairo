@@ -113,18 +113,19 @@ func plantReferring(t *testing.T, st *sharedStorage, id, raw string) {
 	}
 }
 
-// What can refer to the output stops its delete: a restored run whose state
-// names its key (however the JSON writes it), or a run of its id without a
-// generation in a log.
+// What can refer to the output stops its delete: a restored run that goes
+// on (it can build a reference to any key from its data, an input
+// {"$blob": "$input.key"}), or a run of its id without a generation in a
+// log.
 func TestDeleteUnattributedRefusedWhileSomethingMayReferToIt(t *testing.T) {
 	for _, c := range []struct {
 		name  string
 		plant func(*sharedStorage)
 		want  string
 	}{
-		{"a restored run refers to it", func(st *sharedStorage) { plantReferring(t, st, "r", "kept/k/7") }, "refers to it"},
-		{"written with escapes", func(st *sharedStorage) { plantReferring(t, st, "r", `kept\/k\/7`) }, "refers to it"},
-		{"a run of its id without a generation", func(st *sharedStorage) { plantWaiting(t, st, "k", TierReplicated, runGen{}) }, "without a generation"},
+		{"a restored run that goes on", func(st *sharedStorage) { plantWaiting(t, st, "w", TierFile, runGen{4}) }, "go on"},
+		{"one whose state names the key", func(st *sharedStorage) { plantReferring(t, st, "r", "kept/k/7") }, "go on"},
+		{"a run of its id without a generation", func(st *sharedStorage) { plantUncleaned(t, st, "k") }, "without a generation"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			st := newSharedStorage()
@@ -180,67 +181,6 @@ func TestDeleteUnattributedNotYetForWhatCannotBeProven(t *testing.T) {
 	}
 }
 
-// What a restored run's plan holds can enter its state as it goes on: a
-// constant naming the key stops the delete.
-func TestDeleteUnattributedRefusedWhileAPlanRefersToIt(t *testing.T) {
-	const refPlan = `{"name":"refers","vars":{"ref":{"type":"object"}},"root":{"kind":"seq","nodes":[
-	  {"kind":"wait","id":"w","signal":"go"},
-	  {"kind":"step","id":"set","action":"kairo.assign","params":{"items":[{"var":"$var.ref","op":"over-write","value":{"$blob":"kept/k/7"}}]}}]}}`
-	st := newSharedStorage()
-	plantOldKept(t, st, "k", 7, time.Now())
-	e, err := preservedStart(t, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := keptName(t, e, "k", 7)
-	e.Close()
-	p := planOf(t, refPlan)
-	m := &startMeta{RunID: "r", Plan: "refers", PlanHash: p.Hash, Tenant: "t", Tier: TierFile, Gen: runGen{3}}
-	b := wal.Frame(nil, encodeStart(nil, m))
-	b = wal.Frame(b, encodeEvent(nil, "r", &core.Event{Kind: core.EvStart, At: 1, Data: json.RawMessage(`{}`)}))
-	if err := st.sink("file-0").Append(b); err != nil {
-		t.Fatal(err)
-	}
-	c := st.config()
-	c.DeleteUnattributed = []UnattributedObjectName{name}
-	e = newEngine(t, c)
-	mustPlan(t, e, gatePlan)
-	mustPlan(t, e, refPlan)
-	err = e.Start()
-	e.Close()
-	if err == nil || !strings.Contains(err.Error(), "refers to it") {
-		t.Fatalf("Start: %v, want it refused", err)
-	}
-	if !keptThere(t, st, "k", 7) {
-		t.Fatal("the output was deleted")
-	}
-}
-
-// A blob a restored run refers to may hold a reference that it passes on:
-// the delete is refused for a key named in such a blob too.
-func TestDeleteUnattributedRefusedWhileAReferredBlobHoldsIt(t *testing.T) {
-	st := newSharedStorage()
-	plantOldKept(t, st, "k", 7, time.Now())
-	e, err := preservedStart(t, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := keptName(t, e, "k", 7)
-	e.Close()
-	carrier := runGroup("r", runGen{3}) + "/carrier"
-	if err := st.blobs.Put(carrier, []byte(`{"inner":{"$blob":"kept/k/7"}}`)); err != nil {
-		t.Fatal(err)
-	}
-	plantReferring(t, st, "r", carrier)
-	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
-	if err == nil || !strings.Contains(err.Error(), "refers to it") {
-		t.Fatalf("Start: %v, want it refused", err)
-	}
-	if !keptThere(t, st, "k", 7) {
-		t.Fatal("the output was deleted")
-	}
-}
-
 // A deleted output is not listed again from its old marker, still in the
 // done log, at a later Start without names.
 func TestDeletedUnattributedNotListedAgain(t *testing.T) {
@@ -271,6 +211,10 @@ func TestDeletedUnattributedNotListedAgain(t *testing.T) {
 type fencedDeletes struct{ blob.Store }
 
 func (s fencedDeletes) Delete(key string) error { return fmt.Errorf("store: %w", wal.ErrFenced) }
+
+func (s fencedDeletes) DeleteIf(key string, match func([]byte) bool) error {
+	return fmt.Errorf("store: %w", wal.ErrFenced)
+}
 
 // Only the store's owner deletes: a store that refuses the delete stops
 // Start with the output kept and listed.
@@ -311,7 +255,7 @@ func TestDeleteUnattributedGoesOnAfterAFailure(t *testing.T) {
 		snap bool
 		what func(op, key string) bool
 	}{
-		{"the object", false, func(op, key string) bool { return op == "delete" && key == keptKey("k", runGen{}, false, 7) }},
+		{"the object", false, func(op, key string) bool { return op == "deleteif" && key == keptKey("k", runGen{}, false, 7) }},
 		{"the record", true, func(op, key string) bool { return op == "put" && key == preservedCatalogKey }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -356,5 +300,101 @@ func TestDeleteUnattributedGoesOnAfterAFailure(t *testing.T) {
 				t.Fatal("still listed")
 			}
 		})
+	}
+}
+
+// replacing changes the content of other just before the first conditional
+// delete, as a change of it after the names were checked.
+type replacing struct {
+	blob.Store
+	other string
+	done  bool
+}
+
+func (s *replacing) DeleteIf(key string, match func([]byte) bool) error {
+	if !s.done {
+		s.done = true
+		if err := s.Store.Put(s.other, []byte(`"replaced"`)); err != nil {
+			return err
+		}
+	}
+	return s.Store.(blob.ConditionalDeleter).DeleteIf(key, match)
+}
+
+// An object whose content changes after it was checked is not deleted:
+// the delete is made only while the content is the one named.
+func TestDeleteUnattributedNotWhatChangedAfterTheCheck(t *testing.T) {
+	st := newSharedStorage()
+	plantOldKept(t, st, "j", 6, time.Now())
+	plantOldKept(t, st, "k", 7, time.Now())
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, k := keptName(t, e, "j", 6), keptName(t, e, "k", 7)
+	e.Close()
+	plain := st.blobs
+	st.blobs = &replacing{Store: plain, other: keptKey("k", runGen{}, false, 7)}
+	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{j, k} })
+	if err == nil || !strings.Contains(err.Error(), "changed after it was checked") {
+		t.Fatalf("Start: %v, want k refused", err)
+	}
+	st.blobs = plain
+	if data, err := st.blobs.Get(keptKey("k", runGen{}, false, 7)); err != nil || string(data) != `"replaced"` {
+		t.Fatalf("k: %q %v, want the content that replaced it", data, err)
+	}
+}
+
+// A name not listed is passed over only if its object is not in the store:
+// one there, with content whose run is not recorded, stops Start before
+// anything is deleted.
+func TestDeleteUnattributedNotListedButThere(t *testing.T) {
+	st := newSharedStorage()
+	plantOldKept(t, st, "j", 6, time.Now())
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := keptName(t, e, "j", 6)
+	e.Close()
+	// Its marker retired, its record removed, another content at the key.
+	stray := keptKey("k", runGen{}, false, 7)
+	if err := st.blobs.Put(stray, []byte(`"another"`)); err != nil {
+		t.Fatal(err)
+	}
+	k := UnattributedObjectName{Store: storeBlobs, ID: stray, Fingerprint: fingerprint(`"k"`)}
+	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{k, j} })
+	if err == nil || !strings.Contains(err.Error(), "store holds an object at that key") {
+		t.Fatalf("Start: %v, want it stopped", err)
+	}
+	if !keptThere(t, st, "j", 6) {
+		t.Fatal("j was deleted")
+	}
+	if _, err := st.blobs.Get(stray); err != nil {
+		t.Fatalf("the object at k's key: %v", err)
+	}
+}
+
+// noConditional is a blob store that cannot delete only while the content
+// is the one named.
+type noConditional struct{ blob.Store }
+
+func TestDeleteUnattributedNotWhereTheStoreCannotCheck(t *testing.T) {
+	st := newSharedStorage()
+	plantOldKept(t, st, "k", 7, time.Now())
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := keptName(t, e, "k", 7)
+	e.Close()
+	plain := st.blobs
+	st.blobs = noConditional{plain}
+	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+	if err == nil || !strings.Contains(err.Error(), "does not delete an object only while") {
+		t.Fatalf("Start: %v, want it refused", err)
+	}
+	if !keptThere(t, st, "k", 7) {
+		t.Fatal("the output was deleted")
 	}
 }

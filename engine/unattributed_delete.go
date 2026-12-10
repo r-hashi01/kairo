@@ -1,12 +1,10 @@
 package engine
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/r-hashi01/kairo/blob"
@@ -15,12 +13,15 @@ import (
 // Deleting data whose run is unknown (ADR 0096, decisions 3 to 5): an
 // operator names objects, each by its store, its identifier and its
 // fingerprint as Unattributed listed them, and Start deletes them once
-// every name is checked. Only what can be proven not referenced is deleted:
-// for now, the outputs kept before generations (kept_output_unverified).
-// The engine never puts their keys in a state (it refers to a run's blobs
-// in its group), and the old marker of such an output answers without
-// reading it; a reference to the key in a state (an input can name any
-// key) is looked for in every run Start restored.
+// every name is checked. Only what can be proven not referenced is deleted.
+// For now: the outputs kept before generations (kept_output_unverified),
+// at a Start that restores no run that goes on. The engine never puts
+// their keys in a state (it refers to a run's blobs in its group), and the
+// old marker of such an output answers without reading it; but a run that
+// goes on can build a reference to any key from its data (an input
+// {"$blob": "$input.key"}), which cannot be told before it runs. Each is
+// deleted only while its content is the one named, by a store that can
+// (blob.ConditionalDeleter): no other.
 
 // UnattributedObjectName names one object of data whose run is unknown, as
 // Unattributed lists it: "<store>:<id>=<fingerprint>".
@@ -79,9 +80,12 @@ func (e *Engine) deleteUnattributed() error {
 	if len(e.cfg.DeleteUnattributed) == 0 {
 		return nil
 	}
-	refs, err := e.blobReferences()
-	if err != nil {
-		return fmt.Errorf("no data whose run is unknown is deleted: looking for references to it: %w", err)
+	if running := e.runningRuns(); len(running) > 0 {
+		return fmt.Errorf("no data whose run is unknown is deleted: runs restored at this Start go on (%s, of %d), and one could refer to it", running[0], len(running))
+	}
+	cd, ok := e.blobs.(blob.ConditionalDeleter)
+	if !ok || !blob.CanDeleteIf(e.blobs) {
+		return errors.New("no data whose run is unknown is deleted: the blob store does not delete an object only while its content is the one named")
 	}
 	listed, err := e.Unattributed()
 	if err != nil {
@@ -89,7 +93,7 @@ func (e *Engine) deleteUnattributed() error {
 	}
 	var todo []unattributedDelete
 	for _, n := range e.cfg.DeleteUnattributed {
-		d, ok, err := e.checkUnattributedDelete(n, refs, listed)
+		d, ok, err := e.checkUnattributedDelete(n, listed)
 		if err != nil {
 			return fmt.Errorf("%s: no data whose run is unknown is deleted: %w", n, err)
 		}
@@ -99,7 +103,14 @@ func (e *Engine) deleteUnattributed() error {
 	}
 	for _, d := range todo {
 		if d.there {
-			if err := e.blobs.Delete(d.entry.Key); err != nil && !errors.Is(err, blob.ErrNotFound) {
+			want := d.name.Fingerprint
+			err := cd.DeleteIf(d.entry.Key, func(content []byte) bool { return objectOf(d.entry.Key, content).Fingerprint == want })
+			switch {
+			case errors.Is(err, blob.ErrNotFound):
+				d.there = false // gone meanwhile: its record goes
+			case errors.Is(err, blob.ErrChanged):
+				return fmt.Errorf("%s: not deleted: its content changed after it was checked", d.name)
+			case err != nil:
 				return fmt.Errorf("%s: deleting it: %w", d.name, err)
 			}
 		}
@@ -121,7 +132,7 @@ func (e *Engine) deleteUnattributed() error {
 
 // checkUnattributedDelete checks name (ADR 0096, decisions 3 and 4); ok
 // is false for a name whose record is gone (deleted before).
-func (e *Engine) checkUnattributedDelete(name UnattributedObjectName, refs map[string]bool, listed []UnattributedData) (d unattributedDelete, ok bool, err error) {
+func (e *Engine) checkUnattributedDelete(name UnattributedObjectName, listed []UnattributedData) (d unattributedDelete, ok bool, err error) {
 	c := &e.catalog
 	c.mu.Lock()
 	entry, recorded := c.unattributed[name.Store+":"+name.ID]
@@ -145,8 +156,19 @@ func (e *Engine) checkUnattributedDelete(name UnattributedObjectName, refs map[s
 			}
 		}
 		if !recorded {
-			log.Printf("kairo: %s: not listed: nothing to delete (deleted before, or never listed)", name)
-			return d, false, nil
+			// Gone, as a Start before deleted it, only if the store says so.
+			s := e.blobs
+			if name.Store == storeSnapshots {
+				s = e.snaps
+			}
+			switch _, err := s.Get(name.ID); {
+			case errors.Is(err, blob.ErrNotFound):
+				log.Printf("kairo: %s: not listed, and not in the store: nothing to delete", name)
+				return d, false, nil
+			case err != nil:
+				return d, false, fmt.Errorf("not listed, and whether the store holds it cannot be told: %w", err)
+			}
+			return d, false, errors.New("not listed, but the store holds an object at that key: whose it is is not recorded")
 		}
 		return d, false, fmt.Errorf("data kept as %s is not deleted yet: that nothing refers to it cannot be proven yet", entry.Reason)
 	}
@@ -166,9 +188,6 @@ func (e *Engine) checkUnattributedDelete(name UnattributedObjectName, refs map[s
 	}
 	if legacy {
 		return d, false, fmt.Errorf("a run %s without a generation is in a log: it may use the key", entry.RunID)
-	}
-	if refs[entry.Key] {
-		return d, false, errors.New("a run Start restored refers to it")
 	}
 	if e.keptBesides(entry.Store, entry.Key, false, entry.owner()) {
 		return d, false, errors.New("it is also kept for another run")
@@ -199,140 +218,17 @@ func (e *Engine) catalogRemoveUnattributed(id string) error {
 	return nil
 }
 
-// blobReferences returns the blob keys that the runs Start restored refer
-// to, or can come to: every {"$blob": key} in any JSON value of their
-// states and of their plans (a plan's constants enter a state as the run
-// goes on), and, in turn, in the content of every blob so referred to (a
-// step's input is resolved once: a blob that holds a reference passes it on
-// to the worker, and the worker may return it). They are found by walking
-// the states and plans as data, so that a field added to them is walked
-// too, and by reading JSON, so that how it is written does not matter. A
-// value that is not JSON, or a referred blob that cannot be read, is an
-// error: that nothing refers to a key cannot then be told. Start calls it
-// before the shards run.
-func (e *Engine) blobReferences() (map[string]bool, error) {
-	w := &refWalker{refs: map[string]bool{}, seen: map[uintptr]bool{}}
+// runningRuns returns the runs restored at this Start that go on (not
+// finished), by id.
+func (e *Engine) runningRuns() []string {
+	var out []string
 	for _, s := range e.shards {
-		for _, r := range s.runs {
-			if r.st != nil {
-				w.walk(reflect.ValueOf(r.st))
-			}
-			if r.plan != nil {
-				w.walk(reflect.ValueOf(r.plan))
+		for id, r := range s.runs {
+			if !r.done {
+				out = append(out, id)
 			}
 		}
 	}
-	if w.err != nil {
-		return nil, w.err
-	}
-	// The content of what is referred to, until nothing new is.
-	read := map[string]bool{}
-	for {
-		var next []string
-		for k := range w.refs {
-			if !read[k] {
-				next = append(next, k)
-			}
-		}
-		if len(next) == 0 {
-			return w.refs, nil
-		}
-		for _, k := range next {
-			read[k] = true
-			data, err := e.blobs.Get(k)
-			if errors.Is(err, blob.ErrNotFound) {
-				continue // a dangling reference: nothing to read
-			}
-			if err != nil {
-				return nil, fmt.Errorf("reading %s, which a run refers to: %w", k, err)
-			}
-			if bytes.Contains(data, []byte("blob")) || bytes.Contains(data, []byte(`\u`)) {
-				var v any
-				if json.Unmarshal(data, &v) == nil {
-					w.find(v)
-				}
-			}
-		}
-	}
-}
-
-var rawType = reflect.TypeOf(json.RawMessage(nil))
-
-// refWalker finds the blob references in every json.RawMessage reachable
-// from what it walks, each pointer once.
-type refWalker struct {
-	refs map[string]bool
-	seen map[uintptr]bool
-	err  error
-}
-
-func (w *refWalker) walk(v reflect.Value) {
-	if w.err != nil {
-		return
-	}
-	switch v.Kind() {
-	case reflect.Pointer:
-		if v.IsNil() || w.seen[v.Pointer()] {
-			return
-		}
-		w.seen[v.Pointer()] = true
-		w.walk(v.Elem())
-	case reflect.Interface:
-		if !v.IsNil() {
-			w.walk(v.Elem())
-		}
-	case reflect.Struct:
-		for i := 0; i < v.NumField(); i++ {
-			w.walk(v.Field(i))
-		}
-	case reflect.Slice:
-		if v.Type() == rawType {
-			w.raw(v.Bytes())
-			return
-		}
-		if v.Type().Elem().Kind() == reflect.Uint8 {
-			return // bytes, not values
-		}
-		for i := 0; i < v.Len(); i++ {
-			w.walk(v.Index(i))
-		}
-	case reflect.Array:
-		for i := 0; i < v.Len(); i++ {
-			w.walk(v.Index(i))
-		}
-	case reflect.Map:
-		it := v.MapRange()
-		for it.Next() {
-			w.walk(it.Value())
-		}
-	}
-}
-
-// raw adds the keys of the {"$blob": key} objects in data.
-func (w *refWalker) raw(data []byte) {
-	if len(bytes.TrimSpace(data)) == 0 {
-		return
-	}
-	var v any
-	if err := json.Unmarshal(data, &v); err != nil {
-		w.err = fmt.Errorf("a value that is not JSON: %w", err)
-		return
-	}
-	w.find(v)
-}
-
-func (w *refWalker) find(v any) {
-	switch x := v.(type) {
-	case map[string]any:
-		if k, ok := x["$blob"].(string); ok {
-			w.refs[k] = true
-		}
-		for _, y := range x {
-			w.find(y)
-		}
-	case []any:
-		for _, y := range x {
-			w.find(y)
-		}
-	}
+	slices.Sort(out)
+	return out
 }

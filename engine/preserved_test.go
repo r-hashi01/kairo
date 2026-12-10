@@ -245,6 +245,13 @@ func (s *failingStep) Delete(key string) error {
 	return s.Store.Delete(key)
 }
 
+func (s *failingStep) DeleteIf(key string, match func([]byte) bool) error {
+	if s.fail.Load() && s.what("deleteif", key) {
+		return errors.New("injected failure")
+	}
+	return s.Store.(blob.ConditionalDeleter).DeleteIf(key, match)
+}
+
 func (s *failingStep) DeleteGroup(group string) error {
 	if s.fail.Load() && s.what("group", group) {
 		return errors.New("injected failure")

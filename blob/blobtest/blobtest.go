@@ -79,6 +79,36 @@ func Run(t *testing.T, s blob.Store, o Options) {
 	if l, ok := s.(blob.GroupLister); ok {
 		listing(t, s, l)
 	}
+	if cd, ok := s.(blob.ConditionalDeleter); ok && blob.CanDeleteIf(s) {
+		conditional(t, s, cd)
+	}
+}
+
+// conditional: DeleteIf deletes only content its caller takes, given as
+// it was put (ADR 0096).
+func conditional(t *testing.T, s blob.Store, cd blob.ConditionalDeleter) {
+	if err := cd.DeleteIf("snap/conditional", func([]byte) bool { return true }); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("DeleteIf of a missing key: %v, want ErrNotFound", err)
+	}
+	if err := s.Put("snap/conditional", []byte("checked")); err != nil {
+		t.Fatal(err)
+	}
+	var seen []byte
+	if err := cd.DeleteIf("snap/conditional", func(c []byte) bool { seen = append([]byte(nil), c...); return false }); !errors.Is(err, blob.ErrChanged) {
+		t.Fatalf("DeleteIf not taken: %v, want ErrChanged", err)
+	}
+	if string(seen) != "checked" {
+		t.Fatalf("DeleteIf gave %q, want the content put", seen)
+	}
+	if got, err := s.Get("snap/conditional"); err != nil || string(got) != "checked" {
+		t.Fatalf("after DeleteIf not taken: %q %v, want it kept", got, err)
+	}
+	if err := cd.DeleteIf("snap/conditional", func(c []byte) bool { return string(c) == "checked" }); err != nil {
+		t.Fatalf("DeleteIf taken: %v", err)
+	}
+	if _, err := s.Get("snap/conditional"); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("after DeleteIf taken: %v, want ErrNotFound", err)
+	}
 }
 
 // listing: ListGroup lists exactly the group's objects, each once, by

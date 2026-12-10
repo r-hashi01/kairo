@@ -90,6 +90,21 @@ func (s *fenceStore) Delete(key string) error {
 	return err
 }
 
+// DeleteIf deletes key if match takes its content, if the store can (ADR
+// 0096).
+func (s *fenceStore) DeleteIf(key string, match func(content []byte) bool) error {
+	cd, ok := s.Store.(blob.ConditionalDeleter)
+	if !ok {
+		return blob.ErrNoConditionalDelete
+	}
+	err := cd.DeleteIf(key, match)
+	s.e.checkFenced(err)
+	return err
+}
+
+// CanDeleteIf: the store deletes conditionally.
+func (s *fenceStore) CanDeleteIf() bool { return blob.CanDeleteIf(s.Store) }
+
 // ListGroup lists the group's objects, if the store can (ADR 0096). It
 // changes nothing: no fence to check.
 func (s *fenceStore) ListGroup(group string, fn func(name string, stored []byte) error) error {

@@ -94,6 +94,28 @@ func (s *encStore) Get(key string) ([]byte, error) {
 	return o.Open(env, aad(key))
 }
 
+// DeleteIf deletes key in the inner store, if match takes its decrypted
+// content, as the inner store's DeleteIf does.
+func (s *encStore) DeleteIf(key string, match func(content []byte) bool) error {
+	cd, ok := s.inner.(ConditionalDeleter)
+	if !ok {
+		return ErrNoConditionalDelete
+	}
+	name, err := s.storedName(key)
+	if err != nil {
+		return err
+	}
+	return cd.DeleteIf(name, func(env []byte) bool {
+		o := s.openers.Get().(*seal.Opener)
+		defer s.openers.Put(o)
+		content, err := o.Open(env, aad(key))
+		return err == nil && match(content)
+	})
+}
+
+// CanDeleteIf: the inner store deletes conditionally.
+func (s *encStore) CanDeleteIf() bool { return CanDeleteIf(s.inner) }
+
 func (s *encStore) Delete(key string) error {
 	name, err := s.storedName(key)
 	if err != nil {
