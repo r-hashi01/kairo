@@ -22,6 +22,12 @@ func TestEncryptedConformance(t *testing.T) {
 	blobtest.Run(t, blob.Encrypted(blob.NewMem(), keys(t)), blobtest.Options{ArbitraryNames: true})
 }
 
+// Encrypted twice: what is listed is the innermost store's, and deleted
+// there by its name.
+func TestDoubleEncryptedConformance(t *testing.T) {
+	blobtest.Run(t, blob.Encrypted(blob.Encrypted(blob.NewMem(), keys(t)), keys(t)), blobtest.Options{ArbitraryNames: true})
+}
+
 func TestEncryptedDirConformance(t *testing.T) {
 	d, err := blob.NewDir(t.TempDir(), true)
 	if err != nil {

@@ -61,13 +61,15 @@ type preservedCatalog struct {
 	// legacyIDs: the ids of runs without a generation in the logs this
 	// Start read; readSnaps: the snapshot keys of every run it read (ADR
 	// 0096, decision 4). Kept only to check names to delete.
-	legacyIDs map[string]bool
-	readSnaps map[string]bool
+	legacyIDs  map[string]bool
+	readSnaps  map[string]bool
+	readGroups map[string]bool
 }
 
 // catalogVersion 2 adds the data whose run is unknown (ADR 0096), 3 the
-// snapshots of abandoned runs without a generation deleted by name.
-const catalogVersion = 3
+// snapshots of abandoned runs without a generation deleted by name, 4 the
+// objects of groups being deleted by name.
+const catalogVersion = 4
 
 type catalogFile struct {
 	Version      int                 `json:"version"`

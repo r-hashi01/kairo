@@ -406,6 +406,10 @@ type preservation struct {
 	// SnapshotDeleted: the operator deleted its snapshot (data whose run is
 	// unknown, ADR 0096); its blobs, and this record, are kept.
 	SnapshotDeleted bool `json:"snapshot_deleted,omitempty"`
+	// BlobsDeleting: the objects of its blob group, by the names the store
+	// listed them by, that the operator named to delete, with their
+	// fingerprints (ADR 0096), recorded before each is deleted.
+	BlobsDeleting map[string]string `json:"blobs_deleting,omitempty"`
 }
 
 // preserve makes x's preservation record durable, if it is not yet: an

@@ -113,6 +113,32 @@ func (s *encStore) DeleteIf(key string, match func(content []byte) bool) error {
 	})
 }
 
+// DeleteListed deletes group's object name (its name in the inner store, as
+// ListGroup gives it), if match takes its sealed content: neither key is
+// recovered.
+// DeleteListed deletes group's object name, as ListGroup listed it, by the
+// inner store's DeleteListed of the hidden group: the name is resolved
+// where ListGroup found it (in the innermost store), and neither key is
+// recovered.
+func (s *encStore) DeleteListed(group, name string, match func(stored []byte) bool) error {
+	ld, ok := s.inner.(ListedDeleter)
+	if !ok {
+		return ErrNoConditionalDelete
+	}
+	hg, err := seal.Name(s.keys, group)
+	if err != nil {
+		return err
+	}
+	return ld.DeleteListed("run/"+hg[2:], name, match)
+}
+
+// CanDeleteListed: the inner store deletes listed objects.
+func (s *encStore) CanDeleteListed() bool { return CanDeleteListed(s.inner) }
+
+// ListedNamesAreKeys: the names ListGroup gives are the inner store's, not
+// keys of this one.
+func (s *encStore) ListedNamesAreKeys() bool { return false }
+
 // CanDeleteIf: the inner store deletes conditionally.
 func (s *encStore) CanDeleteIf() bool { return CanDeleteIf(s.inner) }
 

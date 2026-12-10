@@ -148,100 +148,32 @@ func TestDeleteUnattributedRefusedWhileSomethingMayReferToIt(t *testing.T) {
 	}
 }
 
-// Data that cannot be proven unreferenced yet is not deleted, named as
-// listed: an object of the blobs of a run from before cleanup records.
-// Start stops: it does not take it for the name of what was deleted
-// before.
-func TestDeleteUnattributedNotYetForWhatCannotBeProven(t *testing.T) {
+// An object of the blobs of a run from before cleanup records is not
+// deleted while that run's records are in its log (it may use the key); a
+// group's key is not an object's name.
+func TestDeleteUnattributedGroupObjectRefusedWhileItsRunIsInALog(t *testing.T) {
 	st := newSharedStorage()
 	plantUncleaned(t, st, "o")
 	e, err := preservedStart(t, st, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := unattributed(t, e)
+	group := unattributed(t, e)["blobs:"+runGroup("o", runGen{})]
 	e.Close()
-	group := got["blobs:"+runGroup("o", runGen{})]
-	if len(group.Objects) == 0 {
-		t.Fatalf("listed %+v", group)
-	}
-	for _, name := range []UnattributedObjectName{
-		{Store: storeBlobs, ID: group.Objects[0].ID, Fingerprint: group.Objects[0].Fingerprint},
-		{Store: storeBlobs, ID: group.Key, Fingerprint: group.Objects[0].Fingerprint},
+	for _, c := range []struct {
+		name UnattributedObjectName
+		want string
+	}{
+		{UnattributedObjectName{Store: storeBlobs, ID: group.Objects[0].ID, Fingerprint: group.Objects[0].Fingerprint}, "without a generation is in a log"},
+		{UnattributedObjectName{Store: storeBlobs, ID: group.Key, Fingerprint: group.Objects[0].Fingerprint}, "not deleted yet"},
 	} {
-		_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
-		if err == nil || !strings.Contains(err.Error(), "not deleted yet") {
-			t.Fatalf("%s: Start: %v, want it refused", name, err)
+		_, err = preservedStart(t, st, func(cfg *Config) { cfg.DeleteUnattributed = []UnattributedObjectName{c.name} })
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("%s: Start: %v, want %q", c.name, err, c.want)
 		}
 	}
 	if _, err := st.blobs.Get(runGroup("o", runGen{}) + "/a"); err != nil {
 		t.Fatalf("the group's object: %v", err)
-	}
-}
-
-// A deleted output is not listed again from its old marker, still in the
-// done log, at a later Start without names.
-func TestDeletedUnattributedNotListedAgain(t *testing.T) {
-	st := newSharedStorage()
-	plantOldKept(t, st, "k", 7, time.Now())
-	e, err := preservedStart(t, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := keptName(t, e, "k", 7)
-	e.Close()
-	e, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.Close()
-	e, err = preservedStart(t, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
-	if d, ok := unattributed(t, e)["blobs:"+keptKey("k", runGen{}, false, 7)]; ok {
-		t.Fatalf("listed again: %+v", d)
-	}
-}
-
-// fencedDeletes refuses deletes as a store taken over by another engine.
-type fencedDeletes struct{ blob.Store }
-
-func (s fencedDeletes) Delete(key string) error { return fmt.Errorf("store: %w", wal.ErrFenced) }
-
-func (s fencedDeletes) DeleteIf(key string, match func([]byte) bool) error {
-	return fmt.Errorf("store: %w", wal.ErrFenced)
-}
-
-// Only the store's owner deletes: a store that refuses the delete stops
-// Start with the output kept and listed.
-func TestDeleteUnattributedOnlyByTheOwner(t *testing.T) {
-	st := newSharedStorage()
-	plantOldKept(t, st, "k", 7, time.Now())
-	e, err := preservedStart(t, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := keptName(t, e, "k", 7)
-	e.Close()
-	plain := st.blobs
-	st.blobs = fencedDeletes{plain}
-	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
-	if !errors.Is(err, wal.ErrFenced) && !errors.Is(err, ErrFenced) {
-		t.Fatalf("Start: %v, want ErrFenced", err)
-	}
-	st.blobs = plain
-	if !keptThere(t, st, "k", 7) {
-		t.Fatal("the output was deleted")
-	}
-	e, err = preservedStart(t, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer e.Close()
-	if _, ok := unattributed(t, e)["blobs:"+keptKey("k", runGen{}, false, 7)]; !ok {
-		t.Fatal("not listed")
 	}
 }
 
@@ -689,4 +621,440 @@ func unattributedList(t *testing.T, e *Engine) []UnattributedData {
 		t.Fatal(err)
 	}
 	return list
+}
+
+// groupObjectName names the object key of a group listed as data whose run
+// is unknown.
+func groupObjectName(t *testing.T, e *Engine, group, key string) UnattributedObjectName {
+	t.Helper()
+	d, ok := unattributed(t, e)["blobs:"+group]
+	if !ok {
+		t.Fatalf("%s is not listed", group)
+	}
+	for _, o := range d.Objects {
+		if o.ID == key {
+			return UnattributedObjectName{Store: storeBlobs, ID: o.ID, Fingerprint: o.Fingerprint}
+		}
+	}
+	t.Fatalf("%s is not listed in %s: %+v", key, group, d.Objects)
+	return UnattributedObjectName{}
+}
+
+// An object of the blobs of a run from before cleanup records is deleted by
+// name once that run's records retired: only that object; the group stays
+// listed with the others, and the name left does nothing at a later Start.
+func TestDeleteUnattributedObjectOfAnUncleanedRunsBlobs(t *testing.T) {
+	st := newSharedStorage()
+	plantUncleaned(t, st, "o")
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retireRun(t, st, e, "o")
+	name := groupObjectName(t, e, runGroup("o", runGen{}), runGroup("o", runGen{})+"/a")
+	e.Close()
+	names := func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} }
+	for i := 0; i < 2; i++ {
+		e, err := preservedStart(t, st, names)
+		if err != nil {
+			t.Fatalf("start %d: %v", i, err)
+		}
+		if _, err := st.blobs.Get(runGroup("o", runGen{}) + "/a"); !errors.Is(err, blob.ErrNotFound) {
+			t.Fatalf("start %d: the named object: %v, want it deleted", i, err)
+		}
+		if _, err := st.blobs.Get(runGroup("o", runGen{}) + "/b"); err != nil {
+			t.Fatalf("start %d: the other object: %v, want it kept", i, err)
+		}
+		d, ok := unattributed(t, e)["blobs:"+runGroup("o", runGen{})]
+		if !ok || len(d.Objects) != 1 {
+			t.Fatalf("start %d: the group: %+v %v, want it listed with the other object", i, d, ok)
+		}
+		e.Close()
+	}
+}
+
+// An object of the blobs of an abandoned run without a generation is
+// deleted the same way; its preservation record stays.
+func TestDeleteUnattributedObjectOfAnAbandonedRunsBlobs(t *testing.T) {
+	st := newSharedStorage()
+	abandonedSnapshot(t, st, "x")
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := groupObjectName(t, e, runGroup("x", runGen{}), runGroup("x", runGen{})+"/b")
+	e.Close()
+	e, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if _, err := st.blobs.Get(runGroup("x", runGen{}) + "/b"); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("the object: %v, want it deleted", err)
+	}
+	if ps := e.Preserved(); len(ps) != 1 {
+		t.Fatalf("its preservation record: %+v, want it kept", ps)
+	}
+}
+
+// The group's key is not deleted from while a run read from a log has it:
+// the run "y" of generation g has the group of the run without a
+// generation "y#<g>".
+func TestDeleteUnattributedObjectRefusedWhileItsGroupIsUsed(t *testing.T) {
+	st := newSharedStorage()
+	g := runGen{5}
+	legacyID := "y#" + g.String()
+	abandonedSnapshot(t, st, legacyID)
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := groupObjectName(t, e, runGroup(legacyID, runGen{}), runGroup(legacyID, runGen{})+"/b")
+	e.Close()
+	plantFinished(t, st, "y", TierReplicated, g)
+	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+	if err == nil || !strings.Contains(err.Error(), "has that blob group") {
+		t.Fatalf("Start: %v, want it refused", err)
+	}
+	if _, err := st.blobs.Get(runGroup(legacyID, runGen{}) + "/b"); err != nil {
+		t.Fatalf("the object: %v, want it kept", err)
+	}
+}
+
+// A delete of an object of a group that fails after its record says it is
+// being deleted goes on at the next Start with the same name.
+func TestDeleteUnattributedObjectGoesOnAfterAFailure(t *testing.T) {
+	st := newSharedStorage()
+	plantUncleaned(t, st, "o")
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retireRun(t, st, e, "o")
+	name := groupObjectName(t, e, runGroup("o", runGen{}), runGroup("o", runGen{})+"/a")
+	e.Close()
+	f := &failingStep{Store: st.blobs, what: func(op, key string) bool { return op == "deletelisted" }}
+	st.blobs = f
+	names := func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} }
+	f.fail.Store(true)
+	if e, err := preservedStart(t, st, names); err == nil {
+		e.Close()
+		t.Fatal("Start succeeded through the failure")
+	}
+	if u, ok := catalogUnattributed(t, st, "blobs:"+runGroup("o", runGen{})); !ok || u.Deleting[name.ID] != name.Fingerprint {
+		t.Fatalf("its record: %+v %v, want it saying the object is being deleted", u, ok)
+	}
+	f.fail.Store(false)
+	e, err = preservedStart(t, st, names)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if _, err := st.blobs.Get(runGroup("o", runGen{}) + "/a"); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("the object: %v, want it deleted", err)
+	}
+}
+
+// A store that cannot delete a listed object only while its content is the
+// one named keeps it.
+func TestDeleteUnattributedObjectNotWhereTheStoreCannotCheck(t *testing.T) {
+	st := newSharedStorage()
+	plantUncleaned(t, st, "o")
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retireRun(t, st, e, "o")
+	name := groupObjectName(t, e, runGroup("o", runGen{}), runGroup("o", runGen{})+"/a")
+	e.Close()
+	plain := st.blobs
+	st.blobs = noListedDelete{plain.(*blob.Mem)}
+	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+	if err == nil || !strings.Contains(err.Error(), "does not delete an object only while") {
+		t.Fatalf("Start: %v, want it refused", err)
+	}
+	if _, err := plain.Get(runGroup("o", runGen{}) + "/a"); err != nil {
+		t.Fatalf("the object: %v, want it kept", err)
+	}
+}
+
+// noListedDelete lists a group's objects but does not delete them by name.
+type noListedDelete struct{ m *blob.Mem }
+
+func (s noListedDelete) Put(k string, b []byte) error { return s.m.Put(k, b) }
+func (s noListedDelete) Get(k string) ([]byte, error) { return s.m.Get(k) }
+func (s noListedDelete) Delete(k string) error        { return s.m.Delete(k) }
+func (s noListedDelete) DeleteGroup(g string) error   { return s.m.DeleteGroup(g) }
+func (s noListedDelete) ListGroup(g string, fn func(string, []byte) error) error {
+	return s.m.ListGroup(g, fn)
+}
+
+// catalogUnattributed reads the record id of data whose run is unknown
+// from the catalog in st.
+func catalogUnattributed(t *testing.T, st *sharedStorage, id string) (unattributedEntry, bool) {
+	t.Helper()
+	data, err := st.snaps.Get(preservedCatalogKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f catalogFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range f.Unattributed {
+		if u.id() == id {
+			return u, true
+		}
+	}
+	return unattributedEntry{}, false
+}
+
+// A deleted output is not listed again from its old marker, still in the
+// done log, at a later Start without names.
+func TestDeletedUnattributedNotListedAgain(t *testing.T) {
+	st := newSharedStorage()
+	plantOldKept(t, st, "k", 7, time.Now())
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := keptName(t, e, "k", 7)
+	e.Close()
+	e, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	e, err = preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if d, ok := unattributed(t, e)["blobs:"+keptKey("k", runGen{}, false, 7)]; ok {
+		t.Fatalf("listed again: %+v", d)
+	}
+}
+
+// fencedDeletes refuses deletes as a store taken over by another engine.
+type fencedDeletes struct{ blob.Store }
+
+func (s fencedDeletes) Delete(key string) error { return fmt.Errorf("store: %w", wal.ErrFenced) }
+
+func (s fencedDeletes) DeleteIf(key string, match func([]byte) bool) error {
+	return fmt.Errorf("store: %w", wal.ErrFenced)
+}
+
+// Only the store's owner deletes: a store that refuses the delete stops
+// Start with the output kept and listed.
+func TestDeleteUnattributedOnlyByTheOwner(t *testing.T) {
+	st := newSharedStorage()
+	plantOldKept(t, st, "k", 7, time.Now())
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := keptName(t, e, "k", 7)
+	e.Close()
+	plain := st.blobs
+	st.blobs = fencedDeletes{plain}
+	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+	if !errors.Is(err, wal.ErrFenced) && !errors.Is(err, ErrFenced) {
+		t.Fatalf("Start: %v, want ErrFenced", err)
+	}
+	st.blobs = plain
+	if !keptThere(t, st, "k", 7) {
+		t.Fatal("the output was deleted")
+	}
+	e, err = preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if _, ok := unattributed(t, e)["blobs:"+keptKey("k", runGen{}, false, 7)]; !ok {
+		t.Fatal("not listed")
+	}
+}
+
+// countingListed counts the deletes by name that delete nothing (a check
+// that an object is durably gone).
+type countingListed struct {
+	*blob.Mem
+	checks int
+}
+
+func (s *countingListed) DeleteListed(group, name string, match func([]byte) bool) error {
+	if !match(nil) {
+		s.checks++
+	}
+	return s.Mem.DeleteListed(group, name, match)
+}
+
+// A name deleted before, no longer listed, is found by its group's record
+// of it being deleted: the store is asked whether it is durably gone.
+func TestDeletedGroupObjectFoundByItsRecord(t *testing.T) {
+	st := newSharedStorage()
+	plantUncleaned(t, st, "o")
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retireRun(t, st, e, "o")
+	name := groupObjectName(t, e, runGroup("o", runGen{}), runGroup("o", runGen{})+"/a")
+	e.Close()
+	names := func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} }
+	e, err = preservedStart(t, st, names)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	counting := &countingListed{Mem: st.blobs.(*blob.Mem)}
+	st.blobs = counting
+	e, err = preservedStart(t, st, names)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	if counting.checks == 0 {
+		t.Fatal("the store was not asked whether the object is durably gone")
+	}
+}
+
+// An object named to delete whose content changed before it was deleted is
+// named again with its fingerprint now, as listed: its record takes it.
+func TestGroupObjectNamedAgainWithItsNewFingerprint(t *testing.T) {
+	st := newSharedStorage()
+	plantUncleaned(t, st, "o")
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retireRun(t, st, e, "o")
+	key := runGroup("o", runGen{}) + "/a"
+	name := groupObjectName(t, e, runGroup("o", runGen{}), key)
+	e.Close()
+	f := &failingStep{Store: st.blobs, what: func(op, k string) bool { return op == "deletelisted" }}
+	st.blobs = f
+	f.fail.Store(true)
+	if e, err := preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} }); err == nil {
+		e.Close()
+		t.Fatal("Start succeeded through the failure")
+	}
+	f.fail.Store(false)
+	if err := st.blobs.Put(key, []byte("rewritten")); err != nil {
+		t.Fatal(err)
+	}
+	e, err = preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again := groupObjectName(t, e, runGroup("o", runGen{}), key)
+	e.Close()
+	if again.Fingerprint == name.Fingerprint {
+		t.Fatal("the fingerprint did not change")
+	}
+	e, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{again} })
+	if err != nil {
+		t.Fatalf("Start naming it again: %v", err)
+	}
+	e.Close()
+	if _, err := st.blobs.Get(key); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("the object: %v, want it deleted", err)
+	}
+}
+
+// An object of a group kept for another run too is not deleted: the group
+// of the abandoned run without a generation "x#<g>" is also that of the
+// abandoned run "x" of generation g.
+func TestGroupObjectKeptForAnotherRunNotDeleted(t *testing.T) {
+	st := newSharedStorage()
+	g := runGen{5}
+	legacyID := "x#" + g.String()
+	plantLost(t, st, legacyID, "", TierFile, runGen{})
+	plantLost(t, st, "x", "", TierReplicated, g)
+	e, err := preservedStart(t, st, func(c *Config) {
+		c.Abandon = []AbandonRun{{RunID: legacyID, Tier: TierFile, Generation: "legacy"}, {RunID: "x", Tier: TierReplicated, Generation: g.String()}}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	e, err = preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retireRunIn(t, st, e, legacyID, TierFile)
+	retireRunIn(t, st, e, "x", TierReplicated)
+	name := groupObjectName(t, e, runGroup(legacyID, runGen{}), runGroup(legacyID, runGen{})+"/b")
+	e.Close()
+	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+	if err == nil || !strings.Contains(err.Error(), "also kept for another run") {
+		t.Fatalf("Start: %v, want it refused", err)
+	}
+	if _, err := st.blobs.Get(runGroup(legacyID, runGen{}) + "/b"); err != nil {
+		t.Fatalf("the object: %v, want it kept", err)
+	}
+}
+
+// In an encrypted store, the name of an object of a group is not a key:
+// one neither listed nor recorded cannot be told gone, and stops Start
+// before the other names are deleted.
+func TestDeleteUnattributedEncryptedNameNotListedStopsStart(t *testing.T) {
+	st := newSharedStorage()
+	st.blobs = blob.Encrypted(st.blobs, testKeys(t, 31))
+	plantOldKept(t, st, "k", 7, time.Now())
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := keptName(t, e, "k", 7)
+	e.Close()
+	// An object of a group no record keeps, by its name in the store.
+	if err := st.blobs.Put(runGroup("z", runGen{1})+"/q", []byte(`"stray"`)); err != nil {
+		t.Fatal(err)
+	}
+	var stray UnattributedObjectName
+	if err := st.blobs.(blob.GroupLister).ListGroup(runGroup("z", runGen{1}), func(name string, stored []byte) error {
+		stray = UnattributedObjectName{Store: storeBlobs, ID: name, Fingerprint: objectOf(name, stored).Fingerprint}
+		return nil
+	}); err != nil || stray.ID == "" {
+		t.Fatalf("listing the stray object: %v", err)
+	}
+	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{k, stray} })
+	if err == nil || !strings.Contains(err.Error(), "cannot be told") {
+		t.Fatalf("Start: %v, want it stopped", err)
+	}
+	if !keptThere(t, st, "k", 7) {
+		t.Fatal("the other named output was deleted")
+	}
+}
+
+// Blobs in a directory, snapshots in memory: the name a directory listed an
+// object of a group by (a hash of its key) is not a key, cannot be told
+// gone, and stops Start; the snapshot named with it is kept.
+func TestDeleteUnattributedDirectoryNameNotListedStopsStart(t *testing.T) {
+	st := newSharedStorage()
+	d, err := blob.NewDir(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.blobs = d
+	snap := abandonedSnapshot(t, st, "x")
+	// An object of a group no record keeps, by its name in the directory.
+	if err := d.Put(runGroup("z", runGen{1})+"/q", []byte(`"stray"`)); err != nil {
+		t.Fatal(err)
+	}
+	var stray UnattributedObjectName
+	if err := d.ListGroup(runGroup("z", runGen{1}), func(name string, stored []byte) error {
+		stray = UnattributedObjectName{Store: storeBlobs, ID: name, Fingerprint: objectOf(name, stored).Fingerprint}
+		return nil
+	}); err != nil || stray.ID == "" {
+		t.Fatalf("listing the stray object: %v", err)
+	}
+	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{stray, snap} })
+	if err == nil || !strings.Contains(err.Error(), "cannot be told") {
+		t.Fatalf("Start: %v, want it stopped", err)
+	}
+	if _, err := st.snaps.Get(snapKey("x", runGen{})); err != nil {
+		t.Fatalf("the snapshot: %v, want it kept", err)
+	}
 }
