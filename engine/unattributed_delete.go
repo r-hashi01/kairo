@@ -80,13 +80,6 @@ func (e *Engine) deleteUnattributed() error {
 	if len(e.cfg.DeleteUnattributed) == 0 {
 		return nil
 	}
-	if running := e.runningRuns(); len(running) > 0 {
-		return fmt.Errorf("no data whose run is unknown is deleted: runs restored at this Start go on (%s, of %d), and one could refer to it", running[0], len(running))
-	}
-	cd, ok := e.blobs.(blob.ConditionalDeleter)
-	if !ok || !blob.CanDeleteIf(e.blobs) {
-		return errors.New("no data whose run is unknown is deleted: the blob store does not delete an object only while its content is the one named")
-	}
 	listed, err := e.Unattributed()
 	if err != nil {
 		return fmt.Errorf("no data whose run is unknown is deleted: listing it: %w", err)
@@ -101,6 +94,17 @@ func (e *Engine) deleteUnattributed() error {
 			todo = append(todo, d)
 		}
 	}
+	// What only removes records (objects already gone) needs neither: the
+	// names of what was deleted before do not stop a later Start.
+	if slices.ContainsFunc(todo, func(d unattributedDelete) bool { return d.there }) {
+		if running := e.runningRuns(); len(running) > 0 {
+			return fmt.Errorf("no data whose run is unknown is deleted: runs restored at this Start go on (%s, of %d), and one could refer to it", running[0], len(running))
+		}
+		if !blob.CanDeleteIf(e.blobs) {
+			return errors.New("no data whose run is unknown is deleted: the blob store does not delete an object only while its content is the one named")
+		}
+	}
+	cd, _ := e.blobs.(blob.ConditionalDeleter)
 	for _, d := range todo {
 		if d.there {
 			want := d.name.Fingerprint

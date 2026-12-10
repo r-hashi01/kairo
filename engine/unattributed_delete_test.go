@@ -398,3 +398,55 @@ func TestDeleteUnattributedNotWhereTheStoreCannotCheck(t *testing.T) {
 		t.Fatal("the output was deleted")
 	}
 }
+
+// The directory store does not delete only while the content is the one
+// named (two may be open on one directory, and nothing orders their
+// changes): the delete is refused, the output kept.
+func TestDeleteUnattributedNotInADirectoryStore(t *testing.T) {
+	st := newSharedStorage()
+	d, err := blob.NewDir(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.blobs = d
+	plantOldKept(t, st, "k", 7, time.Now())
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := keptName(t, e, "k", 7)
+	e.Close()
+	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+	if err == nil || !strings.Contains(err.Error(), "does not delete an object only while") {
+		t.Fatalf("Start: %v, want it refused", err)
+	}
+	if !keptThere(t, st, "k", 7) {
+		t.Fatal("the output was deleted")
+	}
+}
+
+// The name of what was deleted before, left in the configuration, does not
+// stop a later Start, whatever runs it restores: only a delete still to do
+// needs no run to go on.
+func TestDeletedUnattributedNameDoesNotStopALaterStart(t *testing.T) {
+	st := newSharedStorage()
+	plantOldKept(t, st, "k", 7, time.Now())
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := keptName(t, e, "k", 7)
+	e.Close()
+	names := func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} }
+	e, err = preservedStart(t, st, names)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	plantWaiting(t, st, "w", TierFile, runGen{4})
+	e, err = preservedStart(t, st, names)
+	if err != nil {
+		t.Fatalf("Start with the name left and a run that goes on: %v", err)
+	}
+	e.Close()
+}

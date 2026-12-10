@@ -60,9 +60,11 @@ var ErrNoListing = errors.New("blob: store does not list a group's objects")
 // only while its content is what the caller checked (ADR 0096): DeleteIf
 // calls match with the object's content (decrypted, in an encrypted store)
 // and deletes it only if match returns true, with no other change of the
-// key between the two. It returns ErrNotFound if the object is not there,
-// and ErrChanged, deleting nothing, if match returns false. A deletion
-// returned is durable, as Delete's.
+// key between the two, by any writer of the store. It returns ErrNotFound
+// if the object is durably not there, and ErrChanged, deleting nothing, if
+// match returns false. A deletion returned is durable, as Delete's. The
+// directory store does not implement it: two of them may be open on one
+// directory, and nothing orders their changes.
 type ConditionalDeleter interface {
 	DeleteIf(key string, match func(content []byte) bool) error
 }
@@ -213,15 +215,6 @@ type Dir struct {
 	dirSync     func(string) error
 	dirMu       sync.Mutex
 	durableDirs map[string]struct{}
-	// keyMu serializes the changes of one key (striped by the key's hash):
-	// DeleteIf checks and deletes with no Put or Delete of it between.
-	keyMu [64]sync.Mutex
-}
-
-// keyLock is the lock of key's changes.
-func (s *Dir) keyLock(key string) *sync.Mutex {
-	h := sha256.Sum256([]byte(key))
-	return &s.keyMu[h[0]%uint8(len(s.keyMu))]
 }
 
 func NewDir(root string, noSync bool) (*Dir, error) {
@@ -323,9 +316,6 @@ func (s *Dir) legacyPath(key string) (string, bool) {
 }
 
 func (s *Dir) Put(key string, data []byte) error {
-	mu := s.keyLock(key)
-	mu.Lock()
-	defer mu.Unlock()
 	p := s.path(key)
 	if err := s.ensureDir(filepath.Dir(p)); err != nil {
 		return err
@@ -424,30 +414,6 @@ func (s *Dir) Get(key string) ([]byte, error) {
 }
 
 func (s *Dir) Delete(key string) error {
-	mu := s.keyLock(key)
-	mu.Lock()
-	defer mu.Unlock()
-	return s.delete(key)
-}
-
-// DeleteIf deletes key, if match takes its content, under the lock of the
-// key's changes: no Put or Delete of it in between. Other processes do not
-// change the directory: it is the owner's (ADR 0091).
-func (s *Dir) DeleteIf(key string, match func(content []byte) bool) error {
-	mu := s.keyLock(key)
-	mu.Lock()
-	defer mu.Unlock()
-	d, err := s.Get(key)
-	if err != nil {
-		return err
-	}
-	if !match(d) {
-		return ErrChanged
-	}
-	return s.delete(key)
-}
-
-func (s *Dir) delete(key string) error {
 	if err := s.removeDurable(s.path(key)); err != nil {
 		return err
 	}
