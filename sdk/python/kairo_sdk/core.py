@@ -156,6 +156,7 @@ class Core:
         self._compile = ex["kairo_compile"]
         self._apply = ex["kairo_apply"]
         self._inspect = ex["kairo_inspect"]
+        self._inspect_run = ex["kairo_inspect_run"]
         v = ex["kairo_abi_version"](self._store)
         if v != ABI_VERSION:
             raise CoreError(f"kairo.wasm speaks ABI {v}, this SDK {ABI_VERSION}")
@@ -202,6 +203,18 @@ class Core:
         review, intents}. review: the activations stopped for review; intents:
         those with a real attempt out and its intent durable (in order)."""
         return json.loads(self._call(self._inspect, state))
+
+    def inspect_run(self, plan: int, state: bytes) -> dict[str, Any]:
+        """inspect of a run of plan, with what its plan tells: waiting, the real
+        activations with an attempt out and no intent yet, still waiting to
+        pass their limits, that never acted (ADR 0085). An unprotected or
+        protected step records no intent and is never in it."""
+        p, n = self._put(state)
+        try:
+            return json.loads(self._read(self._inspect_run(self._store, plan, p, n)))
+        finally:
+            if p:
+                self._free(self._store, p)
 
     def apply(self, plan: int, run_id: str, state: bytes, event: dict[str, Any], traced: bool = False) -> tuple[bytes, dict[str, Any]]:
         """Applies event (wasmcore.Event) to a run's state (empty for a new run)."""

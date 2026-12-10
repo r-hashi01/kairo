@@ -74,8 +74,13 @@ export interface Inspection {
 	review?: number[];
 	/** The activations with a real attempt out and its intent durable, in order. A resolve event settles either. */
 	intents?: number[];
-	/** The activations with an attempt out, with or without its intent, in order. One without its intent never acted (ADR 0085). */
+	/** The activations with an attempt out, with or without its intent, in order. */
 	dispatched?: number[];
+	/**
+	 * The real activations with an attempt out and no intent yet, in order: still waiting to pass their limits, they never acted (ADR 0085).
+	 * An unprotected or protected step records no intent and is never in it. Only inspectRun fills it.
+	 */
+	waiting?: number[];
 }
 
 export class CoreError extends Error {}
@@ -141,6 +146,16 @@ export class Core {
 	/** Reads a run's state (ADR 0060). */
 	inspect(state: Uint8Array): Inspection {
 		return JSON.parse(this.dec.decode(this.call('kairo_inspect', state)));
+	}
+
+	/** Reads the state of a run of plan, with what its plan tells (waiting). */
+	inspectRun(plan: number, state: Uint8Array): Inspection {
+		const [sp, sn] = this.put(state);
+		try {
+			return JSON.parse(this.dec.decode(this.result(this.x.kairo_inspect_run(plan, sp, sn))));
+		} finally {
+			if (sp) this.x.kairo_free(sp);
+		}
 	}
 
 	/** Applies event to a run's state (empty for a new run). */

@@ -723,22 +723,25 @@ class Embedded:
         was recorded may have acted: its outcome is unknown. One without its
         intent was still waiting to pass its limits and never acted (ADR
         0085): the core's recovery dispatches it again, once no step of its
-        run is still out elsewhere (it recovers the whole run)."""
+        run is still out elsewhere (it recovers the whole run). Any other step
+        records no intent and may have acted: its attempt's outcome is unknown
+        too. That waits for its backoff, and a second recovery of the same
+        attempt finds it stale (issue #192)."""
         row = await self.store.get(lease.run)
         if row is not None:
-            ins = self.core.inspect(row.state)
+            ins = self._inspect_run(row)
             dispatched = ins.get("dispatched") or []
-            intents = ins.get("intents") or []
-            if lease.act in dispatched and lease.act not in intents:
+            if lease.act in (ins.get("waiting") or []):
                 leases, _ = await self.store.recoverable(lease.run, self.now())
                 lost = {x.act for x in leases if x.act != 0}
                 if not all(a in lost for a in dispatched):
                     return False  # another step of the run is still out: later
-                # Steps of the run that may have acted are settled as unknown
-                # first (their leases end with it); then the rest go again.
-                for a in intents:
-                    x = next((y for y in leases if y.act == a), None)
-                    if x is not None:
+                # Steps of the run that may have acted (all but those waiting)
+                # are settled as unknown first (their leases end with it); then
+                # the rest go again.
+                waiting = ins.get("waiting") or []
+                for x in leases:
+                    if x.act != 0 and x.act not in waiting:
                         await self._unknown_outcome(x)
                 # Still never acted: another recovery (this process's replay, or
                 # another process) may have dispatched it again meanwhile, its
@@ -746,14 +749,19 @@ class Embedded:
                 def still(r: RunRow | None) -> bool:
                     if r is None:
                         return False
-                    now = self.core.inspect(r.state)
-                    return lease.act in (now.get("dispatched") or []) and lease.act not in (now.get("intents") or [])
+                    return lease.act in (self._inspect_run(r).get("waiting") or [])
 
                 async def again() -> bool:
                     return bool((await self._process_report(lease.run, [{"kind": "recover", "at": self.now()}], when=still))["existing"])
 
                 return await self._advance(lease.run, again)
         return await self._unknown_outcome(lease)
+
+    def _inspect_run(self, row: RunRow) -> dict[str, Any]:
+        """Inspects row with what its plan tells; without its plan here, no
+        step of it is known to have never acted."""
+        plan = self._plan(row.plan)
+        return self.core.inspect_run(plan["plan"], row.state) if plan is not None else self.core.inspect(row.state)
 
     async def _unknown_outcome(self, lease: LeaseRow) -> bool:
         return await self._advance(

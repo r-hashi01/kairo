@@ -348,6 +348,51 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 		await k1.close();
 	});
 
+	// A process that closes while an unprotected call of a child workflow
+	// runs leaves that attempt's outcome unknown. The next process under its
+	// name finds it twice (driving the root, which drives the child, and the
+	// child itself), and retries it once, after its backoff (issue #192). An
+	// unprotected step records no intent, so it is not one that never acted
+	// (ADR 0085 covers real steps only).
+	test('a lost unprotected step is retried once, after its backoff', async () => {
+		const path = join(dir, 'lost-unprotected.db');
+		const backoff = 500;
+		let entered!: () => void;
+		const enteredP = new Promise<void>((resolve) => (entered = resolve));
+		const starts: number[] = []; // held's starts in the second process
+		const start = async (first: boolean) => {
+			const k = new Kairo({ backend: await EmbeddedBackend.open({ store: new SQLiteStore(path), wasm, owner: 'same-process' }) });
+			k.defineAction('held', { effect: 'unprotected', maxAttempts: 5, backoff: `${backoff}ms`, handler: async (_: string, ctx) => {
+				if (first) {
+					entered();
+					// Runs until the process closes.
+					await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
+					throw new Error('closed');
+				}
+				starts.push(Date.now());
+				return 'ok';
+			} });
+			k.workflow('root', async (ctx, input: string) => ctx.workflow<string>('turn', input));
+			k.workflow('turn', async (ctx, input: string) => ctx.call<string>('held', input));
+			await k.start();
+			return k;
+		};
+		const k1 = await start(true);
+		await k1.submit('root', 'x', { id: 'lost-unprotected' });
+		await enteredP;
+		await k1.close();
+		const opened = Date.now();
+		const k2 = await start(false);
+		assert.equal(await k2.result('lost-unprotected', { signal: AbortSignal.timeout(10_000) }), 'ok');
+		assert.equal(starts.length, 1, 'the lost attempt was retried once');
+		// The core waits the backoff from when the recovery is applied, which
+		// is after the second process opened. The clock is in whole
+		// milliseconds and a timer may fire a little early: 10ms is left for
+		// them (unfixed, the retry came at once, a whole backoff early).
+		assert.ok(starts[0] >= opened + backoff - 10, `retried ${opened + backoff - starts[0]}ms before its backoff ended`);
+		await k2.close();
+	});
+
 	// A process that took a workflow up closes while the workflow waits for
 	// calls stopped for review: close returns, and the workflow is left to
 	// go on where it is driven next (issue #116).

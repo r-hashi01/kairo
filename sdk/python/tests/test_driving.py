@@ -495,6 +495,60 @@ class DrivingTest(unittest.TestCase):
 
         asyncio.run(main())
 
+    def test_a_lost_unprotected_step_is_retried_once_after_its_backoff(self) -> None:
+        """A process that closes while an unprotected call of a child workflow
+        runs leaves that attempt's outcome unknown. The next process under its
+        name finds it twice (driving the root, which drives the child, and the
+        child itself), and retries it once, after its backoff (issue #192). An
+        unprotected step records no intent, so it is not one that never acted
+        (ADR 0085 covers real steps only)."""
+        path = self.path("lost-unprotected.db")
+        backoff = 0.5
+        entered = threading.Event()
+        starts: list[float] = []  # held's starts in the second process
+
+        async def start(first: bool) -> Kairo:
+            b = await EmbeddedBackend.open(SQLiteStore(path), wasm=self.wasm, owner="same-process")
+            k = Kairo(backend=b)
+
+            @k.action("held", effect="unprotected", max_attempts=5, backoff=f"{int(backoff * 1000)}ms")
+            def held(x, ctx):
+                if first:
+                    entered.set()
+                    ctx.cancelled.wait(30)  # runs until the process closes
+                    raise RuntimeError("closed")
+                starts.append(time.time())
+                return "ok"
+
+            @k.workflow("root")
+            async def root(ctx, x):
+                return await ctx.workflow("turn", x)
+
+            @k.workflow("turn")
+            async def turn(ctx, x):
+                return await ctx.call("held", x)
+
+            await k.start()
+            return k
+
+        async def main() -> None:
+            k1 = await start(True)
+            await k1.submit("root", "x", id="lost-unprotected")
+            await wait_until(entered.is_set)
+            await k1.close()
+            opened = time.time()
+            k2 = await start(False)
+            self.assertEqual(await asyncio.wait_for(k2.result("lost-unprotected"), 10), "ok")
+            self.assertEqual(len(starts), 1, "the lost attempt was retried once")
+            # The core waits the backoff from when the recovery is applied,
+            # which is after the second process opened. The clock is in whole
+            # milliseconds and a timer may fire a little early: 10ms is left
+            # for them (unfixed, the retry came at once, a whole backoff early).
+            self.assertGreaterEqual(starts[0], opened + backoff - 0.01, f"retried {opened + backoff - starts[0]:.3f}s before its backoff ended")
+            await k2.close()
+
+        asyncio.run(main())
+
     def test_a_gone_process_is_taken_up_before_its_lease_expires(self) -> None:
         """A process that is gone (its liveness mark taken away, as the OS does
         when a process ends) has its workflow taken up long before its lease

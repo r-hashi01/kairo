@@ -734,17 +734,19 @@ func (r *runtime) recover(ctx context.Context, l LeaseRow) error {
 	// unknown. One without its intent was still waiting to pass its limits
 	// and never acted (ADR 0085): the core's recovery dispatches it again,
 	// once no step of its run is still out elsewhere (it recovers the whole
-	// run).
+	// run). Any other step records no intent and may have acted: its
+	// attempt's outcome is unknown too. That waits for its backoff, and a
+	// second recovery of the same attempt finds it stale (issue #192).
 	row, err := r.store.Get(ctx, l.Run)
 	if err != nil {
 		return err
 	}
 	if row != nil {
-		in, err := wasmcore.Inspect(row.State)
+		in, err := r.inspectRun(row)
 		if err != nil {
 			return err
 		}
-		if slices.Contains(in.Dispatched, l.Act) && !slices.Contains(in.Intents, l.Act) {
+		if slices.Contains(in.Waiting, l.Act) {
 			leases, _, err := r.store.Recoverable(ctx, l.Run, r.now())
 			if err != nil {
 				return err
@@ -758,10 +760,11 @@ func (r *runtime) recover(ctx context.Context, l LeaseRow) error {
 					return nil // another step of the run is still out: later
 				}
 			}
-			// Steps of the run that may have acted are settled as unknown
-			// first (their leases end with it); then the rest go again.
+			// Steps of the run that may have acted (all but those waiting)
+			// are settled as unknown first (their leases end with it); then
+			// the rest go again.
 			for _, x := range leases {
-				if slices.Contains(in.Intents, x.Act) {
+				if x.Act != 0 && !slices.Contains(in.Waiting, x.Act) {
 					if err := r.unknownOutcome(ctx, x); err != nil {
 						return err
 					}
@@ -774,13 +777,25 @@ func (r *runtime) recover(ctx context.Context, l LeaseRow) error {
 				if row == nil {
 					return false
 				}
-				in, err := wasmcore.Inspect(row.State)
-				return err == nil && slices.Contains(in.Dispatched, l.Act) && !slices.Contains(in.Intents, l.Act)
+				in, err := r.inspectRun(row)
+				return err == nil && slices.Contains(in.Waiting, l.Act)
 			})
 			return err
 		}
 	}
 	return r.unknownOutcome(ctx, l)
+}
+
+// inspectRun inspects row with what its plan tells (wasmcore.InspectRun).
+// Without its plan here, no step of it is known to have never acted.
+func (r *runtime) inspectRun(row *RunRow) (wasmcore.Inspection, error) {
+	plan, ok := r.plan(row.Plan)
+	if !ok {
+		return wasmcore.Inspect(row.State)
+	}
+	r.coreMu.RLock()
+	defer r.coreMu.RUnlock()
+	return r.core.InspectRun(plan.Plan, row.State)
 }
 
 func (r *runtime) unknownOutcome(ctx context.Context, l LeaseRow) error {

@@ -15,7 +15,7 @@
 
 import { fileURLToPath } from 'node:url';
 
-import { Core, type Compiled, type CoreCommand, type CoreEvent } from './core.ts';
+import { Core, type Compiled, type CoreCommand, type CoreEvent, type Inspection } from './core.ts';
 import { KairoError, type NodeSpec, type RunInfo } from './client.ts';
 import type { Result, Task } from './protocol.ts';
 import { randomInt, randomUUID } from 'node:crypto';
@@ -543,33 +543,41 @@ export class Embedded {
 	 * recorded may have acted: its outcome is unknown. One without its
 	 * intent was still waiting to pass its limits and never acted (ADR
 	 * 0085): the core's recovery dispatches it again, once no step of its
-	 * run is still out elsewhere (it recovers the whole run).
+	 * run is still out elsewhere (it recovers the whole run). Any other
+	 * step records no intent and may have acted: its attempt's outcome is
+	 * unknown too. That waits for its backoff, and a second recovery of the
+	 * same attempt finds it stale (issue #192).
 	 */
 	private async recover(l: LeaseRow): Promise<boolean> {
 		const row = await this.store.get(l.run);
 		if (row) {
-			const ins = this.core.inspect(row.state);
-			if (ins.dispatched?.includes(l.act) && !ins.intents?.includes(l.act)) {
+			const ins = this.inspectRun(row);
+			if (ins.waiting?.includes(l.act)) {
 				const { leases } = await this.store.recoverable(l.run, this.now());
 				const lost = new Set(leases.filter((x) => x.act !== 0).map((x) => x.act));
 				if (!(ins.dispatched ?? []).every((a) => lost.has(a))) return false; // another step of the run is still out: later
-				// Steps of the run that may have acted are settled as unknown
-				// first (their leases end with it); then the rest go again.
-				for (const a of ins.intents ?? []) {
-					const x = leases.find((y) => y.act === a);
-					if (x) await this.unknownOutcome(x);
+				// Steps of the run that may have acted (all but those waiting)
+				// are settled as unknown first (their leases end with it); then
+				// the rest go again.
+				for (const x of leases) {
+					if (x.act !== 0 && !ins.waiting?.includes(x.act)) await this.unknownOutcome(x);
 				}
 				// Still never acted: another recovery (this process's replay, or
 				// another process) may have dispatched it again meanwhile, its
 				// intent recorded; that one is not recovered twice.
 				return this.advance(l.run, async () => (await this.processReported(l.run, [{ kind: 'recover', at: this.now() }], undefined, [], (r) => {
 					if (!r) return false;
-					const now = this.core.inspect(r.state);
-					return !!now.dispatched?.includes(l.act) && !now.intents?.includes(l.act);
+					return !!this.inspectRun(r).waiting?.includes(l.act);
 				})).existing);
 			}
 		}
 		return this.unknownOutcome(l);
+	}
+
+	/** Inspects row with what its plan tells; without its plan here, no step of it is known to have never acted. */
+	private inspectRun(row: RunRow): Inspection {
+		const plan = this.plan(row.plan);
+		return plan ? this.core.inspectRun(plan.plan, row.state) : this.core.inspect(row.state);
 	}
 
 	private unknownOutcome(l: LeaseRow): Promise<boolean> {
