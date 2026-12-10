@@ -178,9 +178,7 @@ func (s *shard) loadRecovery() (*recovery, error) {
 	}
 	s.now = s.e.cfg.Now().UnixMilli()
 	for _, x := range slices.Concat(read, replaced) {
-		if x.meta.Gen.legacy() {
-			s.e.noteLegacyID(x.meta.RunID)
-		}
+		s.e.noteRead(x)
 	}
 	if err := s.noteUncleaned(read, replaced); err != nil {
 		return nil, err

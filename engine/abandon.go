@@ -403,6 +403,9 @@ type preservation struct {
 	// every run of its id without one, in any tier: its data is kept as
 	// data whose run is unknown (ADR 0095, decision 3).
 	Provable bool `json:"provable"`
+	// SnapshotDeleted: the operator deleted its snapshot (data whose run is
+	// unknown, ADR 0096); its blobs, and this record, are kept.
+	SnapshotDeleted bool `json:"snapshot_deleted,omitempty"`
 }
 
 // preserve makes x's preservation record durable, if it is not yet: an
@@ -432,11 +435,22 @@ func (s *shard) preserve(id string, x *recovered) error {
 // every run of id without a generation: they are kept, whatever deletes
 // them (ADR 0095, decision 3).
 func (e *Engine) legacyPreserved(id string, gen runGen) (bool, error) {
+	return e.legacyKept(id, gen, e.hasPreservation)
+}
+
+// legacySnapshotPreserved: as legacyPreserved, for the snapshot only: a
+// snapshot an operator deleted by name (ADR 0096) is not kept any more,
+// though the blobs are.
+func (e *Engine) legacySnapshotPreserved(id string, gen runGen) (bool, error) {
+	return e.legacyKept(id, gen, e.keepsSnapshot)
+}
+
+func (e *Engine) legacyKept(id string, gen runGen, kept func(AbandonRun) (bool, error)) (bool, error) {
 	if !gen.legacy() {
 		return false, nil
 	}
 	for t := TierFile; t < tierCount; t++ {
-		if ok, err := e.hasPreservation(AbandonRun{RunID: id, Tier: t, Generation: "legacy"}); ok || err != nil {
+		if ok, err := kept(AbandonRun{RunID: id, Tier: t, Generation: "legacy"}); ok || err != nil {
 			return ok, err
 		}
 	}
@@ -466,7 +480,8 @@ func (s *shard) markOwnLog(id string, cands, pick []*recovered) error {
 				x.ownLog = true
 				break
 			}
-			ok, err := s.e.hasPreservation(AbandonRun{RunID: id, Tier: t, Generation: "legacy"})
+			// Its snapshot deleted by name, the key holds nothing of it.
+			ok, err := s.e.keepsSnapshot(AbandonRun{RunID: id, Tier: t, Generation: "legacy"})
 			if err != nil {
 				return fmt.Errorf("run %s: reading preservation records: %w", x.name(id), err)
 			}

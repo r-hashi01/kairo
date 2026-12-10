@@ -149,27 +149,25 @@ func TestDeleteUnattributedRefusedWhileSomethingMayReferToIt(t *testing.T) {
 }
 
 // Data that cannot be proven unreferenced yet is not deleted, named as
-// listed: an object of the blobs of a run from before cleanup records, and
-// the snapshot of an abandoned run without a generation. Start stops: it
-// does not take them for names of what was deleted before.
+// listed: an object of the blobs of a run from before cleanup records.
+// Start stops: it does not take it for the name of what was deleted
+// before.
 func TestDeleteUnattributedNotYetForWhatCannotBeProven(t *testing.T) {
 	st := newSharedStorage()
 	plantUncleaned(t, st, "o")
-	abandonLegacyWithSnapshot(t, st, "x")
 	e, err := preservedStart(t, st, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := unattributed(t, e)
 	e.Close()
-	group, snap := got["blobs:"+runGroup("o", runGen{})], got["snapshots:"+snapKey("x", runGen{})]
-	if len(group.Objects) == 0 || len(snap.Objects) != 1 {
-		t.Fatalf("listed %+v and %+v", group, snap)
+	group := got["blobs:"+runGroup("o", runGen{})]
+	if len(group.Objects) == 0 {
+		t.Fatalf("listed %+v", group)
 	}
 	for _, name := range []UnattributedObjectName{
 		{Store: storeBlobs, ID: group.Objects[0].ID, Fingerprint: group.Objects[0].Fingerprint},
 		{Store: storeBlobs, ID: group.Key, Fingerprint: group.Objects[0].Fingerprint},
-		{Store: storeSnapshots, ID: snap.Objects[0].ID, Fingerprint: snap.Objects[0].Fingerprint},
 	} {
 		_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
 		if err == nil || !strings.Contains(err.Error(), "not deleted yet") {
@@ -480,4 +478,215 @@ func TestUnattributedRecordKeptUnlessGoneIsDurable(t *testing.T) {
 	if _, ok := unattributed(t, e)["blobs:"+keptKey("k", runGen{}, false, 7)]; !ok {
 		t.Fatal("its record was removed without the store confirming it is durably gone")
 	}
+}
+
+// abandonedSnapshot abandons the run without a generation id with a
+// snapshot kept for it, retires its records, and returns the name of its
+// snapshot as listed.
+func abandonedSnapshot(t *testing.T, st *sharedStorage, id string) UnattributedObjectName {
+	t.Helper()
+	abandonLegacyWithSnapshot(t, st, id)
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	retireRun(t, st, e, id)
+	d, ok := unattributed(t, e)["snapshots:"+snapKey(id, runGen{})]
+	if !ok || len(d.Objects) != 1 {
+		t.Fatalf("its snapshot is not listed: %+v", d)
+	}
+	return UnattributedObjectName{Store: storeSnapshots, ID: d.Objects[0].ID, Fingerprint: d.Objects[0].Fingerprint}
+}
+
+// The snapshot of an abandoned run without a generation is deleted when
+// named, once nothing in the logs can use its key; its preservation record
+// and its blobs stay, and the name left does nothing at a later Start.
+func TestDeleteUnattributedAbandonedSnapshot(t *testing.T) {
+	st := newSharedStorage()
+	name := abandonedSnapshot(t, st, "x")
+	names := func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} }
+	for i := 0; i < 2; i++ {
+		e, err := preservedStart(t, st, names)
+		if err != nil {
+			t.Fatalf("start %d: %v", i, err)
+		}
+		if _, err := st.snaps.Get(snapKey("x", runGen{})); !errors.Is(err, blob.ErrNotFound) {
+			t.Fatalf("start %d: the snapshot: %v, want it deleted", i, err)
+		}
+		got := unattributed(t, e)
+		if _, ok := got["snapshots:"+snapKey("x", runGen{})]; ok {
+			t.Fatalf("start %d: the snapshot is still listed", i)
+		}
+		if b, ok := got["blobs:"+runGroup("x", runGen{})]; !ok || len(b.Objects) != 1 {
+			t.Fatalf("start %d: its blobs: %+v, want them kept and listed", i, b)
+		}
+		if ps := e.Preserved(); len(ps) != 1 || ps[0].Run.RunID != "x" {
+			t.Fatalf("start %d: its preservation record: %+v, want it kept", i, ps)
+		}
+		e.Close()
+	}
+}
+
+// The snapshot's key is not deleted while something read from the logs can
+// use it: a run of its id without a generation (its own records, not yet
+// retired), or a run of another id whose key is the same (the run "y" of
+// generation g has the key of the run without a generation "y#<g>").
+func TestDeleteUnattributedAbandonedSnapshotRefusedWhileItsKeyIsUsed(t *testing.T) {
+	t.Run("its records still in the log", func(t *testing.T) {
+		st := newSharedStorage()
+		abandonLegacyWithSnapshot(t, st, "x")
+		e, err := preservedStart(t, st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := unattributed(t, e)["snapshots:"+snapKey("x", runGen{})]
+		e.Close()
+		name := UnattributedObjectName{Store: storeSnapshots, ID: d.Objects[0].ID, Fingerprint: d.Objects[0].Fingerprint}
+		_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+		if err == nil || !strings.Contains(err.Error(), "without a generation is in a log") {
+			t.Fatalf("Start: %v, want it refused", err)
+		}
+	})
+	t.Run("another id's run with the same key", func(t *testing.T) {
+		st := newSharedStorage()
+		g := runGen{5}
+		name := abandonedSnapshot(t, st, "y#"+g.String())
+		plantFinished(t, st, "y", TierReplicated, g)
+		_, err := preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+		if err == nil || !strings.Contains(err.Error(), "has that snapshot key") {
+			t.Fatalf("Start: %v, want it refused", err)
+		}
+		if _, err := st.snaps.Get(snapKey("y", g)); err != nil {
+			t.Fatalf("the snapshot: %v, want it kept", err)
+		}
+	})
+}
+
+// A snapshot store that cannot delete only while the content is the one
+// named keeps the snapshot.
+func TestDeleteUnattributedAbandonedSnapshotNotWhereTheStoreCannotCheck(t *testing.T) {
+	st := newSharedStorage()
+	name := abandonedSnapshot(t, st, "x")
+	plain := st.snaps
+	st.snaps = noConditional{plain}
+	_, err := preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+	if err == nil || !strings.Contains(err.Error(), "does not delete an object only while") {
+		t.Fatalf("Start: %v, want it refused", err)
+	}
+	if _, err := plain.Get(snapKey("x", runGen{})); err != nil {
+		t.Fatalf("the snapshot: %v, want it kept", err)
+	}
+}
+
+// A snapshot found durably gone (a Start that stopped after deleting it)
+// is marked deleted; its blobs stay listed.
+func TestDeleteUnattributedAbandonedSnapshotAlreadyGone(t *testing.T) {
+	st := newSharedStorage()
+	name := abandonedSnapshot(t, st, "x")
+	if err := st.snaps.Delete(snapKey("x", runGen{})); err != nil {
+		t.Fatal(err)
+	}
+	e, err := preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	got := unattributed(t, e)
+	if _, ok := got["snapshots:"+snapKey("x", runGen{})]; ok {
+		t.Fatal("the snapshot is still listed")
+	}
+	if _, ok := got["blobs:"+runGroup("x", runGen{})]; !ok {
+		t.Fatal("its blobs are not listed")
+	}
+}
+
+// A snapshot deleted by name keeps nothing at its key any more: the run "y"
+// of generation g, whose key is that of the abandoned run "y#<g>", is
+// restored from its own snapshot after it. The abandoned run's blobs are
+// still kept from y's cleanup.
+func TestDeletedAbandonedSnapshotDoesNotStopARunWithItsKey(t *testing.T) {
+	st := newSharedStorage()
+	g := runGen{5}
+	legacyID := "y#" + g.String()
+	name := abandonedSnapshot(t, st, legacyID)
+	e, err := preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	// y, its start record retired, restorable from its snapshot.
+	p := planOf(t, gatePlan)
+	m := &startMeta{RunID: "y", Plan: "gate", PlanHash: p.Hash, Tenant: "t", Tier: TierReplicated, Gen: g}
+	if err := st.sink("replicated-0").Append(wal.Frame(nil, encodeCheckpoint(nil, m, 50))); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.snaps.Put(snapKey("y", g), encodeSnapshot(50, gateState(t, "y", false))); err != nil {
+		t.Fatal(err)
+	}
+	e, err = preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatalf("Start: %v, want y restored", err)
+	}
+	defer e.Close()
+	if ri, err := e.Get(context.Background(), "y"); err != nil || ri.Status != "running" {
+		t.Fatalf("Get y: %+v %v", ri, err)
+	}
+	if !e.protects(storeBlobs, runGroup(legacyID, runGen{}), true) {
+		t.Fatal("the abandoned run's blobs are not kept any more")
+	}
+	if e.protects(storeSnapshots, snapKey(legacyID, runGen{}), false) {
+		t.Fatal("the deleted snapshot's key is still kept")
+	}
+}
+
+// A snapshot shared by one id's runs abandoned in two tiers is marked
+// deleted in both records, in one update.
+func TestDeleteUnattributedSnapshotSharedByTwoTiers(t *testing.T) {
+	st := newSharedStorage()
+	plantLost(t, st, "x", "", TierFile, runGen{})
+	plantLostIn(t, st, 0, "x", "", TierReplicated, runGen{})
+	e, err := preservedStart(t, st, func(c *Config) {
+		c.Abandon = []AbandonRun{{RunID: "x", Tier: TierFile, Generation: "legacy"}, {RunID: "x", Tier: TierReplicated, Generation: "legacy"}}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	if err := st.snaps.Put(snapKey("x", runGen{}), []byte("the abandoned runs' snapshot")); err != nil {
+		t.Fatal(err)
+	}
+	e, err = preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retireRunIn(t, st, e, "x", TierFile)
+	retireRunIn(t, st, e, "x", TierReplicated)
+	d := unattributed(t, e)["snapshots:"+snapKey("x", runGen{})]
+	e.Close()
+	name := UnattributedObjectName{Store: storeSnapshots, ID: d.Objects[0].ID, Fingerprint: d.Objects[0].Fingerprint}
+	e, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	for _, l := range unattributedList(t, e) {
+		if l.Store == storeSnapshots {
+			t.Fatalf("still listed: %+v", l)
+		}
+	}
+	for _, tier := range []Tier{TierFile, TierReplicated} {
+		if p, ok := catalogEntry(t, st, AbandonRun{RunID: "x", Tier: tier, Generation: "legacy"}); !ok || !p.SnapshotDeleted {
+			t.Fatalf("%s: %+v %v, want its snapshot marked deleted", tier, p, ok)
+		}
+	}
+}
+
+func unattributedList(t *testing.T, e *Engine) []UnattributedData {
+	t.Helper()
+	list, err := e.Unattributed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return list
 }

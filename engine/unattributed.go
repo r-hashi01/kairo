@@ -159,7 +159,9 @@ func (e *Engine) protectIndex() *protectIndex {
 	}
 	for _, p := range c.entries {
 		owner := runOwner(p.RunID, p.Generation)
-		add(storeKey{storeSnapshots, p.Snapshot}, owner)
+		if !p.SnapshotDeleted { // deleted by name: nothing of it at the key
+			add(storeKey{storeSnapshots, p.Snapshot}, owner)
+		}
 		add(storeKey{storeBlobs, p.Blobs}, owner)
 	}
 	for _, u := range c.unattributed {
@@ -318,9 +320,10 @@ func (e *Engine) Unattributed() ([]UnattributedData, error) {
 		if p.Provable {
 			continue
 		}
-		targets = append(targets,
-			unattributedEntry{Reason: reasonAbandonedWithoutGeneration, RunID: p.RunID, Tier: p.Tier.String(), Store: storeSnapshots, Key: p.Snapshot, FoundAt: p.AbandonedAt},
-			unattributedEntry{Reason: reasonAbandonedWithoutGeneration, RunID: p.RunID, Tier: p.Tier.String(), Store: storeBlobs, Key: p.Blobs, Group: true, FoundAt: p.AbandonedAt})
+		if !p.SnapshotDeleted {
+			targets = append(targets, unattributedEntry{Reason: reasonAbandonedWithoutGeneration, RunID: p.RunID, Tier: p.Tier.String(), Store: storeSnapshots, Key: p.Snapshot, FoundAt: p.AbandonedAt})
+		}
+		targets = append(targets, unattributedEntry{Reason: reasonAbandonedWithoutGeneration, RunID: p.RunID, Tier: p.Tier.String(), Store: storeBlobs, Key: p.Blobs, Group: true, FoundAt: p.AbandonedAt})
 	}
 	c.mu.Unlock()
 	out := make([]UnattributedData, 0, len(targets))

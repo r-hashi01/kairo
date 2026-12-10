@@ -238,9 +238,9 @@ func (e *Engine) deleteBlobs(runID string, gen runGen) error {
 }
 
 // deleteSnap deletes a run's snapshot, unless it is kept for an abandoned
-// run without a generation (legacyPreserved).
+// run without a generation (legacySnapshotPreserved).
 func (e *Engine) deleteSnap(runID string, gen runGen) error {
-	if kept, err := e.legacyPreserved(runID, gen); kept || err != nil {
+	if kept, err := e.legacySnapshotPreserved(runID, gen); kept || err != nil {
 		return err
 	}
 	if e.protects(storeSnapshots, snapKey(runID, gen), false) {

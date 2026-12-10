@@ -59,12 +59,15 @@ type preservedCatalog struct {
 	index atomic.Pointer[protectIndex]
 	stale atomic.Bool
 	// legacyIDs: the ids of runs without a generation in the logs this
-	// Start read (ADR 0096, decision 4).
+	// Start read; readSnaps: the snapshot keys of every run it read (ADR
+	// 0096, decision 4). Kept only to check names to delete.
 	legacyIDs map[string]bool
+	readSnaps map[string]bool
 }
 
-// catalogVersion 2 adds the data whose run is unknown (ADR 0096).
-const catalogVersion = 2
+// catalogVersion 2 adds the data whose run is unknown (ADR 0096), 3 the
+// snapshots of abandoned runs without a generation deleted by name.
+const catalogVersion = 3
 
 type catalogFile struct {
 	Version      int                 `json:"version"`
@@ -135,7 +138,7 @@ func (e *Engine) loadCatalog() error {
 	if err := json.Unmarshal(data, &f); err != nil {
 		return fmt.Errorf("reading the catalog of preservation records: %w", err)
 	}
-	if f.Version != 1 && f.Version != catalogVersion {
+	if f.Version < 1 || f.Version > catalogVersion {
 		return fmt.Errorf("reading the catalog of preservation records: version %d is not known to this engine", f.Version)
 	}
 	for _, p := range f.Entries {
@@ -233,6 +236,21 @@ func (e *Engine) hasPreservation(n AbandonRun) (bool, error) {
 		return false, nil
 	}
 	return false, err
+}
+
+// keepsSnapshot says whether n has a preservation record that still keeps
+// its snapshot: one in the catalog whose snapshot was not deleted by name
+// (ADR 0096), or one written before the catalog (which says nothing of a
+// deletion).
+func (e *Engine) keepsSnapshot(n AbandonRun) (bool, error) {
+	c := &e.catalog
+	c.mu.Lock()
+	p, listed := c.entries[n.String()]
+	c.mu.Unlock()
+	if listed {
+		return !p.SnapshotDeleted, nil
+	}
+	return e.hasPreservation(n)
 }
 
 // readPreservation reads the preservation record of n written before the
