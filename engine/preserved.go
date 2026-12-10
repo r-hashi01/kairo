@@ -238,6 +238,21 @@ func (e *Engine) hasPreservation(n AbandonRun) (bool, error) {
 	return false, err
 }
 
+// keepsSnapshot says whether n has a preservation record that still keeps
+// its snapshot: one in the catalog whose snapshot was not deleted by name
+// (ADR 0096), or one written before the catalog (which says nothing of a
+// deletion).
+func (e *Engine) keepsSnapshot(n AbandonRun) (bool, error) {
+	c := &e.catalog
+	c.mu.Lock()
+	p, listed := c.entries[n.String()]
+	c.mu.Unlock()
+	if listed {
+		return !p.SnapshotDeleted, nil
+	}
+	return e.hasPreservation(n)
+}
+
 // readPreservation reads the preservation record of n written before the
 // catalog was kept; ok is false if there is none.
 func (e *Engine) readPreservation(n AbandonRun) (p preservation, ok bool, err error) {

@@ -244,7 +244,7 @@ func (e *Engine) checkSnapshotDelete(name UnattributedObjectName, p preservation
 	legacy, read := c.legacyIDs[p.RunID], c.readSnaps[p.Snapshot]
 	c.mu.Unlock()
 	d = unattributedDelete{name: name, what: fmt.Sprintf("snapshots %s (abandoned run %s, %s)", p.Snapshot, p.name(), reasonAbandonedWithoutGeneration),
-		store: e.snaps, key: p.Snapshot, done: func() error { return e.catalogSnapshotDeleted(p.name().String()) }}
+		store: e.snaps, key: p.Snapshot, done: func() error { return e.catalogSnapshotDeleted(p.Snapshot) }}
 	there, err := e.checkObject(name, e.snaps, p.Snapshot)
 	if err != nil || there == nil {
 		return d, false, err
@@ -354,22 +354,29 @@ func (e *Engine) runningRuns() []string {
 	return out
 }
 
-// catalogSnapshotDeleted records that the snapshot of the abandoned run
-// name was deleted: its record stays, for the blobs it keeps.
-func (e *Engine) catalogSnapshotDeleted(name string) error {
+// catalogSnapshotDeleted records that the snapshot at key was deleted, in
+// every preservation record of a run without a generation that keeps it
+// (one id's runs abandoned in two tiers share it), in one update: the
+// records stay, for the blobs they keep.
+func (e *Engine) catalogSnapshotDeleted(key string) error {
 	c := &e.catalog
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p, ok := c.entries[name]
-	if !ok || p.SnapshotDeleted {
+	next := maps.Clone(c.entries)
+	changed := false
+	for name, p := range next {
+		if !p.Provable && !p.SnapshotDeleted && p.Snapshot == key {
+			p.SnapshotDeleted = true
+			next[name], changed = p, true
+		}
+	}
+	if !changed {
 		return nil
 	}
-	next := maps.Clone(c.entries)
-	p.SnapshotDeleted = true
-	next[name] = p
 	if err := e.saveCatalog(next, c.unattributed); err != nil {
 		return err
 	}
 	c.entries = next
+	c.stale.Store(true)
 	return nil
 }

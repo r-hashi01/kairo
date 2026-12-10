@@ -159,7 +159,9 @@ func (e *Engine) protectIndex() *protectIndex {
 	}
 	for _, p := range c.entries {
 		owner := runOwner(p.RunID, p.Generation)
-		add(storeKey{storeSnapshots, p.Snapshot}, owner)
+		if !p.SnapshotDeleted { // deleted by name: nothing of it at the key
+			add(storeKey{storeSnapshots, p.Snapshot}, owner)
+		}
 		add(storeKey{storeBlobs, p.Blobs}, owner)
 	}
 	for _, u := range c.unattributed {
