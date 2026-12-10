@@ -633,6 +633,15 @@ func (s *Store) DeleteIf(key string, match func(content []byte) bool) error {
 	return tx.Commit()
 }
 
+// DeleteListed deletes group's object name (its key, as ListGroup gives
+// it), if match takes its content, as DeleteIf.
+func (s *Store) DeleteListed(group, name string, match func(stored []byte) bool) error {
+	if !strings.HasPrefix(name, group+"/") || strings.Contains(name[len(group)+1:], "/") {
+		return blob.ErrNotFound
+	}
+	return s.DeleteIf(name, match)
+}
+
 // DeleteGroup deletes every object whose key starts with group + "/"
 // (ADR 0024), as the byte range [prefix, prefix with its final "/" bumped
 // to "0"): names compare as bytes in every dialect (ADR 0025), so the range

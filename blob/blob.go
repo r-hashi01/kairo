@@ -75,6 +75,27 @@ var ErrChanged = errors.New("blob: the object's content is not the one checked")
 // ErrNoConditionalDelete: the store does not delete conditionally.
 var ErrNoConditionalDelete = errors.New("blob: store does not delete an object only while its content is the one checked")
 
+// ListedDeleter is implemented by stores that can delete an object that
+// ListGroup listed, by the name it gave, only while its content as listed
+// (sealed, in an encrypted store) is what the caller checked (ADR 0096):
+// as DeleteIf, with the same errors, for an object of group. ErrNotFound
+// also says that name is not that of an object of group (one under another
+// group, or of no group): a caller that names objects as ListGroup listed
+// them for group reads it as durably not there.
+type ListedDeleter interface {
+	DeleteListed(group, name string, match func(stored []byte) bool) error
+}
+
+// CanDeleteListed says whether s deletes listed objects (ListedDeleter),
+// asking a store that wraps another whether that one can.
+func CanDeleteListed(s Store) bool {
+	if w, ok := s.(interface{ CanDeleteListed() bool }); ok {
+		return w.CanDeleteListed()
+	}
+	_, ok := s.(ListedDeleter)
+	return ok
+}
+
 // CanDeleteIf says whether s deletes conditionally (ConditionalDeleter),
 // asking a store that wraps another (Encrypted) whether that one does.
 func CanDeleteIf(s Store) bool {
@@ -199,6 +220,15 @@ func (s *Mem) DeleteIf(key string, match func(content []byte) bool) error {
 	}
 	delete(s.m, key)
 	return nil
+}
+
+// DeleteListed deletes group's object name (its key, as ListGroup gives
+// it), if match takes its content.
+func (s *Mem) DeleteListed(group, name string, match func(stored []byte) bool) error {
+	if g, ok := GroupOf(name); !ok || g != group {
+		return ErrNotFound
+	}
+	return s.DeleteIf(name, match)
 }
 
 func (s *Mem) Len() int {

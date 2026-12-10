@@ -265,6 +265,17 @@ func (s *failingStep) DeleteIf(key string, match func([]byte) bool) error {
 	return s.Store.(blob.ConditionalDeleter).DeleteIf(key, match)
 }
 
+func (s *failingStep) DeleteListed(group, name string, match func([]byte) bool) error {
+	if s.fail.Load() && s.what("deletelisted", name) {
+		return errors.New("injected failure")
+	}
+	return s.Store.(blob.ListedDeleter).DeleteListed(group, name, match)
+}
+
+func (s *failingStep) ListGroup(group string, fn func(string, []byte) error) error {
+	return s.Store.(blob.GroupLister).ListGroup(group, fn)
+}
+
 func (s *failingStep) DeleteGroup(group string) error {
 	if s.fail.Load() && s.what("group", group) {
 		return errors.New("injected failure")

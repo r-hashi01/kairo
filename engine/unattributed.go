@@ -53,6 +53,10 @@ type unattributedEntry struct {
 	Key     string `json:"key"`
 	Group   bool   `json:"group,omitempty"`
 	FoundAt int64  `json:"found_at"`
+	// Deleting: for a group, its objects (by the names the store listed
+	// them by) the operator named to delete, with their fingerprints,
+	// recorded before each is deleted.
+	Deleting map[string]string `json:"deleting,omitempty"`
 }
 
 func (u unattributedEntry) id() string { return u.Store + ":" + u.Key }

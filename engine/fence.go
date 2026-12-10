@@ -102,6 +102,21 @@ func (s *fenceStore) DeleteIf(key string, match func(content []byte) bool) error
 	return err
 }
 
+// DeleteListed deletes a listed object of group if match takes its
+// content, if the store can (ADR 0096).
+func (s *fenceStore) DeleteListed(group, name string, match func(stored []byte) bool) error {
+	ld, ok := s.Store.(blob.ListedDeleter)
+	if !ok {
+		return blob.ErrNoConditionalDelete
+	}
+	err := ld.DeleteListed(group, name, match)
+	s.e.checkFenced(err)
+	return err
+}
+
+// CanDeleteListed: the store deletes listed objects conditionally.
+func (s *fenceStore) CanDeleteListed() bool { return blob.CanDeleteListed(s.Store) }
+
 // CanDeleteIf: the store deletes conditionally.
 func (s *fenceStore) CanDeleteIf() bool { return blob.CanDeleteIf(s.Store) }
 

@@ -59,12 +59,13 @@ func (e *Engine) noteRead(x *recovered) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.legacyIDs == nil {
-		c.legacyIDs, c.readSnaps = map[string]bool{}, map[string]bool{}
+		c.legacyIDs, c.readSnaps, c.readGroups = map[string]bool{}, map[string]bool{}, map[string]bool{}
 	}
 	if x.meta.Gen.legacy() {
 		c.legacyIDs[x.meta.RunID] = true
 	}
 	c.readSnaps[snapKey(x.meta.RunID, x.meta.Gen)] = true
+	c.readGroups[runGroup(x.meta.RunID, x.meta.Gen)] = true
 }
 
 // unattributedDelete is a named object checked to be deleted: the store it
@@ -77,6 +78,27 @@ type unattributedDelete struct {
 	key   string
 	there bool
 	done  func() error
+	// For an object of a group: deleted by the name the store listed it
+	// by, once its record says it is being deleted (before).
+	group  bool
+	before func() error
+}
+
+// can says whether d's store deletes it only while its content is the one
+// named.
+func (d unattributedDelete) can() bool {
+	if d.group {
+		return blob.CanDeleteListed(d.store)
+	}
+	return blob.CanDeleteIf(d.store)
+}
+
+// remove deletes d's object if match takes its content.
+func (d unattributedDelete) remove(match func([]byte) bool) error {
+	if d.group {
+		return d.store.(blob.ListedDeleter).DeleteListed(d.key, d.name.ID, match)
+	}
+	return d.store.(blob.ConditionalDeleter).DeleteIf(d.key, match)
 }
 
 // deleteUnattributed deletes the objects Config.DeleteUnattributed names,
@@ -92,7 +114,7 @@ func (e *Engine) deleteUnattributed() error {
 	defer func() {
 		c := &e.catalog
 		c.mu.Lock()
-		c.legacyIDs, c.readSnaps = nil, nil // needed only to check the names
+		c.legacyIDs, c.readSnaps, c.readGroups = nil, nil, nil // needed only to check the names
 		c.mu.Unlock()
 	}()
 	listed, err := e.Unattributed()
@@ -119,14 +141,19 @@ func (e *Engine) deleteUnattributed() error {
 		if running := e.runningRuns(); len(running) > 0 {
 			return fmt.Errorf("no data whose run is unknown is deleted: runs restored at this Start go on (%s, of %d), and one could refer to it", running[0], len(running))
 		}
-		if !blob.CanDeleteIf(d.store) {
+		if !d.can() {
 			return fmt.Errorf("%s: no data whose run is unknown is deleted: its store does not delete an object only while its content is the one named", d.name)
 		}
 	}
 	for _, d := range todo {
+		if d.there && d.before != nil {
+			if err := d.before(); err != nil {
+				return fmt.Errorf("%s: recording that it is being deleted: %w", d.name, err)
+			}
+		}
 		if d.there {
 			want := d.name.Fingerprint
-			err := d.store.(blob.ConditionalDeleter).DeleteIf(d.key, func(content []byte) bool { return objectOf(d.key, content).Fingerprint == want })
+			err := d.remove(func(content []byte) bool { return objectOf(d.key, content).Fingerprint == want })
 			switch {
 			case errors.Is(err, blob.ErrNotFound):
 				d.there = false // durably gone meanwhile: its record goes
@@ -170,8 +197,13 @@ func (e *Engine) checkUnattributedDelete(name UnattributedObjectName, listed []U
 	case recorded && !entry.Group && entry.Reason == reasonKeptOutputUnverified:
 		return e.checkKeptDelete(name, entry)
 	}
-	// Named as listed, but not what can be deleted yet: an object of a
-	// group. That nothing refers to it cannot be proven yet.
+	if name.Store == storeBlobs {
+		if g, ok := e.groupOfObject(name, listed); ok {
+			return e.checkGroupObjectDelete(name, g)
+		}
+	}
+	// Named as listed, but not an object that can be deleted: the key of a
+	// group itself.
 	for _, l := range listed {
 		if l.Store != name.Store || l.Reason == reasonKeptOutputUnverified || (l.Store == storeSnapshots && l.Reason == reasonAbandonedWithoutGeneration) {
 			continue
@@ -188,8 +220,9 @@ func (e *Engine) checkUnattributedDelete(name UnattributedObjectName, listed []U
 	if recorded {
 		return d, false, fmt.Errorf("data kept as %s is not deleted yet: that nothing refers to it cannot be proven yet", entry.Reason)
 	}
-	// Not listed: gone, as a Start before deleted it, only if the store
-	// says so.
+	// Not listed, and not recorded: passed over only if the store has
+	// nothing at that key (a key: the name of an object of a group, in an
+	// encrypted store, is not one; nothing recorded is deleted for it).
 	switch _, err := e.storeOf(name.Store).Get(name.ID); {
 	case errors.Is(err, blob.ErrNotFound):
 		log.Printf("kairo: %s: not listed, and not in the store: nothing to delete", name)
@@ -378,5 +411,145 @@ func (e *Engine) catalogSnapshotDeleted(key string) error {
 	}
 	c.entries = next
 	c.stale.Store(true)
+	return nil
+}
+
+// groupObject is where a named object of a group is: the group's record,
+// its fingerprint as listed now ("" if it is not listed), and the one
+// recorded when it was named before ("" if it was not).
+type groupObject struct {
+	group, runID, reason, owner string
+	listed, named               string
+}
+
+// groupOfObject finds the group whose object name names: listed now, or
+// recorded as being deleted.
+func (e *Engine) groupOfObject(name UnattributedObjectName, listed []UnattributedData) (groupObject, bool) {
+	var g groupObject
+	found := false
+	for _, l := range listed {
+		if !l.Group || l.Store != storeBlobs {
+			continue
+		}
+		for _, o := range l.Objects {
+			if o.ID == name.ID {
+				g.group, g.runID, g.reason, g.listed, found = l.Key, l.RunID, l.Reason, o.Fingerprint, true
+			}
+		}
+	}
+	c := &e.catalog
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, u := range c.unattributed {
+		if fp, ok := u.Deleting[name.ID]; ok && u.Group && (!found || u.Key == g.group) {
+			g.group, g.runID, g.reason, g.named, found = u.Key, u.RunID, u.Reason, fp, true
+		}
+	}
+	for _, p := range c.entries {
+		if fp, ok := p.BlobsDeleting[name.ID]; ok && !p.Provable && (!found || p.Blobs == g.group) {
+			g.group, g.runID, g.reason, g.named, found = p.Blobs, p.RunID, reasonAbandonedWithoutGeneration, fp, true
+		}
+	}
+	if !found {
+		return g, false
+	}
+	// The run it is kept for: its records name it the same way.
+	g.owner = runOwner(g.runID, "legacy")
+	if u, ok := c.unattributed[storeBlobs+":"+g.group]; ok {
+		g.owner = u.owner()
+	}
+	return g, true
+}
+
+// checkGroupObjectDelete checks a name of an object of a group of data
+// whose run is unknown: the blobs of a run from before cleanup records, or
+// of an abandoned run without a generation. The group's key is that of
+// every run of its id without a generation, and of the run "x" of
+// generation g for an id "x#<g>": no run read from any log may have it,
+// and no run of its id without one may be in a log. The object is deleted
+// by the name the store listed it by, once its record says it is being
+// deleted: a Start that stops midway goes on from there, the same name
+// found durably gone or deleted then.
+func (e *Engine) checkGroupObjectDelete(name UnattributedObjectName, g groupObject) (d unattributedDelete, ok bool, err error) {
+	c := &e.catalog
+	c.mu.Lock()
+	legacy, read := c.legacyIDs[g.runID], c.readGroups[g.group]
+	c.mu.Unlock()
+	d = unattributedDelete{name: name, what: fmt.Sprintf("blobs %s of %s (run %s, %s)", name.ID, g.group, g.runID, g.reason),
+		store: e.blobs, key: g.group, group: true, done: func() error { return nil },
+		before: func() error { return e.catalogDeleting(g.group, name.ID, name.Fingerprint) }}
+	if err := e.Fenced(); err != nil {
+		return d, false, err
+	}
+	if g.listed == "" {
+		// Named before, not listed now: gone, if the store confirms it is
+		// durably gone; its record is kept otherwise.
+		if !blob.CanDeleteListed(e.blobs) {
+			log.Printf("kairo: %s: not seen in the store, but the store cannot confirm it is durably gone: its record is kept", name)
+			return d, false, nil
+		}
+		switch err := e.blobs.(blob.ListedDeleter).DeleteListed(g.group, name.ID, func([]byte) bool { return false }); {
+		case errors.Is(err, blob.ErrNotFound):
+			log.Printf("kairo: %s: already deleted", d.what)
+			return d, false, nil
+		case errors.Is(err, blob.ErrChanged):
+			return d, false, errors.New("it is in the store, but was not listed")
+		default:
+			return d, false, fmt.Errorf("confirming it is gone: %w", err)
+		}
+	}
+	if g.listed != name.Fingerprint {
+		return d, false, fmt.Errorf("its content is not the one named (fingerprint %s now)", g.listed)
+	}
+	// Named before with another fingerprint (its content changed since): the
+	// name checked against what is listed now records the new one (before).
+	if legacy {
+		return d, false, fmt.Errorf("a run %s without a generation is in a log: it may use the key", g.runID)
+	}
+	if read {
+		return d, false, errors.New("a run read from a log has that blob group")
+	}
+	if e.keptBesides(storeBlobs, g.group, false, g.owner) {
+		return d, false, errors.New("its group is also kept for another run")
+	}
+	d.there = true
+	return d, true, nil
+}
+
+// catalogDeleting records, in every record of group, that its object name
+// is being deleted with fingerprint, in one update.
+func (e *Engine) catalogDeleting(group, name, fingerprint string) error {
+	c := &e.catalog
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entries, unattributed := maps.Clone(c.entries), maps.Clone(c.unattributed)
+	changed := false
+	for k, p := range entries {
+		if !p.Provable && p.Blobs == group && p.BlobsDeleting[name] != fingerprint {
+			p.BlobsDeleting = maps.Clone(p.BlobsDeleting)
+			if p.BlobsDeleting == nil {
+				p.BlobsDeleting = map[string]string{}
+			}
+			p.BlobsDeleting[name] = fingerprint
+			entries[k], changed = p, true
+		}
+	}
+	for k, u := range unattributed {
+		if u.Group && u.Store == storeBlobs && u.Key == group && u.Deleting[name] != fingerprint {
+			u.Deleting = maps.Clone(u.Deleting)
+			if u.Deleting == nil {
+				u.Deleting = map[string]string{}
+			}
+			u.Deleting[name] = fingerprint
+			unattributed[k], changed = u, true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if err := e.saveCatalog(entries, unattributed); err != nil {
+		return err
+	}
+	c.entries, c.unattributed = entries, unattributed
 	return nil
 }

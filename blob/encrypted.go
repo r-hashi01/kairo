@@ -113,6 +113,27 @@ func (s *encStore) DeleteIf(key string, match func(content []byte) bool) error {
 	})
 }
 
+// DeleteListed deletes group's object name (its name in the inner store, as
+// ListGroup gives it), if match takes its sealed content: neither key is
+// recovered.
+func (s *encStore) DeleteListed(group, name string, match func(stored []byte) bool) error {
+	cd, ok := s.inner.(ConditionalDeleter)
+	if !ok {
+		return ErrNoConditionalDelete
+	}
+	hg, err := seal.Name(s.keys, group)
+	if err != nil {
+		return err
+	}
+	if g, ok := GroupOf(name); !ok || g != "run/"+hg[2:] {
+		return ErrNotFound
+	}
+	return cd.DeleteIf(name, match)
+}
+
+// CanDeleteListed: the inner store deletes conditionally.
+func (s *encStore) CanDeleteListed() bool { return CanDeleteIf(s.inner) }
+
 // CanDeleteIf: the inner store deletes conditionally.
 func (s *encStore) CanDeleteIf() bool { return CanDeleteIf(s.inner) }
 

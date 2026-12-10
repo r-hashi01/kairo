@@ -82,6 +82,81 @@ func Run(t *testing.T, s blob.Store, o Options) {
 	if cd, ok := s.(blob.ConditionalDeleter); ok && blob.CanDeleteIf(s) {
 		conditional(t, s, cd)
 	}
+	if ld, ok := s.(blob.ListedDeleter); ok && blob.CanDeleteListed(s) {
+		listedDelete(t, s, ld)
+	}
+}
+
+// listedDelete: DeleteListed deletes, by the name ListGroup gave, only the
+// object of the group, only while its content as listed is the one taken.
+func listedDelete(t *testing.T, s blob.Store, ld blob.ListedDeleter) {
+	l, ok := s.(blob.GroupLister)
+	if !ok {
+		t.Fatal("a store that deletes listed objects does not list them")
+	}
+	group := blob.RunGroup("deleted-by-name")
+	for _, k := range []string{group + "/a", group + "/b"} {
+		if err := s.Put(k, []byte(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed := map[string][]byte{}
+	if err := l.ListGroup(group, func(name string, stored []byte) error {
+		listed[name] = append([]byte(nil), stored...)
+		return nil
+	}); err != nil || len(listed) != 2 {
+		t.Fatalf("ListGroup: %d objects, %v", len(listed), err)
+	}
+	var name string
+	var stored []byte
+	for n, b := range listed {
+		name, stored = n, b
+		break
+	}
+	if err := ld.DeleteListed(blob.RunGroup("another"), name, func([]byte) bool { return true }); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("DeleteListed with another group: %v, want ErrNotFound", err)
+	}
+	// Not an object of the group: one of a group under it, and one of no
+	// group, are not deleted by it.
+	for _, k := range []string{group + "/b/x", "snap/deleted-by-name"} {
+		if err := s.Put(k, []byte(k)); err != nil {
+			t.Fatal(err)
+		}
+		var under string
+		if err := l.ListGroup(blob.RunGroup("deleted-by-name/b"), func(n string, _ []byte) error { under = n; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range []string{k, under} {
+			if n == "" {
+				continue
+			}
+			if err := ld.DeleteListed(group, n, func([]byte) bool { return true }); !errors.Is(err, blob.ErrNotFound) {
+				t.Fatalf("DeleteListed of %s, not the group's: %v, want ErrNotFound", n, err)
+			}
+		}
+		if _, err := s.Get(k); err != nil {
+			t.Fatalf("%s, not the group's, after DeleteListed: %v", k, err)
+		}
+	}
+	if err := ld.DeleteListed(group, name, func(b []byte) bool { return false }); !errors.Is(err, blob.ErrChanged) {
+		t.Fatalf("DeleteListed not taken: %v, want ErrChanged", err)
+	}
+	if err := ld.DeleteListed(group, name, func(b []byte) bool { return bytes.Equal(b, stored) }); err != nil {
+		t.Fatalf("DeleteListed taken: %v", err)
+	}
+	if err := ld.DeleteListed(group, name, func([]byte) bool { return true }); !errors.Is(err, blob.ErrNotFound) {
+		t.Fatalf("DeleteListed again: %v, want ErrNotFound", err)
+	}
+	left := 0
+	if err := l.ListGroup(group, func(n string, _ []byte) error {
+		if n == name {
+			t.Errorf("%s still listed", n)
+		}
+		left++
+		return nil
+	}); err != nil || left != 1 {
+		t.Fatalf("after DeleteListed: %d objects left, %v; want 1", left, err)
+	}
 }
 
 // conditional: DeleteIf deletes only content its caller takes, given as
