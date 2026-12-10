@@ -19,6 +19,11 @@
 //	kairo_inspect(state, stateLen) -> n             (result: wasmcore.Inspection as JSON, ADR 0060)
 //	kairo_inspect_run(plan, state, stateLen) -> n   (the same, with what the run's plan tells: waiting)
 //	kairo_result() -> ptr
+//
+// Within an ABI version, exports are only added, never changed or removed:
+// an SDK works with the kairo.wasm of its own version or a later one of the
+// same ABI. An SDK refuses, when it loads the module, one without an export
+// it calls, naming the version that added it (kairo_inspect_run: 0.6.1).
 package main
 
 // main does nothing: a WASM host calls _initialize, then the exports.

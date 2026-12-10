@@ -353,16 +353,20 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 	// name finds it twice (driving the root, which drives the child, and the
 	// child itself), and retries it once, after its backoff (issue #192). An
 	// unprotected step records no intent, so it is not one that never acted
-	// (ADR 0085 covers real steps only).
-	test('a lost unprotected step is retried once, after its backoff', async () => {
-		const path = join(dir, 'lost-unprotected.db');
+	// (ADR 0085 covers real steps only). Nor is it when the next process
+	// declares the action real: the attempt started unprotected and may have
+	// acted, and a real step's unknown outcome is not retried but left for
+	// review (invariant 5).
+	for (const after of ['unprotected', 'real'] as const)
+	test(`a lost unprotected step is retried once, after its backoff (${after} in the next process)`, async () => {
+		const path = join(dir, `lost-unprotected-${after}.db`);
 		const backoff = 500;
 		let entered!: () => void;
 		const enteredP = new Promise<void>((resolve) => (entered = resolve));
 		const starts: number[] = []; // held's starts in the second process
 		const start = async (first: boolean) => {
 			const k = new Kairo({ backend: await EmbeddedBackend.open({ store: new SQLiteStore(path), wasm, owner: 'same-process' }) });
-			k.defineAction('held', { effect: 'unprotected', maxAttempts: 5, backoff: `${backoff}ms`, handler: async (_: string, ctx) => {
+			k.defineAction('held', { effect: first ? 'unprotected' : after, maxAttempts: 5, backoff: `${backoff}ms`, handler: async (_: string, ctx) => {
 				if (first) {
 					entered();
 					// Runs until the process closes.
@@ -383,6 +387,13 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 		await k1.close();
 		const opened = Date.now();
 		const k2 = await start(false);
+		if (after === 'real') {
+			const calls = () => query(path, "SELECT status FROM kairo_run WHERE parent IN (SELECT id FROM kairo_run WHERE parent = 'lost-unprotected')");
+			await waitUntil(async () => (await calls()).some((r) => r.status === 'blocked'));
+			assert.equal(starts.length, 0, 'the lost attempt of a step now real was not retried');
+			await k2.close();
+			return;
+		}
 		assert.equal(await k2.result('lost-unprotected', { signal: AbortSignal.timeout(10_000) }), 'ok');
 		assert.equal(starts.length, 1, 'the lost attempt was retried once');
 		// The core waits the backoff from when the recovery is applied, which
@@ -391,6 +402,45 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 		// them (unfixed, the retry came at once, a whole backoff early).
 		assert.ok(starts[0] >= opened + backoff - 10, `retried ${opened + backoff - starts[0]}ms before its backoff ended`);
 		await k2.close();
+	});
+
+	// A recovery of an attempt that comes late, after the next attempt
+	// started, is stale: it leaves the next attempt's lease (issue #192
+	// review). Without it, a process that stopped during the next attempt
+	// would leave nothing for a recovery to take up.
+	test('a stale recovery keeps the next attempt\'s lease', async () => {
+		const path = join(dir, 'stale-recovery.db');
+		const store = new SQLiteStore(path);
+		const backend = await EmbeddedBackend.open({ store, wasm });
+		const k = new Kairo({ backend });
+		let attempts = 0;
+		let second!: () => void;
+		const secondP = new Promise<void>((resolve) => (second = resolve));
+		let release!: () => void;
+		const released = new Promise<void>((resolve) => (release = resolve));
+		k.defineAction('flaky', { effect: 'unprotected', maxAttempts: 3, backoff: '1ms', handler: async () => {
+			if (++attempts === 1) throw new RetryableError('the first attempt fails');
+			second();
+			await released;
+			return 'ok';
+		} });
+		k.workflow('w', async (ctx) => ctx.call<string>('flaky', 'x'));
+		await k.start();
+		try {
+			await k.submit('w', null, { id: 'stale-recovery' });
+			await secondP;
+			const steps = async () => (await store.expiredLeases(Number.MAX_SAFE_INTEGER, 100)).filter((l) => l.act !== 0);
+			const held = await steps();
+			assert.equal(held.length, 1);
+			assert.equal(held[0].attempt, 2);
+			// The first attempt's recovery, late.
+			await (backend.runtime as any).unknownOutcome({ ...held[0], attempt: 1 });
+			assert.deepEqual((await steps()).map((l) => l.attempt), [2], "the second attempt's lease after a stale recovery");
+		} finally {
+			release();
+		}
+		assert.equal(await k.result('stale-recovery', { signal: AbortSignal.timeout(10_000) }), 'ok');
+		await k.close();
 	});
 
 	// A process that took a workflow up closes while the workflow waits for

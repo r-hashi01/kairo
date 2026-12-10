@@ -1351,8 +1351,17 @@ func testWaitingStepsAreNotLeftForReview(t *testing.T, open Opener) {
 // finds it twice (driving the root, which drives the child, and the child
 // itself), and retries it once, after its backoff (issue #192). An
 // unprotected step records no intent, so it is not one that never acted
-// (ADR 0085 covers real steps only).
+// (ADR 0085 covers real steps only). Nor is it when the next process
+// declares the action real: the attempt started unprotected and may have
+// acted, and a real step's unknown outcome is not retried but left for
+// review (invariant 5).
 func testLostUnprotectedStepRetriedOnce(t *testing.T, open Opener) {
+	for _, now := range []kairo.Effect{kairo.Unprotected, kairo.Real} {
+		t.Run(string(now), func(t *testing.T) { lostUnprotectedStepRetriedOnce(t, open, now) })
+	}
+}
+
+func lostUnprotectedStepRetriedOnce(t *testing.T, open Opener, after kairo.Effect) {
 	const backoff = 500 * time.Millisecond
 	ctx := context.Background()
 	entered := make(chan struct{})
@@ -1364,7 +1373,11 @@ func testLostUnprotectedStepRetriedOnce(t *testing.T, open Opener) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		kairo.Action(k, "held", kairo.Unprotected, func(tc *kairo.TaskContext, in string) (string, error) {
+		effect := kairo.Unprotected
+		if !first {
+			effect = after
+		}
+		kairo.Action(k, "held", effect, func(tc *kairo.TaskContext, in string) (string, error) {
 			if first {
 				once.Do(func() { close(entered) })
 				<-tc.Done() // runs until the process closes
@@ -1387,7 +1400,8 @@ func testLostUnprotectedStepRetriedOnce(t *testing.T, open Opener) {
 		return k
 	}
 	k1 := start(open(), true)
-	if _, err := k1.Submit(ctx, "root", "x", kairo.WithID("lost-unprotected")); err != nil {
+	id := "lost-unprotected-" + string(after)
+	if _, err := k1.Submit(ctx, "root", "x", kairo.WithID(id)); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -1399,9 +1413,26 @@ func testLostUnprotectedStepRetriedOnce(t *testing.T, open Opener) {
 	opened := time.Now()
 	k2 := start(open(), false)
 	defer k2.Close()
+	if after == kairo.Real {
+		blocked := func() bool {
+			turns, err := k2.Children(ctx, id)
+			if err != nil || len(turns) != 1 {
+				return false
+			}
+			calls, err := k2.Children(ctx, turns[0].RunID)
+			return err == nil && len(calls) == 1 && calls[0].Status == "blocked"
+		}
+		waitUntil(t, blocked)
+		mu.Lock()
+		defer mu.Unlock()
+		if len(starts) != 0 {
+			t.Fatalf("the lost attempt of a step now real was retried %d times", len(starts))
+		}
+		return
+	}
 	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if out, err := kairo.Await[string](wctx, k2, "lost-unprotected"); err != nil || out != "ok" {
+	if out, err := kairo.Await[string](wctx, k2, id); err != nil || out != "ok" {
 		t.Fatalf("%q %v", out, err)
 	}
 	mu.Lock()

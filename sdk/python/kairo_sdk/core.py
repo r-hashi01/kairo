@@ -20,6 +20,11 @@ from typing import Any
 #: The ABI version this SDK speaks (wasmcore.ABIVersion).
 ABI_VERSION = 1
 
+#: Exports added within ABI_VERSION that this SDK calls, with the version that
+#: added them. A kairo.wasm of that version or later has them; an older one of
+#: the same ABI is refused when it is loaded (cmd/kairo-wasm).
+ADDED_EXPORTS = {"kairo_inspect_run": "0.6.1"}
+
 DEFAULT_WASM = Path(__file__).parent / "wasm" / "kairo.wasm"
 
 
@@ -148,6 +153,14 @@ class Core:
         linker.define_wasi()
         ex = linker.instantiate(self._store, module).exports(self._store)
         ex["_initialize"](self._store)
+        v = ex["kairo_abi_version"](self._store)
+        if v != ABI_VERSION:
+            raise CoreError(f"kairo.wasm speaks ABI {v}, this SDK {ABI_VERSION}")
+        for name, since in ADDED_EXPORTS.items():
+            try:
+                ex[name]
+            except (KeyError, IndexError):
+                raise CoreError(f"kairo.wasm has no {name}: it predates {since}; this SDK needs the kairo.wasm of {since} or later") from None
         self._mem = ex["memory"]
         self._alloc = ex["kairo_alloc"]
         self._free = ex["kairo_free"]
@@ -157,9 +170,6 @@ class Core:
         self._apply = ex["kairo_apply"]
         self._inspect = ex["kairo_inspect"]
         self._inspect_run = ex["kairo_inspect_run"]
-        v = ex["kairo_abi_version"](self._store)
-        if v != ABI_VERSION:
-            raise CoreError(f"kairo.wasm speaks ABI {v}, this SDK {ABI_VERSION}")
 
     def _put(self, b: bytes) -> tuple[int, int]:
         if not b:

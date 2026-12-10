@@ -758,10 +758,33 @@ class Embedded:
         return await self._unknown_outcome(lease)
 
     def _inspect_run(self, row: RunRow) -> dict[str, Any]:
-        """Inspects row with what its plan tells; without its plan here, no
-        step of it is known to have never acted."""
+        """Inspects row with what its plan tells. A step without its intent
+        never acted only if it was real when its attempt started: the plan
+        here tells that only if it is the one the run goes on under (same
+        hash). A plan changed since (an action declared real now, issue #192
+        review) or not here tells nothing. Only the SDK's plans adopt a
+        changed plan, and of those only a call's has steps, one: an event
+        applied under the new plan either settles its attempt out or was its
+        intent."""
         plan = self._plan(row.plan)
-        return self.core.inspect_run(plan["plan"], row.state) if plan is not None else self.core.inspect(row.state)
+        if plan is not None and plan["hash"] == row.hash:
+            return self.core.inspect_run(plan["plan"], row.state)
+        return self.core.inspect(row.state)
+
+    def _ended_leases(self, acts: list[int], applied: set[int], state: bytes) -> list[int]:
+        """Of the steps acts whose outcomes came, those whose leases end. An
+        outcome the core applied ends its attempt's lease; a stale one
+        (ignored) ends it only if no attempt of its step is out in state. A
+        step's lease is written with its dispatch, in the same transaction as
+        the state, so one of a step with an attempt out is that attempt's."""
+        out: list[int] | None = None
+        ended = []
+        for a in acts:
+            if a not in applied and out is None:
+                out = (self.core.inspect(state).get("dispatched") or []) if state else []
+            if a in applied or a not in (out or []):
+                ended.append(a)
+        return ended
 
     async def _unknown_outcome(self, lease: LeaseRow) -> bool:
         return await self._advance(
@@ -819,7 +842,9 @@ class Embedded:
         admitted: dict[str, Callable[[Result], None]] = {}
 
         def change(row: RunRow | None) -> Changes[dict[str, Any]]:
-            # A step's outcome ends its lease, applied or not (a stale one).
+            # A step's outcome ends its lease; a stale one only if no attempt of
+            # its step is out now, as the lease then is a newer attempt's (issue
+            # #192 review).
             end_leases = [e["act"] for e in events if e["kind"] in OUTCOMES and e.get("act") is not None]
             if row is not None and start is not None:
                 return Changes({"existing": True, "applied": False, "started": False, "settled": False, "commands": [], "row": row})
@@ -843,11 +868,15 @@ class Embedded:
                 "error": row.error if row else None,
             }
 
+            applied_outcome: set[int] = set()
+
             def apply(ev: dict[str, Any]) -> None:
                 nonlocal state, res
                 s, r = self.core.apply(plan["plan"], run_id, state, ev)
                 if r.get("ignored"):
                     return
+                if ev["kind"] in OUTCOMES and ev.get("act") is not None:
+                    applied_outcome.add(ev["act"])
                 state = s
                 recorded.append(ev)
                 res = {"status": r["status"], "output": r.get("output"), "error": r.get("error")}
@@ -867,6 +896,7 @@ class Embedded:
 
             for ev in events:
                 apply(ev)
+            end_leases = self._ended_leases(end_leases, applied_outcome, state)
             if not recorded:
                 return Changes({"existing": False, "applied": False, "started": False, "settled": False, "commands": commands, "row": row}, end_leases=end_leases)
             at = self.now()

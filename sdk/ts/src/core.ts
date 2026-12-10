@@ -8,6 +8,12 @@ import { wasiImports } from './wasi.ts';
 /** The ABI version this SDK speaks (wasmcore.ABIVersion). */
 export const ABI_VERSION = 1;
 
+/**
+ * Exports added within ABI_VERSION that this SDK calls, with the version that added them. A kairo.wasm of that version or later
+ * has them; an older one of the same ABI is refused when it is loaded (cmd/kairo-wasm).
+ */
+export const ADDED_EXPORTS: Record<string, string> = { kairo_inspect_run: '0.6.1' };
+
 /** An event of a run (wasmcore.Event). */
 export interface CoreEvent {
 	kind: 'start' | 'step_ok' | 'step_err' | 'timer' | 'signal' | 'intent' | 'recover' | 'resolve' | 'cancel' | 'step_wait';
@@ -94,6 +100,9 @@ export class Core {
 		this.x = instance.exports;
 		const v = this.x.kairo_abi_version();
 		if (v !== ABI_VERSION) throw new CoreError(`kairo.wasm speaks ABI ${v}, this SDK ${ABI_VERSION}`);
+		for (const [name, since] of Object.entries(ADDED_EXPORTS))
+			if (typeof this.x[name] !== 'function')
+				throw new CoreError(`kairo.wasm has no ${name}: it predates ${since}; this SDK needs the kairo.wasm of ${since} or later`);
 	}
 
 	/** Loads the WASM module from path (or its bytes). */

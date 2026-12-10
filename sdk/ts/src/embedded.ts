@@ -574,10 +574,29 @@ export class Embedded {
 		return this.unknownOutcome(l);
 	}
 
-	/** Inspects row with what its plan tells; without its plan here, no step of it is known to have never acted. */
+	/**
+	 * Inspects row with what its plan tells. A step without its intent never acted only if it was real when its attempt started: the
+	 * plan here tells that only if it is the one the run goes on under (same hash). A plan changed since (an action declared real now,
+	 * issue #192 review) or not here tells nothing. Only the SDK's plans adopt a changed plan, and of those only a call's has steps,
+	 * one: an event applied under the new plan either settles its attempt out or was its intent.
+	 */
 	private inspectRun(row: RunRow): Inspection {
 		const plan = this.plan(row.plan);
-		return plan ? this.core.inspectRun(plan.plan, row.state) : this.core.inspect(row.state);
+		return plan && plan.hash === row.hash ? this.core.inspectRun(plan.plan, row.state) : this.core.inspect(row.state);
+	}
+
+	/**
+	 * Of the steps acts whose outcomes came, those whose leases end. An outcome the core applied ends its attempt's lease; a stale one
+	 * (ignored) ends it only if no attempt of its step is out in state. A step's lease is written with its dispatch, in the same
+	 * transaction as the state, so one of a step with an attempt out is that attempt's.
+	 */
+	private endedLeases(acts: number[], applied: Set<number>, state: Uint8Array): number[] {
+		let out: number[] | undefined;
+		return acts.filter((a) => {
+			if (applied.has(a)) return true;
+			out ??= state.length ? (this.core.inspect(state).dispatched ?? []) : [];
+			return !out.includes(a);
+		});
 	}
 
 	private unknownOutcome(l: LeaseRow): Promise<boolean> {
@@ -725,7 +744,9 @@ export class Embedded {
 		when?: (row: RunRow | undefined) => boolean,
 	) {
 		return this.store.withRun(runId, (row) => {
-			// A step's outcome ends its lease, applied or not (a stale one).
+			// A step's outcome ends its lease; a stale one only if no attempt of
+			// its step is out now, as the lease then is a newer attempt's (issue
+			// #192 review).
 			const endLeases = events.filter((e) => OUTCOMES.has(e.kind) && e.act !== undefined).map((e) => e.act!);
 			if (row && start) return { events: [], result: { existing: true, applied: false, started: false, settled: false, commands: [] as CoreCommand[], row } };
 			// Applied only if the run is still as it was seen.
@@ -740,9 +761,11 @@ export class Embedded {
 			const recorded: CoreEvent[] = [];
 			const commands: CoreCommand[] = [];
 			let res = { status: row?.status ?? 'running', output: row?.output ? JSON.parse(row.output) : undefined, error: row?.error ?? undefined };
+			const appliedOutcome = new Set<number>();
 			const apply = (ev: CoreEvent) => {
 				const [s, r] = this.core.apply(plan.plan, runId, state, ev);
 				if (r.ignored) return;
+				if (OUTCOMES.has(ev.kind) && ev.act !== undefined) appliedOutcome.add(ev.act);
 				state = s;
 				recorded.push(ev);
 				res = { status: r.status, output: r.output, error: r.error };
@@ -761,7 +784,8 @@ export class Embedded {
 				}
 			};
 			for (const ev of events) apply(ev);
-			if (recorded.length === 0) return { events: [], endLeases, result: { existing: false, applied: false, started: false, settled: false, commands, row } };
+			const ended = this.endedLeases(endLeases, appliedOutcome, state);
+			if (recorded.length === 0) return { events: [], endLeases: ended, result: { existing: false, applied: false, started: false, settled: false, commands, row } };
 			const at = start?.at ?? this.now();
 			const next: RunRow = {
 				id: runId,
@@ -806,7 +830,7 @@ export class Embedded {
 				setTimers,
 				deleteTimers,
 				clearTimers: done,
-				endLeases,
+				endLeases: ended,
 				setLeases,
 				// A retry after an ambiguously successful COMMIT sees the outcome
 				// ignored above, so its shared settlement is not applied twice.
