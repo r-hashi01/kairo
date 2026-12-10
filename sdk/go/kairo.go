@@ -743,7 +743,7 @@ func (k *Kairo) Start(ctx context.Context) error {
 		return err
 	}
 	k.rt.mu.Lock()
-	k.rt.lostDrive, k.rt.missingPlan, k.rt.wakeParent = k.lostDrive, k.missingPlan, k.redrive
+	k.rt.lostDrive, k.rt.missingPlan, k.rt.wakeTree = k.lostDrive, k.missingPlan, k.wakeTree
 	// A process that lost its liveness mark may have had its work taken up
 	// already: it stops, as a process that stops (ADR 0086).
 	k.rt.onLost = func() {
@@ -2237,6 +2237,19 @@ func (k *Kairo) settle() {
 
 // redrive, in suspend mode, drives workflow id on (again, if it is being
 // driven now).
+// wakeTree wakes, for a child its parent's replay has not reached, the
+// drive that can reach it (ADR 0062, decision 1). In wait mode that is the
+// root's: driving the child's parent (or the child) on its own would mark
+// the child reached without its parent's replay (issue #193). In suspend
+// mode each workflow of the tree is driven on its own, and its parent is.
+func (k *Kairo) wakeTree(parent, root string) {
+	if k.mode == Suspend {
+		k.redrive(parent)
+		return
+	}
+	k.redrive(root)
+}
+
 func (k *Kairo) redrive(id string) {
 	if k.closing.Load() {
 		return // nothing more is driven here (issue #116)

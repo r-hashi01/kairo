@@ -65,6 +65,7 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 		"WaitInAParallelBranch":              testWaitInAParallelBranch,
 		"DrainKeepsTheOutcome":               testDrainKeepsTheOutcome,
 		"UnreachedChildIsCancelled":          testUnreachedChildIsCancelled,
+		"UnreachedChildIsNotDriven":          testUnreachedChildIsNotDriven,
 		"Progress":                           testProgress,
 		"StoreTree":                          testStoreTree,
 	} {
@@ -398,6 +399,104 @@ func testUnreachedChildIsCancelled(t *testing.T, open Opener) {
 				t.Fatalf("success result: %q %v", out, runErr)
 			}
 		})
+	}
+}
+
+// In wait mode, a child workflow whose parent's replay does not reach it is
+// not driven on its own: a lost step under it wakes the root's drive, not
+// the child's (ADR 0062, decision 1; issue #193). Here the parent's guard
+// goes another way after the restart, and the child's lost call, whose
+// backoff is shorter than the guard, never runs again.
+func testUnreachedChildIsNotDriven(t *testing.T, open Opener) {
+	ctx := context.Background()
+	entered := make(chan struct{})
+	var once sync.Once
+	var held atomic.Int32 // held's runs in the second process
+	start := func(first bool) *kairo.Kairo {
+		k, err := kairo.Open(ctx, kairo.Options{Store: open(), Owner: "unreached-child-wait"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		kairo.Action(k, "held", kairo.Unprotected, func(tc *kairo.TaskContext, in string) (string, error) {
+			if first {
+				once.Do(func() { close(entered) })
+				<-tc.Done() // runs until the process closes
+				return "", tc.Err()
+			}
+			held.Add(1)
+			return "ok", nil
+		}, kairo.MaxAttempts(5), kairo.Backoff(time.Millisecond))
+		guardIn := "as before"
+		if !first {
+			guardIn = "changed"
+		}
+		kairo.Action(k, "guard", kairo.Unprotected, func(tc *kairo.TaskContext, in string) (bool, error) {
+			if in != "as before" {
+				time.Sleep(200 * time.Millisecond) // longer than held's backoff
+				return false, nil
+			}
+			return true, nil
+		})
+		kairo.Workflow(k, "root", func(ctx *kairo.Context, in string) (string, error) {
+			return kairo.Child[string](ctx, "parent", in)
+		})
+		kairo.Workflow(k, "parent", func(ctx *kairo.Context, in string) (string, error) {
+			ok, err := kairo.Call[bool](ctx, "guard", guardIn)
+			if err != nil {
+				return "", err
+			}
+			if !ok {
+				return "", errors.New("went another way") // never reaches c
+			}
+			return kairo.Child[string](ctx, "c", in)
+		})
+		kairo.Workflow(k, "c", func(ctx *kairo.Context, in string) (string, error) {
+			return kairo.Call[string](ctx, "held", in)
+		})
+		if err := k.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	k1 := start(true)
+	if _, err := k1.Submit(ctx, "root", "x", kairo.WithID("unreached-wait")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("held never started")
+	}
+	k1.Close()
+	k2 := start(false)
+	defer k2.Close()
+	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var werr *kairo.WorkflowError
+	if _, err := kairo.Await[string](wctx, k2, "unreached-wait"); !errors.As(err, &werr) {
+		t.Fatalf("root: %v", err)
+	}
+	if n := held.Load(); n != 0 {
+		t.Fatalf("held, under the child its parent's replay never reached, ran %d times", n)
+	}
+	// The parent cancelled the child it did not reach before it failed
+	// (ADR 0062, decision 2).
+	var walk func(id string) []kairo.RunInfo
+	walk = func(id string) []kairo.RunInfo {
+		kids, err := k2.Children(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := kids
+		for _, c := range kids {
+			out = append(out, walk(c.RunID)...)
+		}
+		return out
+	}
+	for _, r := range walk("unreached-wait") {
+		if !r.Finished() {
+			t.Errorf("%s is %s", r.RunID, r.Status)
+		}
 	}
 }
 

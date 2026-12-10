@@ -348,6 +348,58 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 		await k1.close();
 	});
 
+	// In wait mode, a child workflow whose parent's replay does not reach it
+	// is not driven on its own: a lost step under it wakes the root's drive,
+	// not the child's (ADR 0062, decision 1; issue #193). Here the parent's
+	// guard goes another way after the restart, and the child's lost call,
+	// whose backoff is shorter than the guard, never runs again.
+	test('a child its parent no longer reaches is not driven on its own', async () => {
+		const path = join(dir, 'unreached-wait.db');
+		let entered!: () => void;
+		const enteredP = new Promise<void>((resolve) => (entered = resolve));
+		let held = 0; // held's runs in the second process
+		const start = async (first: boolean) => {
+			const k = new Kairo({ backend: await EmbeddedBackend.open({ store: new SQLiteStore(path), wasm, owner: 'unreached-child-wait' }) });
+			k.defineAction('held', { effect: 'unprotected', maxAttempts: 5, backoff: '1ms', handler: async (_: string, ctx) => {
+				if (first) {
+					entered();
+					// Runs until the process closes.
+					await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
+					throw new Error('closed');
+				}
+				held++;
+				return 'ok';
+			} });
+			k.defineAction('guard', { effect: 'unprotected', handler: async (input: string) => {
+				if (input !== 'as before') {
+					await new Promise((resolve) => setTimeout(resolve, 200)); // longer than held's backoff
+					return false;
+				}
+				return true;
+			} });
+			const guardIn = first ? 'as before' : 'changed';
+			k.workflow('root', async (ctx, input: string) => ctx.workflow<string>('parent', input));
+			k.workflow('parent', async (ctx, input: string) => {
+				if (!(await ctx.call<boolean>('guard', guardIn))) throw new Error('went another way'); // never reaches c
+				return ctx.workflow<string>('c', input);
+			});
+			k.workflow('c', async (ctx, input: string) => ctx.call<string>('held', input));
+			await k.start();
+			return k;
+		};
+		const k1 = await start(true);
+		await k1.submit('root', 'x', { id: 'unreached-wait' });
+		await enteredP;
+		await k1.close();
+		const k2 = await start(false);
+		await assert.rejects(k2.result('unreached-wait', { signal: AbortSignal.timeout(10_000) }), WorkflowError);
+		assert.equal(held, 0, "held, under the child its parent's replay never reached, ran");
+		// The parent cancelled the child it did not reach before it failed (ADR 0062, decision 2).
+		const unfinished = await query(path, "SELECT id, status FROM kairo_run WHERE status NOT IN ('completed', 'failed', 'cancelled')");
+		assert.deepEqual(unfinished, []);
+		await k2.close();
+	});
+
 	// A process that took a workflow up closes while the workflow waits for
 	// calls stopped for review: close returns, and the workflow is left to
 	// go on where it is driven next (issue #116).

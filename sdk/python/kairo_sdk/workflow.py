@@ -825,7 +825,11 @@ class Kairo:
         await self._plan_workflow()
         if rt is not None:
             rt.lost_drive = self._lost_drive
-            rt.wake_parent = self._redrive
+            # In wait mode the root's drive reaches the child: driving its parent
+            # (or it) on its own would mark it reached without its parent's
+            # replay (issue #193). In suspend mode each workflow is driven on
+            # its own.
+            rt.wake_tree = lambda parent, root: self._redrive(parent if self.suspend else root)
             rt.plan_for = _wait_plan
             rt.lease_parents = self.suspend
         if self.suspend and rt is not None:

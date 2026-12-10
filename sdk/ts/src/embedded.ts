@@ -145,7 +145,11 @@ export class Embedded {
 	 */
 	leaseParents = false;
 	lostDrive?: (l: LeaseRow) => Promise<void>;
-	wakeParent?: (id: string) => void;
+	/**
+	 * Wakes the drive that can reach a child its parent's replay has not reached: the root's in wait mode, its
+	 * parent's in suspend mode (ADR 0062, decision 1).
+	 */
+	wakeTree?: (parent: string, root: string) => void;
 	planFor?: (name: string) => { name: string; [k: string]: unknown } | undefined;
 	/** Set by Kairo when given (KairoOptions.logger, observe). */
 	logger: Logger;
@@ -580,16 +584,18 @@ export class Embedded {
 	private async advance<T>(runId: string, apply: () => Promise<T>): Promise<T | false> {
 		const row = await this.store.get(runId);
 		if (!row?.parent) return apply();
+		let root = row.parent;
 		for (let parent: string | null = row.parent; parent; ) {
 			const p = await this.store.get(parent);
 			if (!p || DONE.has(p.status)) {
 				await this.cancel(runId);
 				return false;
 			}
+			root = parent;
 			parent = p.parent;
 		}
 		if (!this.reached.has(runId)) {
-			this.wakeParent?.(row.parent);
+			this.wakeTree?.(row.parent, root);
 			throw new ParentNotReached('the parent replay has not reached this child');
 		}
 		return apply();
