@@ -170,8 +170,12 @@ type Config struct {
 	// fingerprint named, no run without a generation of its run's id is in
 	// a log, no run Start restored refers to it, and it is kept for no
 	// other run; one that does not hold stops Start with nothing deleted.
-	// Only outputs kept before generations can be named yet. A name whose
-	// object is gone is logged.
+	// Outputs kept before generations, the snapshots of runs without a
+	// generation that were abandoned, and objects in the groups of
+	// unattributed blobs can be named. A name with an object left to delete
+	// stops Start unless the object's store can delete it conditionally
+	// (not a Dir) and no run Start restored goes on. A name whose object is
+	// gone is logged.
 	DeleteUnattributed []UnattributedObjectName
 
 	// MaxDepth rejects runs nested deeper than this (a workflow called as a
