@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 	"strings"
 
@@ -48,26 +49,34 @@ func ParseUnattributedObjectName(s string) (UnattributedObjectName, error) {
 	return n, nil
 }
 
-// noteLegacyID notes that a run of id without a generation is in a log.
-func (e *Engine) noteLegacyID(id string) {
+// noteRead notes a run read from a log, to check names to delete: its id
+// if it has no generation, and its snapshot's key.
+func (e *Engine) noteRead(x *recovered) {
 	if len(e.cfg.DeleteUnattributed) == 0 {
 		return // needed only to check the names
 	}
 	c := &e.catalog
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.legacyIDs == nil {
-		c.legacyIDs = map[string]bool{}
+		c.legacyIDs, c.readSnaps = map[string]bool{}, map[string]bool{}
 	}
-	c.legacyIDs[id] = true
-	c.mu.Unlock()
+	if x.meta.Gen.legacy() {
+		c.legacyIDs[x.meta.RunID] = true
+	}
+	c.readSnaps[snapKey(x.meta.RunID, x.meta.Gen)] = true
 }
 
-// unattributedDelete is a named object checked to be deleted: the record
-// it belongs to, and whether the object is still there.
+// unattributedDelete is a named object checked to be deleted: the store it
+// is in and its key, whether it is still there, and how its record is
+// updated once it is durably gone.
 type unattributedDelete struct {
 	name  UnattributedObjectName
-	entry unattributedEntry
+	what  string // how the log names it
+	store blob.Store
+	key   string
 	there bool
+	done  func() error
 }
 
 // deleteUnattributed deletes the objects Config.DeleteUnattributed names,
@@ -80,6 +89,12 @@ func (e *Engine) deleteUnattributed() error {
 	if len(e.cfg.DeleteUnattributed) == 0 {
 		return nil
 	}
+	defer func() {
+		c := &e.catalog
+		c.mu.Lock()
+		c.legacyIDs, c.readSnaps = nil, nil // needed only to check the names
+		c.mu.Unlock()
+	}()
 	listed, err := e.Unattributed()
 	if err != nil {
 		return fmt.Errorf("no data whose run is unknown is deleted: listing it: %w", err)
@@ -94,111 +109,118 @@ func (e *Engine) deleteUnattributed() error {
 			todo = append(todo, d)
 		}
 	}
-	// What only removes records (objects already gone) needs neither: the
-	// names of what was deleted before do not stop a later Start.
-	if slices.ContainsFunc(todo, func(d unattributedDelete) bool { return d.there }) {
+	// What only updates records (objects already durably gone) needs
+	// neither: the names of what was deleted before do not stop a later
+	// Start.
+	for _, d := range todo {
+		if !d.there {
+			continue
+		}
 		if running := e.runningRuns(); len(running) > 0 {
 			return fmt.Errorf("no data whose run is unknown is deleted: runs restored at this Start go on (%s, of %d), and one could refer to it", running[0], len(running))
 		}
-		if !blob.CanDeleteIf(e.blobs) {
-			return errors.New("no data whose run is unknown is deleted: the blob store does not delete an object only while its content is the one named")
+		if !blob.CanDeleteIf(d.store) {
+			return fmt.Errorf("%s: no data whose run is unknown is deleted: its store does not delete an object only while its content is the one named", d.name)
 		}
 	}
-	cd, _ := e.blobs.(blob.ConditionalDeleter)
 	for _, d := range todo {
 		if d.there {
 			want := d.name.Fingerprint
-			err := cd.DeleteIf(d.entry.Key, func(content []byte) bool { return objectOf(d.entry.Key, content).Fingerprint == want })
+			err := d.store.(blob.ConditionalDeleter).DeleteIf(d.key, func(content []byte) bool { return objectOf(d.key, content).Fingerprint == want })
 			switch {
 			case errors.Is(err, blob.ErrNotFound):
-				d.there = false // gone meanwhile: its record goes
+				d.there = false // durably gone meanwhile: its record goes
 			case errors.Is(err, blob.ErrChanged):
 				return fmt.Errorf("%s: not deleted: its content changed after it was checked", d.name)
 			case err != nil:
 				return fmt.Errorf("%s: deleting it: %w", d.name, err)
 			}
 		}
-		if err := e.catalogRemoveUnattributed(d.entry.id()); err != nil {
-			return fmt.Errorf("%s: removing its record: %w", d.name, err)
+		if err := d.done(); err != nil {
+			return fmt.Errorf("%s: updating its record: %w", d.name, err)
 		}
 		if d.there {
-			log.Printf("kairo: %s %s (run %s, %s): deleted as the operator named it", d.entry.Store, d.entry.Key, d.entry.RunID, d.entry.Reason)
+			log.Printf("kairo: %s: deleted as the operator named it", d.what)
 		} else {
-			log.Printf("kairo: %s %s (run %s, %s): already gone; its record is removed", d.entry.Store, d.entry.Key, d.entry.RunID, d.entry.Reason)
+			log.Printf("kairo: %s: already gone; its record is updated", d.what)
 		}
 	}
-	c := &e.catalog
-	c.mu.Lock()
-	c.legacyIDs = nil // needed only to check the names
-	c.mu.Unlock()
 	return nil
 }
 
 // checkUnattributedDelete checks name (ADR 0096, decisions 3 and 4); ok
-// is false for a name whose record is gone (deleted before).
+// is false for a name whose record is gone (deleted before), or kept.
 func (e *Engine) checkUnattributedDelete(name UnattributedObjectName, listed []UnattributedData) (d unattributedDelete, ok bool, err error) {
 	c := &e.catalog
 	c.mu.Lock()
 	entry, recorded := c.unattributed[name.Store+":"+name.ID]
-	legacy := c.legacyIDs[entry.RunID]
+	var abandoned preservation
+	snapshot := false
+	if name.Store == storeSnapshots {
+		for _, p := range c.entries {
+			if !p.Provable && !p.SnapshotDeleted && p.Snapshot == name.ID {
+				abandoned, snapshot = p, true
+			}
+		}
+	}
 	c.mu.Unlock()
-	if !recorded || entry.Group || entry.Reason != reasonKeptOutputUnverified {
-		// Named as listed, but not an output kept before generations: an
-		// object of a group, or the snapshot of an abandoned run without a
-		// generation. That nothing refers to those cannot be proven yet.
-		for _, l := range listed {
-			if l.Store != name.Store || l.Reason == reasonKeptOutputUnverified {
-				continue
-			}
-			for _, o := range l.Objects {
-				if o.ID == name.ID {
-					return d, false, fmt.Errorf("data kept as %s (%s) is not deleted yet: that nothing refers to it cannot be proven yet", l.Reason, l.Key)
-				}
-			}
-			if l.Key == name.ID {
+	switch {
+	case snapshot:
+		return e.checkSnapshotDelete(name, abandoned)
+	case recorded && !entry.Group && entry.Reason == reasonKeptOutputUnverified:
+		return e.checkKeptDelete(name, entry)
+	}
+	// Named as listed, but not what can be deleted yet: an object of a
+	// group. That nothing refers to it cannot be proven yet.
+	for _, l := range listed {
+		if l.Store != name.Store || l.Reason == reasonKeptOutputUnverified || (l.Store == storeSnapshots && l.Reason == reasonAbandonedWithoutGeneration) {
+			continue
+		}
+		for _, o := range l.Objects {
+			if o.ID == name.ID {
 				return d, false, fmt.Errorf("data kept as %s (%s) is not deleted yet: that nothing refers to it cannot be proven yet", l.Reason, l.Key)
 			}
 		}
-		if !recorded {
-			// Gone, as a Start before deleted it, only if the store says so.
-			s := e.blobs
-			if name.Store == storeSnapshots {
-				s = e.snaps
-			}
-			switch _, err := s.Get(name.ID); {
-			case errors.Is(err, blob.ErrNotFound):
-				log.Printf("kairo: %s: not listed, and not in the store: nothing to delete", name)
-				return d, false, nil
-			case err != nil:
-				return d, false, fmt.Errorf("not listed, and whether the store holds it cannot be told: %w", err)
-			}
-			return d, false, errors.New("not listed, but the store holds an object at that key: whose it is is not recorded")
+		if l.Key == name.ID {
+			return d, false, fmt.Errorf("data kept as %s (%s) is not deleted yet: that nothing refers to it cannot be proven yet", l.Reason, l.Key)
 		}
+	}
+	if recorded {
 		return d, false, fmt.Errorf("data kept as %s is not deleted yet: that nothing refers to it cannot be proven yet", entry.Reason)
 	}
-	if err := e.Fenced(); err != nil {
+	// Not listed: gone, as a Start before deleted it, only if the store
+	// says so.
+	switch _, err := e.storeOf(name.Store).Get(name.ID); {
+	case errors.Is(err, blob.ErrNotFound):
+		log.Printf("kairo: %s: not listed, and not in the store: nothing to delete", name)
+		return d, false, nil
+	case err != nil:
+		return d, false, fmt.Errorf("not listed, and whether the store holds it cannot be told: %w", err)
+	}
+	return d, false, errors.New("not listed, but the store holds an object at that key: whose it is is not recorded")
+}
+
+func (e *Engine) storeOf(store string) blob.Store {
+	if store == storeSnapshots {
+		return e.snaps
+	}
+	return e.blobs
+}
+
+// checkKeptDelete checks a name of an output kept before generations.
+func (e *Engine) checkKeptDelete(name UnattributedObjectName, entry unattributedEntry) (d unattributedDelete, ok bool, err error) {
+	c := &e.catalog
+	c.mu.Lock()
+	legacy := c.legacyIDs[entry.RunID]
+	c.mu.Unlock()
+	d = unattributedDelete{name: name, what: fmt.Sprintf("%s %s (run %s, %s)", entry.Store, entry.Key, entry.RunID, entry.Reason),
+		store: e.blobs, key: entry.Key, done: func() error { return e.catalogRemoveUnattributed(entry.id()) }}
+	there, err := e.checkObject(name, e.blobs, entry.Key)
+	if err != nil || there == nil {
 		return d, false, err
 	}
-	data, err := e.blobs.Get(entry.Key)
-	switch {
-	case errors.Is(err, blob.ErrNotFound):
-		// Not seen (a Start that stopped after deleting it?). Its record goes
-		// only if the store confirms it is durably gone: a delete not yet
-		// durable could bring it back after a crash.
-		gone, err := e.durablyGone(entry.Key)
-		if err != nil {
-			return d, false, err
-		}
-		if !gone {
-			log.Printf("kairo: %s: not seen in the store, but the store cannot confirm it is durably gone: its record is kept", name)
-			return d, false, nil
-		}
-		return unattributedDelete{name: name, entry: entry}, true, nil
-	case err != nil:
-		return d, false, fmt.Errorf("reading it: %w", err)
-	}
-	if got := objectOf(entry.Key, data).Fingerprint; got != name.Fingerprint {
-		return d, false, fmt.Errorf("its content is not the one named (fingerprint %s now)", got)
+	if !*there {
+		return d, true, nil
 	}
 	if legacy {
 		return d, false, fmt.Errorf("a run %s without a generation is in a log: it may use the key", entry.RunID)
@@ -206,7 +228,73 @@ func (e *Engine) checkUnattributedDelete(name UnattributedObjectName, listed []U
 	if e.keptBesides(entry.Store, entry.Key, false, entry.owner()) {
 		return d, false, errors.New("it is also kept for another run")
 	}
-	return unattributedDelete{name: name, entry: entry, there: true}, true, nil
+	d.there = true
+	return d, true, nil
+}
+
+// checkSnapshotDelete checks a name of the snapshot of an abandoned run
+// without a generation. Its key is that of every run of its id without a
+// generation, and of the run "x" of generation g for an id "x#<g>": no run
+// read from any log may have it, and no run of its id without one may be
+// in a log. Only the snapshot is deleted: its preservation record, and the
+// blobs it keeps, stay.
+func (e *Engine) checkSnapshotDelete(name UnattributedObjectName, p preservation) (d unattributedDelete, ok bool, err error) {
+	c := &e.catalog
+	c.mu.Lock()
+	legacy, read := c.legacyIDs[p.RunID], c.readSnaps[p.Snapshot]
+	c.mu.Unlock()
+	d = unattributedDelete{name: name, what: fmt.Sprintf("snapshots %s (abandoned run %s, %s)", p.Snapshot, p.name(), reasonAbandonedWithoutGeneration),
+		store: e.snaps, key: p.Snapshot, done: func() error { return e.catalogSnapshotDeleted(p.name().String()) }}
+	there, err := e.checkObject(name, e.snaps, p.Snapshot)
+	if err != nil || there == nil {
+		return d, false, err
+	}
+	if !*there {
+		return d, true, nil
+	}
+	if legacy {
+		return d, false, fmt.Errorf("a run %s without a generation is in a log: it may use the key", p.RunID)
+	}
+	if read {
+		return d, false, errors.New("a run read from a log has that snapshot key")
+	}
+	if e.keptBesides(storeSnapshots, p.Snapshot, false, runOwner(p.RunID, p.Generation)) {
+		return d, false, errors.New("it is also kept for another run")
+	}
+	d.there = true
+	return d, true, nil
+}
+
+// checkObject reads the object at key in store, recorded as data whose run
+// is unknown: there (true) with the content named, durably gone (false), or
+// nil if it is not seen and the store cannot confirm it is durably gone (a
+// delete not yet durable could bring it back after a crash): its record is
+// then kept.
+func (e *Engine) checkObject(name UnattributedObjectName, store blob.Store, key string) (*bool, error) {
+	if err := e.Fenced(); err != nil {
+		return nil, err
+	}
+	data, err := store.Get(key)
+	switch {
+	case errors.Is(err, blob.ErrNotFound):
+		gone, err := durablyGone(store, key)
+		if err != nil {
+			return nil, err
+		}
+		if !gone {
+			log.Printf("kairo: %s: not seen in the store, but the store cannot confirm it is durably gone: its record is kept", name)
+			return nil, nil
+		}
+		f := false
+		return &f, nil
+	case err != nil:
+		return nil, fmt.Errorf("reading it: %w", err)
+	}
+	if got := objectOf(key, data).Fingerprint; got != name.Fingerprint {
+		return nil, fmt.Errorf("its content is not the one named (fingerprint %s now)", got)
+	}
+	t := true
+	return &t, nil
 }
 
 // catalogRemoveUnattributed removes the record of id.
@@ -232,13 +320,13 @@ func (e *Engine) catalogRemoveUnattributed(id string) error {
 	return nil
 }
 
-// durablyGone says whether the blob store confirms that key is durably not
-// there: a store that deletes conditionally says so (blob.ConditionalDeleter
-// returns ErrNotFound only then), asked to delete nothing. Another cannot
-// confirm it. Content there now is an error: it was not checked.
-func (e *Engine) durablyGone(key string) (bool, error) {
-	cd, ok := e.blobs.(blob.ConditionalDeleter)
-	if !ok || !blob.CanDeleteIf(e.blobs) {
+// durablyGone says whether store confirms that key is durably not there: a
+// store that deletes conditionally says so (blob.ConditionalDeleter returns
+// ErrNotFound only then), asked to delete nothing. Another cannot confirm
+// it. Content there now is an error: it was not checked.
+func durablyGone(store blob.Store, key string) (bool, error) {
+	cd, ok := store.(blob.ConditionalDeleter)
+	if !ok || !blob.CanDeleteIf(store) {
 		return false, nil
 	}
 	switch err := cd.DeleteIf(key, func([]byte) bool { return false }); {
@@ -264,4 +352,24 @@ func (e *Engine) runningRuns() []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// catalogSnapshotDeleted records that the snapshot of the abandoned run
+// name was deleted: its record stays, for the blobs it keeps.
+func (e *Engine) catalogSnapshotDeleted(name string) error {
+	c := &e.catalog
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p, ok := c.entries[name]
+	if !ok || p.SnapshotDeleted {
+		return nil
+	}
+	next := maps.Clone(c.entries)
+	p.SnapshotDeleted = true
+	next[name] = p
+	if err := e.saveCatalog(next, c.unattributed); err != nil {
+		return err
+	}
+	c.entries = next
+	return nil
 }

@@ -403,6 +403,9 @@ type preservation struct {
 	// every run of its id without one, in any tier: its data is kept as
 	// data whose run is unknown (ADR 0095, decision 3).
 	Provable bool `json:"provable"`
+	// SnapshotDeleted: the operator deleted its snapshot (data whose run is
+	// unknown, ADR 0096); its blobs, and this record, are kept.
+	SnapshotDeleted bool `json:"snapshot_deleted,omitempty"`
 }
 
 // preserve makes x's preservation record durable, if it is not yet: an

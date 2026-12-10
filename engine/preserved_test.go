@@ -59,10 +59,16 @@ func abandonX(t *testing.T, st *sharedStorage) {
 // retireX runs work on e until x's records have retired from its log.
 func retireX(t *testing.T, st *sharedStorage, e *Engine) {
 	t.Helper()
+	retireRun(t, st, e, "x")
+}
+
+// retireRun runs work on e until id's records have retired from its log.
+func retireRun(t *testing.T, st *sharedStorage, e *Engine, run string) {
+	t.Helper()
 	ft := TierFile
-	for i := 0; recordsOf(t, st.sink("file-0"), "x") > 0; i++ {
+	for i := 0; recordsOf(t, st.sink("file-0"), run) > 0; i++ {
 		if i == 500 {
-			t.Fatal("x's records were not retired")
+			t.Fatalf("%s's records were not retired", run)
 		}
 		id := fmt.Sprintf("o%d", i)
 		if _, err := submit(e, SubmitRequest{Plan: "gate", Tenant: "t", Tier: &ft, RunID: id}); err != nil {

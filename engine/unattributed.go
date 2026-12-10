@@ -318,9 +318,10 @@ func (e *Engine) Unattributed() ([]UnattributedData, error) {
 		if p.Provable {
 			continue
 		}
-		targets = append(targets,
-			unattributedEntry{Reason: reasonAbandonedWithoutGeneration, RunID: p.RunID, Tier: p.Tier.String(), Store: storeSnapshots, Key: p.Snapshot, FoundAt: p.AbandonedAt},
-			unattributedEntry{Reason: reasonAbandonedWithoutGeneration, RunID: p.RunID, Tier: p.Tier.String(), Store: storeBlobs, Key: p.Blobs, Group: true, FoundAt: p.AbandonedAt})
+		if !p.SnapshotDeleted {
+			targets = append(targets, unattributedEntry{Reason: reasonAbandonedWithoutGeneration, RunID: p.RunID, Tier: p.Tier.String(), Store: storeSnapshots, Key: p.Snapshot, FoundAt: p.AbandonedAt})
+		}
+		targets = append(targets, unattributedEntry{Reason: reasonAbandonedWithoutGeneration, RunID: p.RunID, Tier: p.Tier.String(), Store: storeBlobs, Key: p.Blobs, Group: true, FoundAt: p.AbandonedAt})
 	}
 	c.mu.Unlock()
 	out := make([]UnattributedData, 0, len(targets))
