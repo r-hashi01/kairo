@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/r-hashi01/kairo/blob"
@@ -92,6 +93,7 @@ type queries struct {
 	blobInsert  string
 	blobGet     string
 	blobGroup   string // delete a bounded batch of names in [p1, p2)
+	blobList    string // the names in [p1, p2), in order (ADR 0096)
 	ownerCheck  string // a namespace's owner epoch (locks the row against a claim)
 	fenceLogs   string // bump the owner epoch of every log in [p1, p2)
 }
@@ -133,6 +135,7 @@ func buildQueries(d *Dialect, prefix string) *queries {
 	q.blobInsert = fmt.Sprintf("INSERT INTO %s (k, part, data) VALUES (%s, %s, %s)", obj, p(1), p(2), p(3))
 	q.blobGet = fmt.Sprintf("SELECT data FROM %s WHERE k = %s ORDER BY part", obj, p(1))
 	q.blobGroup = d.DeleteLimited(obj, fmt.Sprintf("k >= %s AND k < %s", p(1), p(2)), d.RetireBatch)
+	q.blobList = fmt.Sprintf("SELECT DISTINCT k FROM %s WHERE k >= %s AND k < %s ORDER BY k", obj, p(1), p(2))
 	return q
 }
 
@@ -519,6 +522,61 @@ func (s *Store) Get(key string) ([]byte, error) {
 		out = []byte{}
 	}
 	return out, nil
+}
+
+// ListGroup lists the objects of group (ADR 0096): those whose key is
+// group + "/" + a name with no "/" (not the groups under it), by their
+// keys, in order, with their content. It reads the names in the same byte
+// range as DeleteGroup first, then each object's content as fn takes it:
+// one object's content is held at a time, not the group's. An object
+// deleted meanwhile is not listed.
+func (s *Store) ListGroup(group string, fn func(name string, stored []byte) error) error {
+	lo, err := s.name(group + "/")
+	if err != nil {
+		return err
+	}
+	hi := lo[:len(lo)-1] + "0"
+	keys, err := s.groupKeys(group, lo, hi)
+	if err != nil {
+		return err
+	}
+	for _, key := range keys {
+		data, err := s.Get(key)
+		if errors.Is(err, blob.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := fn(key, data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// groupKeys returns the keys of group's direct objects, whose names are in
+// [lo, hi).
+func (s *Store) groupKeys(group, lo, hi string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.o.StatementTimeout)
+	defer cancel()
+	rows, err := s.db.QueryContext(ctx, s.q.blobList, lo, hi)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		key := strings.TrimPrefix(k, s.o.Namespace+"/")
+		if !strings.Contains(key[len(group)+1:], "/") { // not a group under it
+			keys = append(keys, key)
+		}
+	}
+	return keys, rows.Err()
 }
 
 // DeleteGroup deletes every object whose key starts with group + "/"
