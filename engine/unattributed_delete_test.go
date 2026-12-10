@@ -450,3 +450,34 @@ func TestDeletedUnattributedNameDoesNotStopALaterStart(t *testing.T) {
 	}
 	e.Close()
 }
+
+// A recorded object not seen in the store keeps its record unless the
+// store confirms it is durably gone: the directory store cannot (a removed
+// file whose directory is not yet synced may come back after a crash).
+func TestUnattributedRecordKeptUnlessGoneIsDurable(t *testing.T) {
+	st := newSharedStorage()
+	d, err := blob.NewDir(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.blobs = d
+	plantOldKept(t, st, "k", 7, time.Now())
+	e, err := preservedStart(t, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := keptName(t, e, "k", 7)
+	e.Close()
+	// Removed, as by a Start that stopped right after deleting it.
+	if err := d.Delete(keptKey("k", runGen{}, false, 7)); err != nil {
+		t.Fatal(err)
+	}
+	e, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{name} })
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer e.Close()
+	if _, ok := unattributed(t, e)["blobs:"+keptKey("k", runGen{}, false, 7)]; !ok {
+		t.Fatal("its record was removed without the store confirming it is durably gone")
+	}
+}

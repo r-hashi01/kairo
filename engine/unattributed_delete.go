@@ -182,7 +182,17 @@ func (e *Engine) checkUnattributedDelete(name UnattributedObjectName, listed []U
 	data, err := e.blobs.Get(entry.Key)
 	switch {
 	case errors.Is(err, blob.ErrNotFound):
-		// Gone (a Start that stopped after deleting it): its record goes.
+		// Not seen (a Start that stopped after deleting it?). Its record goes
+		// only if the store confirms it is durably gone: a delete not yet
+		// durable could bring it back after a crash.
+		gone, err := e.durablyGone(entry.Key)
+		if err != nil {
+			return d, false, err
+		}
+		if !gone {
+			log.Printf("kairo: %s: not seen in the store, but the store cannot confirm it is durably gone: its record is kept", name)
+			return d, false, nil
+		}
 		return unattributedDelete{name: name, entry: entry}, true, nil
 	case err != nil:
 		return d, false, fmt.Errorf("reading it: %w", err)
@@ -220,6 +230,25 @@ func (e *Engine) catalogRemoveUnattributed(id string) error {
 	delete(c.keep, id)
 	c.stale.Store(true)
 	return nil
+}
+
+// durablyGone says whether the blob store confirms that key is durably not
+// there: a store that deletes conditionally says so (blob.ConditionalDeleter
+// returns ErrNotFound only then), asked to delete nothing. Another cannot
+// confirm it. Content there now is an error: it was not checked.
+func (e *Engine) durablyGone(key string) (bool, error) {
+	cd, ok := e.blobs.(blob.ConditionalDeleter)
+	if !ok || !blob.CanDeleteIf(e.blobs) {
+		return false, nil
+	}
+	switch err := cd.DeleteIf(key, func([]byte) bool { return false }); {
+	case errors.Is(err, blob.ErrNotFound):
+		return true, nil
+	case errors.Is(err, blob.ErrChanged):
+		return false, errors.New("it is in the store again, with content not checked")
+	default:
+		return false, fmt.Errorf("confirming it is gone: %w", err)
+	}
 }
 
 // runningRuns returns the runs restored at this Start that go on (not
