@@ -221,11 +221,14 @@ func (e *Engine) checkUnattributedDelete(name UnattributedObjectName, listed []U
 		return d, false, fmt.Errorf("data kept as %s is not deleted yet: that nothing refers to it cannot be proven yet", entry.Reason)
 	}
 	// Not listed, and not recorded: passed over only if the store has
-	// nothing there. The name of an object of a group is a key only where
-	// the store's listing gives keys; elsewhere (an encrypted store) where
-	// it is cannot be read, and so cannot be told gone.
-	if _, grouped := blob.GroupOf(name.ID); grouped && !blob.ListedNamesAreKeys(e.storeOf(name.Store)) {
-		return d, false, errors.New("not listed: whether the store holds an object of a group by that name cannot be told")
+	// nothing there, read by a name known to be a key. One is where the
+	// store's listing gives keys (SQL, memory), or a key of what is deleted
+	// by its key (an output kept before generations, a snapshot). A name a
+	// listing gave elsewhere (an encrypted store's inner name, a
+	// directory's hash of a key) is not read by Get where it is, and so
+	// cannot be told gone.
+	if !e.isKey(name) {
+		return d, false, errors.New("not listed: whether the store holds an object by that name cannot be told")
 	}
 	switch _, err := e.storeOf(name.Store).Get(name.ID); {
 	case errors.Is(err, blob.ErrNotFound):
@@ -235,6 +238,18 @@ func (e *Engine) checkUnattributedDelete(name UnattributedObjectName, listed []U
 		return d, false, fmt.Errorf("not listed, and whether the store holds it cannot be told: %w", err)
 	}
 	return d, false, errors.New("not listed, but the store holds an object at that key: whose it is is not recorded")
+}
+
+// isKey says whether name's identifier is known to be a key of its store.
+func (e *Engine) isKey(name UnattributedObjectName) bool {
+	switch {
+	case blob.ListedNamesAreKeys(e.storeOf(name.Store)):
+		return true
+	case name.Store == storeBlobs:
+		return strings.HasPrefix(name.ID, "kept/")
+	default:
+		return strings.HasPrefix(name.ID, "snap/")
+	}
 }
 
 func (e *Engine) storeOf(store string) blob.Store {

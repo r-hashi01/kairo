@@ -1027,3 +1027,34 @@ func TestDeleteUnattributedEncryptedNameNotListedStopsStart(t *testing.T) {
 		t.Fatal("the other named output was deleted")
 	}
 }
+
+// Blobs in a directory, snapshots in memory: the name a directory listed an
+// object of a group by (a hash of its key) is not a key, cannot be told
+// gone, and stops Start; the snapshot named with it is kept.
+func TestDeleteUnattributedDirectoryNameNotListedStopsStart(t *testing.T) {
+	st := newSharedStorage()
+	d, err := blob.NewDir(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.blobs = d
+	snap := abandonedSnapshot(t, st, "x")
+	// An object of a group no record keeps, by its name in the directory.
+	if err := d.Put(runGroup("z", runGen{1})+"/q", []byte(`"stray"`)); err != nil {
+		t.Fatal(err)
+	}
+	var stray UnattributedObjectName
+	if err := d.ListGroup(runGroup("z", runGen{1}), func(name string, stored []byte) error {
+		stray = UnattributedObjectName{Store: storeBlobs, ID: name, Fingerprint: objectOf(name, stored).Fingerprint}
+		return nil
+	}); err != nil || stray.ID == "" {
+		t.Fatalf("listing the stray object: %v", err)
+	}
+	_, err = preservedStart(t, st, func(c *Config) { c.DeleteUnattributed = []UnattributedObjectName{stray, snap} })
+	if err == nil || !strings.Contains(err.Error(), "cannot be told") {
+		t.Fatalf("Start: %v, want it stopped", err)
+	}
+	if _, err := st.snaps.Get(snapKey("x", runGen{})); err != nil {
+		t.Fatalf("the snapshot: %v, want it kept", err)
+	}
+}
