@@ -94,6 +94,7 @@ type queries struct {
 	blobGet     string
 	blobGroup   string // delete a bounded batch of names in [p1, p2)
 	blobList    string // the names in [p1, p2), in order (ADR 0096)
+	blobLocked  string // blobGet, locking the rows (DeleteIf)
 	ownerCheck  string // a namespace's owner epoch (locks the row against a claim)
 	fenceLogs   string // bump the owner epoch of every log in [p1, p2)
 }
@@ -134,6 +135,7 @@ func buildQueries(d *Dialect, prefix string) *queries {
 	q.blobDelete = fmt.Sprintf("DELETE FROM %s WHERE k = %s", obj, p(1))
 	q.blobInsert = fmt.Sprintf("INSERT INTO %s (k, part, data) VALUES (%s, %s, %s)", obj, p(1), p(2), p(3))
 	q.blobGet = fmt.Sprintf("SELECT data FROM %s WHERE k = %s ORDER BY part", obj, p(1))
+	q.blobLocked = fmt.Sprintf("SELECT data FROM %s WHERE k = %s ORDER BY part%s", obj, p(1), d.ForUpdate)
 	q.blobGroup = d.DeleteLimited(obj, fmt.Sprintf("k >= %s AND k < %s", p(1), p(2)), d.RetireBatch)
 	q.blobList = fmt.Sprintf("SELECT DISTINCT k FROM %s WHERE k >= %s AND k < %s ORDER BY k", obj, p(1), p(2))
 	return q
@@ -577,6 +579,58 @@ func (s *Store) groupKeys(group, lo, hi string) ([]string, error) {
 		}
 	}
 	return keys, rows.Err()
+}
+
+// DeleteIf deletes key if match takes its content (ADR 0096): in one
+// transaction that checks the owner (ADR 0091), reads the object's rows,
+// locking them where the database has more than one writer, and deletes
+// them. A change of the key by another transaction waits for it, or makes
+// it fail; it never deletes content match did not take.
+func (s *Store) DeleteIf(key string, match func(content []byte) bool) error {
+	name, err := s.name(key)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), s.o.StatementTimeout)
+	defer cancel()
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, s.q.blobLocked, name)
+	if err != nil {
+		return err
+	}
+	var data []byte
+	found := false
+	for rows.Next() {
+		var part []byte
+		if err := rows.Scan(&part); err != nil {
+			rows.Close()
+			return err
+		}
+		found = true
+		data = append(data, part...)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !found {
+		return blob.ErrNotFound
+	}
+	if data == nil {
+		data = []byte{}
+	}
+	if !match(data) {
+		return blob.ErrChanged
+	}
+	if _, err := tx.ExecContext(ctx, s.q.blobDelete, name); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DeleteGroup deletes every object whose key starts with group + "/"

@@ -164,6 +164,15 @@ type Config struct {
 	// logged. A run without a generation cannot be named: its data's run
 	// is unknown.
 	DeletePreserved []AbandonRun
+	// DeleteUnattributed names objects of data whose run is unknown, as
+	// Engine.Unattributed lists them, that Start deletes (ADR 0096). Every
+	// name is checked before anything is deleted: its content is still the
+	// fingerprint named, no run without a generation of its run's id is in
+	// a log, no run Start restored refers to it, and it is kept for no
+	// other run; one that does not hold stops Start with nothing deleted.
+	// Only outputs kept before generations can be named yet. A name whose
+	// object is gone is logged.
+	DeleteUnattributed []UnattributedObjectName
 
 	// MaxDepth rejects runs nested deeper than this (a workflow called as a
 	// tool from a workflow ...); 0 means no limit.
@@ -675,6 +684,9 @@ func (e *Engine) Start() error {
 	// Every shard's logs are read: which abandoned runs' records are still
 	// there is known.
 	if err := e.applyPreservedNames(); err != nil {
+		return err
+	}
+	if err := e.deleteUnattributed(); err != nil {
 		return err
 	}
 	if h := e.feed; h != nil {

@@ -56,6 +56,35 @@ type GroupLister interface {
 // ErrNoListing: the store cannot list a group's objects.
 var ErrNoListing = errors.New("blob: store does not list a group's objects")
 
+// ConditionalDeleter is implemented by stores that can delete an object
+// only while its content is what the caller checked (ADR 0096): DeleteIf
+// calls match with the object's content (decrypted, in an encrypted store)
+// and deletes it only if match returns true, with no other change of the
+// key between the two, by any writer of the store. It returns ErrNotFound
+// if the object is durably not there, and ErrChanged, deleting nothing, if
+// match returns false. A deletion returned is durable, as Delete's. The
+// directory store does not implement it: two of them may be open on one
+// directory, and nothing orders their changes.
+type ConditionalDeleter interface {
+	DeleteIf(key string, match func(content []byte) bool) error
+}
+
+// ErrChanged: DeleteIf found content its caller did not check.
+var ErrChanged = errors.New("blob: the object's content is not the one checked")
+
+// ErrNoConditionalDelete: the store does not delete conditionally.
+var ErrNoConditionalDelete = errors.New("blob: store does not delete an object only while its content is the one checked")
+
+// CanDeleteIf says whether s deletes conditionally (ConditionalDeleter),
+// asking a store that wraps another (Encrypted) whether that one does.
+func CanDeleteIf(s Store) bool {
+	if w, ok := s.(interface{ CanDeleteIf() bool }); ok {
+		return w.CanDeleteIf()
+	}
+	_, ok := s.(ConditionalDeleter)
+	return ok
+}
+
 // RunGroup is the group of a run's blobs.
 func RunGroup(runID string) string { return "run/" + runID }
 
@@ -154,6 +183,21 @@ func (s *Mem) ListGroup(group string, fn func(name string, stored []byte) error)
 			return err
 		}
 	}
+	return nil
+}
+
+// DeleteIf deletes key under the store's lock, if match takes its content.
+func (s *Mem) DeleteIf(key string, match func(content []byte) bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.m[key]
+	if !ok {
+		return ErrNotFound
+	}
+	if !match(append([]byte(nil), d...)) {
+		return ErrChanged
+	}
+	delete(s.m, key)
 	return nil
 }
 

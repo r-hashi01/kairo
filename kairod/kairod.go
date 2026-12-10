@@ -68,6 +68,7 @@ func Main(storage Storage) {
 		abandon      []engine.AbandonRun
 		importKept   []engine.AbandonRun
 		deleteKept   []engine.AbandonRun
+		deleteUnattr []engine.UnattributedObjectName
 	)
 	runNames := func(into *[]engine.AbandonRun) func(string) error {
 		return func(v string) error {
@@ -81,6 +82,14 @@ func Main(storage Storage) {
 	}
 	flag.Func("abandon", "abandon a run that stops the start because its state cannot be restored, named as the error names it: <run id>@<tier>:<generation> (repeatable; ADR 0094)", runNames(&abandon))
 	flag.Func("import-preserved", "list the data kept for an abandoned run whose preservation record was written before they were listed, and whose log has retired: <run id>@<tier>:<generation> (repeatable; ADR 0095)", runNames(&importKept))
+	flag.Func("delete-unattributed", "delete an object of data whose run is unknown, as GET /v1/preserved lists it: <snapshots|blobs>:<id>=<fingerprint> (repeatable; ADR 0096)", func(v string) error {
+		n, err := engine.ParseUnattributedObjectName(v)
+		if err != nil {
+			return err
+		}
+		deleteUnattr = append(deleteUnattr, n)
+		return nil
+	})
 	flag.Func("delete-preserved", "delete the snapshot and blobs kept for an abandoned run with a generation, once its records have retired from its log: <run id>@<tier>:<generation> (repeatable; ADR 0094, 0095)", runNames(&deleteKept))
 	flag.Parse()
 	maxCallbackBody, err := httpaction.NormalizeMaxBody(*callbackMax)
@@ -163,15 +172,16 @@ func Main(storage Storage) {
 	}
 
 	cfg := engine.Config{
-		Shards:          *shards,
-		Registry:        reg,
-		DataDir:         *dataDir,
-		NoSync:          *noSync,
-		DefaultTier:     tier,
-		IdempotencyTTL:  *idemTTL,
-		Abandon:         abandon,
-		ImportPreserved: importKept,
-		DeletePreserved: deleteKept,
+		Shards:             *shards,
+		Registry:           reg,
+		DataDir:            *dataDir,
+		NoSync:             *noSync,
+		DefaultTier:        tier,
+		IdempotencyTTL:     *idemTTL,
+		Abandon:            abandon,
+		ImportPreserved:    importKept,
+		DeletePreserved:    deleteKept,
+		DeleteUnattributed: deleteUnattr,
 		Admission: sched.AdmissionConfig{
 			MaxActive: *maxActive, MaxQueued: *maxQueued,
 			MaxActivePerTenant: func(string) int { return *perTenant }, MaxStarting: *maxStarting,
