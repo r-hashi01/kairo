@@ -17,7 +17,12 @@ import (
 // Callers control the clock and deliver each recovery notification in order.
 func recoveryRuntime(t *testing.T, store *MemStore, now *int64, effect Effect) (*runtime, string) {
 	t.Helper()
-	r := newRuntime(store, func() int64 { return *now }, "owner", 1000, 0, nil)
+	return recoveryRuntimeAs(t, store, now, effect, "owner")
+}
+
+func recoveryRuntimeAs(t *testing.T, store *MemStore, now *int64, effect Effect, owner string) (*runtime, string) {
+	t.Helper()
+	r := newRuntime(store, func() int64 { return *now }, owner, 1000, 0, nil)
 	r.manualTimers = true
 	r.lastSweep.Store(*now)
 	specs := fmt.Sprintf(`[{"action":"hold","effect":%q,"max_attempts":5,"backoff":"500ms"}]`, effect)
@@ -61,38 +66,6 @@ func TestSDKRecoveryQualificationBackoff(t *testing.T) {
 	leases, timers, err := store.Recoverable(ctx, "run", math.MaxInt64)
 	if err != nil || len(leases) != 0 || len(timers) != 1 || timers[0].At != now+500 {
 		t.Fatalf("want a retry due at %d and no dispatch, got timers=%+v leases=%+v err=%v", now+500, timers, leases, err)
-	}
-}
-
-func TestSDKRecoveryQualificationStaleAttemptKeepsNewLease(t *testing.T) {
-	ctx := context.Background()
-	store := NewMemStore()
-	now := int64(1)
-	r, lost := lostUnprotectedAttempt(t, store, &now)
-	// Enter the ordinary backoff path so this test also isolates the lease
-	// bug on versions that immediately redispatch in recover (#192).
-	if err := r.unknownOutcome(ctx, lost); err != nil {
-		t.Fatal(err)
-	}
-	now += 500
-	_, timers, err := store.Recoverable(ctx, "run", now)
-	if err != nil || len(timers) != 1 {
-		t.Fatalf("want one due retry, got %+v, err=%v", timers, err)
-	}
-	if err := r.fire(ctx, timers[0]); err != nil {
-		t.Fatal(err)
-	}
-	r.idle()
-	before, _, err := store.Recoverable(ctx, "run", math.MaxInt64)
-	if err != nil || len(before) != 1 || before[0].Attempt != 2 {
-		t.Fatalf("want the lease for attempt 2, got %+v, err=%v", before, err)
-	}
-	if err := r.unknownOutcome(ctx, lost); err != nil {
-		t.Fatal(err)
-	}
-	after, _, err := store.Recoverable(ctx, "run", math.MaxInt64)
-	if err != nil || len(after) != 1 || after[0] != before[0] {
-		t.Fatalf("stale outcome changed the new attempt's lease: before=%+v after=%+v err=%v", before, after, err)
 	}
 }
 

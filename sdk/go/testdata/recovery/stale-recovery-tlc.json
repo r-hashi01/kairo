@@ -1,0 +1,9 @@
+[
+  ["start", "p1"],
+  ["crash", "p1"],
+  ["observe", "p2"],
+  ["observe", "p2"],
+  ["recover", "p2", 1],
+  ["fire", "p2"],
+  ["recover", "p2", 1]
+]

@@ -24,6 +24,44 @@ scripts/qualification/compare-sdk-recovery.sh v0.6.0 HEAD
 | 届いていない子の復旧は、待ちモードで根の再生を起こす | 子を直接起こさない試験だけでは、直接の親がそれ自身も子である構成を検査できない。親の完了が先なら、誤って始めた再試行はバックオフ中に取り消される（#193） |
 | `Close` 後に、保存先の読み出しを待っていた再駆動が始まらない | 読み出しを止めてから `Close` し、再開してもワークフロー関数が呼ばれないことを観測する |
 
+### 古い復旧と現在のリース（TLC の反例から Go の性質テストへ）
+
+`古い結果を受けても、新しい試行のリースが残る` は、TLC のモデルと Go の性質テストで確かめます。
+
+```sh
+scripts/qualification/tlc-stale-recovery.sh   # モデルを検査し、反例を sdk/go/testdata/recovery/ に書く
+KAIRO_RECOVERY_TEST='^TestSDKRecoveryQualificationLeaseFollowsCore$' \
+  scripts/qualification/compare-sdk-recovery.sh v0.6.0 45694c3
+```
+
+モデル（`tla/StaleRecovery.tla`）の前提は次のとおりです。
+
+- 対象は、実行 1 件・非保護のステップ 1 つ・プロセス 2 つ（`p1`、`p2`）・試行は最大 2 回です。
+- リースは、ステップごとに 1 行です。止まったプロセスのリースは期限が切れ、生きているプロセスが同じ試行を最大 2 回見つけます（#192 の、根のリプレイと子自身の回復の 2 経路）。見つけた試行の結果不明は、後から適用します。
+- コアは、外に出ている試行以外の結果を無視します。
+
+`LeaseByAttempt = TRUE`（修正後の規則：適用された結果か、試行が外に出ていないときだけリースを消す）では、`StaleRecoveryKeepsCurrentLease`（外に出ている試行には、その試行のリースがある）が、37 の状態すべてで成り立ちます。`StaleRecoveryAnyOutcome.cfg`（どの結果でもリースを消す、v0.6.0 の規則）では、7 手の反例が出ます。p1 が試行 1 を始めて止まり、p2 が同じ試行を 2 回見つけ、1 回目の回復の後に試行 2 が始まり、遅れた 2 回目の回復が試行 2 のリースを消す、という並びです。
+
+反例の各手は、モデルの変数 `op` から取り出し、`stale-recovery-tlc.json` に保存します。`recovery_property_test.go` は、同じ保存先と時計を持つ 2 つの runtime（owner `p1`・`p2`）に、各手を次のように当てます。
+
+| モデル | Go |
+|---|---|
+| `start p` | p の `run`（試行 1 を送り出し、p にリース） |
+| `crash p` | p を以後使わない。時計をリースの長さより進める |
+| `observe q` | 保存先の `Recoverable` から、止まったプロセスのリースを取っておく |
+| `recover q a` | 取っておいた試行 a のリースで、q の `unknownOutcome` |
+| `fire p` | 期限の来た再試行の timer を、p の `fire` で発火（次の試行を p にリース） |
+| `complete p a` | p が試行 a の `step_ok` を適用 |
+
+各手の後に、コアの状態（外に出ている試行）と、保存先のステップのリースが一致するかを確かめます。試行が外に出ていればその試行のリースがあり、リースがあればその試行が外に出ている、という一致です。反例の最後まで通ったら、試行 2 が外に出ていることを確かめ、その試行を成功させて、実行が `completed` になることも確かめます。同じ手の列からランダムに作った 300 列（12 手まで、`KAIRO_RECOVERY_RUNS` で変更）にも、同じ確認を当てます。
+
+| 版 | 結果 |
+|---|---|
+| v0.6.0 | 反例の 7 手目（`recover p2 1`）で失敗：`attempt 2 is out in the core, but the store's leases are []`。ランダムも seed 1 で同じ失敗 |
+| 45694c3（#195） | 反例の再生、試行 2 の完了、ランダム 300 列がすべて通る |
+
+この性質テストは、以前の例示テスト `TestSDKRecoveryQualificationStaleAttemptKeepsNewLease` を置き換えました。置き換え前のテストも、v0.6.0 では `stale outcome changed the new attempt's lease` で失敗し、45694c3 では通ります。置き換え後も、同じ版で同じ故障を検出します。
+
 これは v0.6.0 から修正候補まで同じ条件を当てるための検証です。通常の CI で守る契約は、修正 PR の回帰テストに置きます。プロセスが実際に消えた場合は [`verify-kairo`](../../.claude/skills/verify-kairo/SKILL.md) の SIGKILL 手順を使います。同じ owner を開き直す試験で、前のプロセスの終了を境にするなら、その終了を確認してから開きます（#194）。
 
 WASM の呼び出しを追加・変更する差分は、同梱の組に加え、同じ ABI 番号の直前の配布物を TS・Python の `wasm` 指定で読み込んで確かめます。起動時に呼ばれない export は、変更した操作まで実行します。#195 では新しい SDK と旧 WASM で、Python は読み込み時、TS は復旧時に export の不足が表に出ました。
