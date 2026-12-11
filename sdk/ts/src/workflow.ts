@@ -660,7 +660,10 @@ export class Kairo {
 		const rt = this.rt;
 		if (rt) {
 			rt.lostDrive = (l) => this.lostDrive(l);
-			rt.wakeParent = (id) => this.redrive(id);
+			// In wait mode the root's drive reaches the child: driving its parent (or
+			// it) on its own would mark it reached without its parent's replay (issue
+			// #193). In suspend mode each workflow is driven on its own.
+			rt.wakeTree = (parent, root) => this.redrive(this.suspend ? parent : root);
 			rt.planFor = waitPlan;
 			rt.leaseParents = this.suspend;
 		}

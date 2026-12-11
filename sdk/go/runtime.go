@@ -188,7 +188,10 @@ type runtime struct {
 	atOnceMu    sync.Mutex
 	atOnce      map[string]func(*result) // admitted at once, by run, act and attempt
 	missingPlan func(name string) bool
-	wakeParent  func(id string)
+	// wakeTree wakes the drive that can reach a child its parent's replay
+	// has not reached: the root's in wait mode, its parent's in suspend
+	// mode (ADR 0062, decision 1).
+	wakeTree func(parent, root string)
 }
 
 type subscription struct {
@@ -901,6 +904,7 @@ func (r *runtime) mayAdvance(ctx context.Context, runID string) (bool, error) {
 	if err != nil || row == nil || row.Parent == "" {
 		return true, err
 	}
+	root := row.Parent
 	for parent := row.Parent; parent != ""; {
 		p, err := r.store.Get(ctx, parent)
 		if err != nil {
@@ -909,14 +913,14 @@ func (r *runtime) mayAdvance(ctx context.Context, runID string) (bool, error) {
 		if p == nil || doneStatus[p.Status] {
 			return false, r.cancel(ctx, runID)
 		}
-		parent = p.Parent
+		root, parent = parent, p.Parent
 	}
 	r.mu.Lock()
 	reached := r.reached[runID] > 0
 	r.mu.Unlock()
 	if !reached {
-		if r.wakeParent != nil {
-			r.wakeParent(row.Parent)
+		if r.wakeTree != nil {
+			r.wakeTree(row.Parent, root)
 		}
 		return false, errParentNotReached
 	}

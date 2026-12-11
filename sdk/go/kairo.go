@@ -743,7 +743,7 @@ func (k *Kairo) Start(ctx context.Context) error {
 		return err
 	}
 	k.rt.mu.Lock()
-	k.rt.lostDrive, k.rt.missingPlan, k.rt.wakeParent = k.lostDrive, k.missingPlan, k.redrive
+	k.rt.lostDrive, k.rt.missingPlan, k.rt.wakeTree = k.lostDrive, k.missingPlan, k.wakeTree
 	// A process that lost its liveness mark may have had its work taken up
 	// already: it stops, as a process that stops (ADR 0086).
 	k.rt.onLost = func() {
@@ -1318,12 +1318,20 @@ func (k *Kairo) driveBackground(id, name string, in json.RawMessage, parent stri
 			delete(k.owned, id)
 			k.mu.Unlock()
 		}()
-		if _, err := k.drive(k.bgCtx, id, name, in, parent, token); err != nil && !errors.Is(err, errDrivenElsewhere) && !errors.Is(err, errUnknownPlan) &&
-			!retryWorkflow(err) &&
-			!errors.Is(err, ErrStopped) && !errors.Is(err, ErrCancelled) && k.bgCtx.Err() == nil { // not the process closing
-			k.rt.logger.Warn("kairo: driving a workflow", "workflow", id, "err", err)
-		}
+		_, err := k.drive(k.bgCtx, id, name, in, parent, token)
+		k.logDrive(id, err)
 	}()
+}
+
+// logDrive logs what stopped a background drive of workflow id, unless it
+// is expected: driven elsewhere, retried, stopped or cancelled, or the
+// process closing.
+func (k *Kairo) logDrive(id string, err error) {
+	if err != nil && !errors.Is(err, errDrivenElsewhere) && !errors.Is(err, errUnknownPlan) &&
+		!retryWorkflow(err) &&
+		!errors.Is(err, ErrStopped) && !errors.Is(err, ErrCancelled) && k.bgCtx.Err() == nil { // not the process closing
+		k.rt.logger.Warn("kairo: driving a workflow", "workflow", id, "err", err)
+	}
 }
 
 // lostDrive takes up workflow l.Run, whose driver stopped (its drive lease
@@ -2237,6 +2245,52 @@ func (k *Kairo) settle() {
 
 // redrive, in suspend mode, drives workflow id on (again, if it is being
 // driven now).
+// wakeTree wakes, for a child its parent's replay has not reached, the
+// drive that can reach it (ADR 0062, decision 1). In wait mode that is the
+// root's: driving the child's parent (or the child) on its own would mark
+// the child reached without its parent's replay (issue #193). In suspend
+// mode each workflow of the tree is driven on its own, and its parent is.
+func (k *Kairo) wakeTree(parent, root string) {
+	if k.mode == Suspend {
+		k.redrive(parent)
+		return
+	}
+	k.wakeRoot(root)
+}
+
+// wakeRoot, in wait mode, drives root workflow id in the background, unless
+// this process drives it already. As driveBackground, Close stops it and
+// waits for it: a process closed while it read the root drives nothing
+// (issue #193 review).
+func (k *Kairo) wakeRoot(id string) {
+	k.mu.Lock()
+	if k.owned[id] || k.drivingIDs[id] || k.closing.Load() {
+		k.mu.Unlock()
+		return
+	}
+	k.owned[id] = true
+	k.bgWG.Add(1)
+	k.mu.Unlock()
+	go func() {
+		defer k.bgWG.Done()
+		defer func() {
+			k.mu.Lock()
+			delete(k.owned, id)
+			k.mu.Unlock()
+		}()
+		ri, err := k.runs.get(k.bgCtx, id)
+		if err != nil || k.bgCtx.Err() != nil || ri.Plan != planWorkflow || ri.Finished() {
+			return
+		}
+		name, _, input, ok := workflowOf(ri.Input)
+		if !ok {
+			return
+		}
+		_, err = k.drive(k.bgCtx, id, name, input, ri.Parent, 0)
+		k.logDrive(id, err)
+	}()
+}
+
 func (k *Kairo) redrive(id string) {
 	if k.closing.Load() {
 		return // nothing more is driven here (issue #116)

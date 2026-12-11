@@ -443,6 +443,108 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 		await k.close();
 	});
 
+	// In wait mode, a child workflow whose parent's replay does not reach it
+	// is not driven on its own: a lost step under it wakes the root's drive,
+	// not the child's (ADR 0062, decision 1; issue #193). Here the parent's
+	// guard goes another way after the restart, and the child's lost call,
+	// whose backoff is shorter than the guard, never runs again.
+	test('a child its parent no longer reaches is not driven on its own', async () => {
+		const path = join(dir, 'unreached-wait.db');
+		let entered!: () => void;
+		const enteredP = new Promise<void>((resolve) => (entered = resolve));
+		let held = 0; // held's runs in the second process
+		const start = async (first: boolean) => {
+			const k = new Kairo({ backend: await EmbeddedBackend.open({ store: new SQLiteStore(path), wasm, owner: 'unreached-child-wait' }) });
+			k.defineAction('held', { effect: 'unprotected', maxAttempts: 5, backoff: '1ms', handler: async (_: string, ctx) => {
+				if (first) {
+					entered();
+					// Runs until the process closes.
+					await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
+					throw new Error('closed');
+				}
+				held++;
+				return 'ok';
+			} });
+			k.defineAction('guard', { effect: 'unprotected', handler: async (input: string) => {
+				if (input !== 'as before') {
+					await new Promise((resolve) => setTimeout(resolve, 200)); // longer than held's backoff
+					return false;
+				}
+				return true;
+			} });
+			const guardIn = first ? 'as before' : 'changed';
+			k.workflow('root', async (ctx, input: string) => ctx.workflow<string>('parent', input));
+			k.workflow('parent', async (ctx, input: string) => {
+				if (!(await ctx.call<boolean>('guard', guardIn))) throw new Error('went another way'); // never reaches c
+				return ctx.workflow<string>('c', input);
+			});
+			k.workflow('c', async (ctx, input: string) => ctx.call<string>('held', input));
+			await k.start();
+			return k;
+		};
+		const k1 = await start(true);
+		await k1.submit('root', 'x', { id: 'unreached-wait' });
+		await enteredP;
+		await k1.close();
+		const k2 = await start(false);
+		await assert.rejects(k2.result('unreached-wait', { signal: AbortSignal.timeout(10_000) }), WorkflowError);
+		assert.equal(held, 0, "held, under the child its parent's replay never reached, ran");
+		// The parent cancelled the child it did not reach before it failed (ADR 0062, decision 2).
+		const unfinished = await query(path, "SELECT id, status FROM kairo_run WHERE status NOT IN ('completed', 'failed', 'cancelled')");
+		assert.deepEqual(unfinished, []);
+		await k2.close();
+	});
+
+	// In wait mode, the root a child's lost step wakes is driven as a
+	// background drive is: a process closed while it read the root drives
+	// nothing (issue #193 review).
+	test('a woken root is not driven once the process closes', async () => {
+		const path = join(dir, 'woken-root.db');
+		// A root workflow suspended elsewhere: no process drives it.
+		const k0 = await open(path, { mode: 'suspend' });
+		k0.workflow('root', async (ctx) => ctx.waitFor<string>('go'));
+		await k0.start();
+		await assert.rejects(k0.run('root', null, { id: 'woken-root' }), Suspended);
+		await k0.close();
+
+		let armed = false;
+		let entered!: () => void;
+		const enteredP = new Promise<void>((resolve) => (entered = resolve));
+		let release!: () => void;
+		const released = new Promise<void>((resolve) => (release = resolve));
+		const inner = new SQLiteStore(path);
+		// Once armed, reads of the root wait until released: a store that answers late.
+		const store = new Proxy(inner, {
+			get(t, p) {
+				if (p === 'get')
+					return async (id: string) => {
+						if (armed && id === 'woken-root') {
+							entered();
+							await released;
+						}
+						return t.get(id);
+					};
+				const v = Reflect.get(t, p, t);
+				return typeof v === 'function' ? v.bind(t) : v;
+			},
+		});
+		const backend = await EmbeddedBackend.open({ store, wasm });
+		const k = new Kairo({ backend });
+		let runs = 0;
+		k.workflow('root', async () => {
+			runs++;
+			return 'driven';
+		});
+		await k.start();
+		armed = true;
+		(backend.runtime as any).wakeTree('woken-root', 'woken-root');
+		await enteredP;
+		const closed = k.close();
+		release();
+		await closed;
+		assert.equal(runs, 0, "the root's function ran while the process closed");
+	});
+
 	// A process that took a workflow up closes while the workflow waits for
 	// calls stopped for review: close returns, and the workflow is left to
 	// go on where it is driven next (issue #116).

@@ -612,6 +612,127 @@ class DrivingTest(unittest.TestCase):
 
         asyncio.run(main())
 
+    def test_a_child_its_parent_no_longer_reaches_is_not_driven_on_its_own(self) -> None:
+        """In wait mode, a child workflow whose parent's replay does not reach it
+        is not driven on its own: a lost step under it wakes the root's drive,
+        not the child's (ADR 0062, decision 1; issue #193). Here the parent's
+        guard goes another way after the restart, and the child's lost call,
+        whose backoff is shorter than the guard, never runs again."""
+        path = self.path("unreached-wait.db")
+        entered = threading.Event()
+        held: list[int] = []  # held's runs in the second process
+
+        async def start(first: bool) -> Kairo:
+            b = await EmbeddedBackend.open(SQLiteStore(path), wasm=self.wasm, owner="unreached-child-wait")
+            k = Kairo(backend=b)
+
+            @k.action("held", effect="unprotected", max_attempts=5, backoff="1ms")
+            def held_(x, ctx):
+                if first:
+                    entered.set()
+                    ctx.cancelled.wait(30)  # runs until the process closes
+                    raise RuntimeError("closed")
+                held.append(1)
+                return "ok"
+
+            @k.action("guard", effect="unprotected")
+            def guard(x, ctx):
+                if x != "as before":
+                    time.sleep(0.2)  # longer than held's backoff
+                    return False
+                return True
+
+            guard_in = "as before" if first else "changed"
+
+            @k.workflow("root")
+            async def root(ctx, x):
+                return await ctx.workflow("parent", x)
+
+            @k.workflow("parent")
+            async def parent(ctx, x):
+                if not await ctx.call("guard", guard_in):
+                    raise RuntimeError("went another way")  # never reaches c
+                return await ctx.workflow("c", x)
+
+            @k.workflow("c")
+            async def c(ctx, x):
+                return await ctx.call("held", x)
+
+            await k.start()
+            return k
+
+        async def main() -> None:
+            k1 = await start(True)
+            await k1.submit("root", "x", id="unreached-wait")
+            await wait_until(entered.is_set)
+            await k1.close()
+            k2 = await start(False)
+            with self.assertRaises(WorkflowError):
+                await asyncio.wait_for(k2.result("unreached-wait"), 10)
+            self.assertEqual(len(held), 0, "held, under the child its parent's replay never reached, ran")
+            # The parent cancelled the child it did not reach before it failed
+            # (ADR 0062, decision 2).
+            self.assertEqual(query(path, "SELECT id, status FROM kairo_run WHERE status NOT IN ('completed', 'failed', 'cancelled')"), [])
+            await k2.close()
+
+        asyncio.run(main())
+
+    def test_a_woken_root_is_not_driven_once_the_process_closes(self) -> None:
+        """In wait mode, the root a child's lost step wakes is driven as a
+        background drive is: a process closed while it read the root drives
+        nothing (issue #193 review)."""
+        path = self.path("woken-root.db")
+
+        class LateStore(SQLiteStore):
+            """Once armed, reads of the root wait until released: a store
+            that answers late."""
+
+            armed = False
+            entered: asyncio.Event
+            released: asyncio.Event
+
+            async def get(self, id: str) -> Any:
+                if self.armed and id == "woken-root":
+                    self.entered.set()
+                    await self.released.wait()
+                return await super().get(id)
+
+        async def main() -> None:
+            # A root workflow suspended elsewhere: no process drives it.
+            k0 = await self.open(path, mode="suspend")
+
+            @k0.workflow("root")
+            async def root0(ctx, _):
+                return await ctx.wait_for("go")
+
+            await k0.start()
+            with self.assertRaises(Suspended):
+                await k0.run("root", None, id="woken-root")
+            await k0.close()
+
+            store = LateStore(path)
+            store.entered, store.released = asyncio.Event(), asyncio.Event()
+            b = await EmbeddedBackend.open(store, wasm=self.wasm)
+            k = Kairo(backend=b)
+            runs: list[int] = []
+
+            @k.workflow("root")
+            async def root(ctx, _):
+                runs.append(1)
+                return "driven"
+
+            await k.start()
+            store.armed = True
+            b.runtime.wake_tree("woken-root", "woken-root")
+            await asyncio.wait_for(store.entered.wait(), 10)
+            closed = asyncio.ensure_future(k.close())
+            await asyncio.sleep(0)  # close has begun
+            store.released.set()
+            await closed
+            self.assertEqual(runs, [], "the root's function ran while the process closed")
+
+        asyncio.run(main())
+
     def test_a_gone_process_is_taken_up_before_its_lease_expires(self) -> None:
         """A process that is gone (its liveness mark taken away, as the OS does
         when a process ends) has its workflow taken up long before its lease

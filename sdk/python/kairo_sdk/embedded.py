@@ -211,7 +211,10 @@ class Embedded:
         # wait made elsewhere). admit lets a dispatched step run (limits).
         self.lease_parents = False
         self.lost_drive: Callable[[LeaseRow], Awaitable[None]] | None = None
-        self.wake_parent: Callable[[str], None] | None = None
+        # Wakes the drive that can reach a child its parent's replay has not
+        # reached (parent, root): the root's in wait mode, its parent's in
+        # suspend mode (ADR 0062, decision 1).
+        self.wake_tree: Callable[[str, str], None] | None = None
         self.plan_for: Callable[[str], dict[str, Any] | None] | None = None
         self.admit: Admit | None = None
         # admit_now lets a real step being dispatched pass its limits at
@@ -810,16 +813,16 @@ class Embedded:
         row = await self.store.get(run_id)
         if row is None or not row.parent:
             return await apply()
-        parent = row.parent
+        parent = root = row.parent
         while parent:
             p = await self.store.get(parent)
             if p is None or p.status in DONE:
                 await self.cancel(run_id)
                 return False
-            parent = p.parent
+            root, parent = parent, p.parent
         if run_id not in self._reached:
-            if self.wake_parent is not None:
-                self.wake_parent(row.parent)
+            if self.wake_tree is not None:
+                self.wake_tree(row.parent, root)
             raise _ParentNotReached("the parent replay has not reached this child")
         return await apply()
 
