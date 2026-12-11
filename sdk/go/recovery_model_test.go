@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -48,8 +47,9 @@ import (
 //	                    step and attempt, the row its dispatch wrote; no other
 //	                    step lease is left (#192)
 //	ResumeOnlyFromRoot  held is recovered or delivered in p2 only after a
-//	                    replay from the root reached Child: Child, entered
-//	                    inside Parent's call, inside root's (#193)
+//	                    replay from the root reached Child: Child entered with
+//	                    the marks of root's call and Parent's on its context
+//	                    (#193)
 
 // sweepGate holds a sweep at the store once it read expired leases.
 type sweepGate struct {
@@ -124,9 +124,13 @@ type modelWorld struct {
 	gates     map[int32]chan struct{} // p2's handler waits for complete
 	gmu       sync.Mutex
 	before    []LeaseRow // held's step leases before the step
-
-	rootIn, parentIn atomic.Int32 // see open
 }
+
+// fromRootMark and throughParentMark: see open.
+type (
+	fromRootMark      struct{}
+	throughParentMark struct{}
+)
 
 func newModelWorld(t *testing.T, slow chan struct{}) *modelWorld {
 	w := &modelWorld{t: t, ctx: context.Background(), log: &syncLog{}, running: make(chan struct{}),
@@ -167,14 +171,15 @@ func (w *modelWorld) open(proc int) *Kairo {
 			return "", tc.Err()
 		}
 	}, MaxAttempts(5), Backoff(time.Millisecond))
-	// A child workflow runs in its parent's call (wait mode): rootIn and
-	// parentIn say a replay is inside root's call to Parent, and inside
-	// Parent's call to Child from there, so Child knows whether the replay
-	// that reached it came from the root.
+	// Marks that only the actual calls root -> Parent -> Child carry, on
+	// their contexts (a child workflow's context derives from its caller's):
+	// Child knows whether the replay that reached it came from the root. A
+	// Child driven on its own starts from another context, without them.
 	Workflow(k, "root", func(ctx *Context, in string) (string, error) {
 		if proc == 2 {
-			w.rootIn.Add(1)
-			defer w.rootIn.Add(-1)
+			base := ctx.Context
+			ctx.Context = context.WithValue(base, fromRootMark{}, true)
+			defer func() { ctx.Context = base }()
 		}
 		return Child[string](ctx, "parent", in)
 	})
@@ -186,15 +191,17 @@ func (w *modelWorld) open(proc int) *Kairo {
 		if !ok {
 			return "", errors.New("parent went another way") // never reaches child
 		}
-		if proc == 2 && w.rootIn.Load() > 0 {
-			w.parentIn.Add(1)
-			defer w.parentIn.Add(-1)
+		if proc == 2 && ctx.Value(fromRootMark{}) != nil {
+			base := ctx.Context
+			ctx.Context = context.WithValue(base, throughParentMark{}, true)
+			defer func() { ctx.Context = base }()
 		}
 		return Child[string](ctx, "child", in)
 	})
 	Workflow(k, "child", func(ctx *Context, in string) (string, error) {
 		if proc == 2 {
-			w.log.add(fmt.Sprintf("child reached (from the root: %v)", w.parentIn.Load() > 0))
+			fromRoot := ctx.Value(fromRootMark{}) != nil && ctx.Value(throughParentMark{}) != nil
+			w.log.add(fmt.Sprintf("child reached (from the root: %v)", fromRoot))
 		}
 		return Call[string](ctx, "held", in)
 	})
