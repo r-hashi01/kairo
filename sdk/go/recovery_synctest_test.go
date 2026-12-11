@@ -182,6 +182,10 @@ func unreachedSynctest(t *testing.T, reach bool, slow chan struct{}) {
 
 	// The first process: the tree runs until held runs, then the process closes.
 	k1 := open(1)
+	// Closed once: here, or if the test fails first, on the way out, so that
+	// no goroutine of it outlives the bubble.
+	closeK1 := sync.OnceFunc(func() { k1.Close() })
+	defer closeK1()
 	if _, err := k1.Submit(ctx, "root", "x", WithID("root")); err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +199,7 @@ func unreachedSynctest(t *testing.T, reach bool, slow chan struct{}) {
 	default:
 		t.Fatal("held's attempt never reached its handler in the first process")
 	}
-	k1.Close()
+	closeK1()
 
 	// The second process, same owner: it takes up what the first left. Its
 	// recovery decides, and everything that sets off runs, before Wait returns.
