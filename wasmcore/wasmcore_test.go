@@ -255,3 +255,64 @@ for (const ev of JSON.parse(events)) {
 }
 console.log(lines.join('\n'));
 `
+
+// InspectRun reports as waiting only the real steps out without their
+// intent: an unprotected step out never records one, and one of them may
+// have acted (issue #192; ADR 0085 covers real steps only).
+func TestInspectRunWaitingIsRealOnly(t *testing.T) {
+	c := New()
+	if err := c.Register([]byte(specs)); err != nil {
+		t.Fatal(err)
+	}
+	cp, err := c.Compile([]byte(`{"name":"both","root":{"kind":"par","nodes":[
+	  {"kind":"step","id":"think","action":"llm"},
+	  {"kind":"step","id":"mail","action":"send"}]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := func(e Event) []byte { b, _ := json.Marshal(e); return b }
+	state, r, err := c.Apply(cp.Plan, "r", nil, ev(Event{Kind: "start", At: 1}), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acts := map[string]Command{}
+	for _, cmd := range r.Commands {
+		if cmd.Kind == "dispatch" {
+			acts[cmd.Node] = cmd
+		}
+	}
+	think, mail := acts["think"], acts["mail"]
+	in, err := c.InspectRun(cp.Plan, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(in.Dispatched) != 2 || !equalActs(in.Waiting, mail.Act) {
+		t.Fatalf("dispatched %v, waiting %v; want the real step %d waiting, not the unprotected %d", in.Dispatched, in.Waiting, mail.Act, think.Act)
+	}
+	// Its intent recorded, the real step may act: it waits no more.
+	state, _, err = c.Apply(cp.Plan, "r", state, ev(Event{Kind: "intent", At: 2, Act: mail.Act, Attempt: mail.Attempt}), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in, err = c.InspectRun(cp.Plan, state); err != nil || len(in.Waiting) != 0 || !equalActs(in.Intents, mail.Act) {
+		t.Fatalf("%+v %v", in, err)
+	}
+	if plain, err := Inspect(state); err != nil || plain.Waiting != nil {
+		t.Fatalf("Inspect, which knows no plan, filled waiting: %+v %v", plain, err)
+	}
+	if _, err := c.InspectRun(cp.Plan+1, state); err == nil {
+		t.Fatal("InspectRun of an unknown plan")
+	}
+}
+
+func equalActs(got []uint32, want ...uint32) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}

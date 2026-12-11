@@ -20,6 +20,11 @@ from typing import Any
 #: The ABI version this SDK speaks (wasmcore.ABIVersion).
 ABI_VERSION = 1
 
+#: Exports added within ABI_VERSION that this SDK calls, with the version that
+#: added them. A kairo.wasm of that version or later has them; an older one of
+#: the same ABI is refused when it is loaded (cmd/kairo-wasm).
+ADDED_EXPORTS = {"kairo_inspect_run": "0.6.1"}
+
 DEFAULT_WASM = Path(__file__).parent / "wasm" / "kairo.wasm"
 
 
@@ -148,6 +153,14 @@ class Core:
         linker.define_wasi()
         ex = linker.instantiate(self._store, module).exports(self._store)
         ex["_initialize"](self._store)
+        v = ex["kairo_abi_version"](self._store)
+        if v != ABI_VERSION:
+            raise CoreError(f"kairo.wasm speaks ABI {v}, this SDK {ABI_VERSION}")
+        for name, since in ADDED_EXPORTS.items():
+            try:
+                ex[name]
+            except (KeyError, IndexError):
+                raise CoreError(f"kairo.wasm has no {name}: it predates {since}; this SDK needs the kairo.wasm of {since} or later") from None
         self._mem = ex["memory"]
         self._alloc = ex["kairo_alloc"]
         self._free = ex["kairo_free"]
@@ -156,9 +169,7 @@ class Core:
         self._compile = ex["kairo_compile"]
         self._apply = ex["kairo_apply"]
         self._inspect = ex["kairo_inspect"]
-        v = ex["kairo_abi_version"](self._store)
-        if v != ABI_VERSION:
-            raise CoreError(f"kairo.wasm speaks ABI {v}, this SDK {ABI_VERSION}")
+        self._inspect_run = ex["kairo_inspect_run"]
 
     def _put(self, b: bytes) -> tuple[int, int]:
         if not b:
@@ -202,6 +213,18 @@ class Core:
         review, intents}. review: the activations stopped for review; intents:
         those with a real attempt out and its intent durable (in order)."""
         return json.loads(self._call(self._inspect, state))
+
+    def inspect_run(self, plan: int, state: bytes) -> dict[str, Any]:
+        """inspect of a run of plan, with what its plan tells: waiting, the real
+        activations with an attempt out and no intent yet, still waiting to
+        pass their limits, that never acted (ADR 0085). An unprotected or
+        protected step records no intent and is never in it."""
+        p, n = self._put(state)
+        try:
+            return json.loads(self._read(self._inspect_run(self._store, plan, p, n)))
+        finally:
+            if p:
+                self._free(self._store, p)
 
     def apply(self, plan: int, run_id: str, state: bytes, event: dict[str, Any], traced: bool = False) -> tuple[bytes, dict[str, Any]]:
         """Applies event (wasmcore.Event) to a run's state (empty for a new run)."""
