@@ -4,6 +4,42 @@ GitHub Issue #12 の、通常のテストより長い検証を再現するため
 
 2026-11-09 の最初の実測と、そこから見つかった競合は [`docs/qualification-2026-11-09.ja.md`](../../docs/qualification-2026-11-09.ja.md) にあります。
 
+## 組み込み SDK の復旧：判断を一手ずつ（synctest）
+
+`sdk/go/recovery_synctest_test.go`（build tag `qualification`）は、ADR 0062 の待ちモードの契約を確かめます。契約は「復旧で子を見つけても、その子に根からのリプレイが届くまでは、子のアクションを呼び出さない」です（#193）。
+
+```sh
+go test -race -tags qualification ./sdk/go -run '^TestSDKRecoveryQualificationUnreachedChildSynctest$' -v
+```
+
+- **木：** 根 → 直接の親 → 対象の子 → 子のアクション held。
+- **手順：** 最初のプロセスで held がハンドラーの本体に入ったことを確かめてから、そのプロセスを閉じます。同じ owner の次のプロセスが引き継ぎます。親のガードは signal の待ちで、閉じたままにしておけます。
+- **`synctest.Wait` の使い方：** 各段階で呼びます。`synctest.Wait` が示すのは、泡の中のほかの goroutine が、泡の中のチャネルや条件、または sleep で待ちに入ったことだけです。そのため、runtime がいま進められる仕事は、どれだけ遅くても進み終えてから次へ進みます。時刻はテストが sleep したときだけ進みます。
+- **観測：** 実装が確定させたところで、起きた順に記録します。
+  - held の試行の復旧：その記録を含む保存先のトランザクションが、成功して戻ったとき。
+  - held の呼び出し：2 つ目のプロセスでの、ハンドラーの本体。
+- **契約：**
+  - 親のガードが答える前には、どちらも起きない。
+  - 答えた後は、子に届いた場合だけ「復旧 → 呼び出し」の順で 1 回起き、根が完了する。届かない場合は 0 回で、根は失敗する。
+
+`KAIRO_QUAL_CHILD_DELAY_MS` を指定すると、子の workflow の実行を読むたびに、実時間でその分だけ待たせます。待たせる側は泡の外で作ったチャネルを使うので、その間 `synctest.Wait` は戻りません。
+
+別の版に当てるには、その版を展開して、このファイルを写してから実行します。
+
+```sh
+git worktree add /tmp/kairo-45694c3 45694c3
+cp sdk/go/recovery_synctest_test.go /tmp/kairo-45694c3/sdk/go/
+(cd /tmp/kairo-45694c3 && KAIRO_QUAL_CHILD_DELAY_MS=1000 go test -race -tags qualification ./sdk/go \
+  -run '^TestSDKRecoveryQualificationUnreachedChildSynctest$' -v)
+```
+
+| 版 | 遅延 0 | 遅延 1 秒 |
+|---|---|---|
+| 45694c3（#192 だけ修正） | 失敗：引き継いだ段階で `"held recovered" happened while parent's guard was closed` | 同じ段階で、同じ理由で失敗 |
+| 5771c59（#192 と #193 を修正） | 通る | 通る |
+
+5771c59 に、runtime がハンドラーへ手順を渡さない故障を一時的に入れると、`held's attempt never reached its handler in the first process` で失敗します。
+
 ## 複数 process の qualification
 
 ```sh
