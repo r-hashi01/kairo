@@ -10,8 +10,9 @@ fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-# The tests, and the TLC counterexamples they replay (tlc-stale-recovery.sh).
-fixtures="sdk/go/recovery_qualification_test.go sdk/go/recovery_property_test.go sdk/go/testdata/recovery"
+# The tests, and the TLC counterexamples they replay (tlc-stale-recovery.sh):
+# each file to its own path, over one a reference may already have.
+fixtures=$(cd "$root" && ls sdk/go/recovery_qualification_test.go sdk/go/recovery_property_test.go sdk/go/testdata/recovery/*.json)
 pattern=${KAIRO_RECOVERY_TEST:-'^TestSDKRecoveryQualification'}
 index=0
 failed=0
@@ -23,7 +24,7 @@ for ref in "$@"; do
   git -C "$root" archive "$sha" | tar -x -C "$src"
   for f in $fixtures; do
     mkdir -p "$(dirname "$src/$f")"
-    cp -R "$root/$f" "$src/$f"
+    cp "$root/$f" "$src/$f"
   done
   printf '\n== %s (%s)\n' "$ref" "$sha"
   if ! (cd "$src" && go test -race -tags qualification ./sdk/go -run "$pattern" -v -count=1 -timeout=45s) | tee "$work/result"; then
