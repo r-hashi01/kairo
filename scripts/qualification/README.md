@@ -29,7 +29,7 @@ scripts/qualification/compare-sdk-recovery.sh v0.6.0 HEAD
 `古い結果を受けても、新しい試行のリースが残る` は、TLC のモデルと Go の性質テストで確かめます。
 
 ```sh
-scripts/qualification/tlc-stale-recovery.sh   # モデルを検査し、反例を sdk/go/testdata/recovery/ に書く
+scripts/qualification/tlc-stale-recovery.sh   # モデルを検査し、反例を sdk/go/testdata/recovery/ に書く（tlc-trace.sh を使う）
 KAIRO_RECOVERY_TEST='^TestSDKRecoveryQualificationLeaseFollowsCore$' \
   scripts/qualification/compare-sdk-recovery.sh v0.6.0 45694c3
 ```
@@ -81,6 +81,82 @@ KAIRO_RECOVERY_TEST='^TestSDKRecoveryQualificationLeaseFollowsCore$' \
 - 45694c3 に、古い結果が現在のリースの期限を書き換える故障を一時的に入れると、両方とも失敗する。性質テストは 7 手目で `the lease of attempt 2 changed`（行の差つき）を出し、ランダムも seed と手の列を出して止まる。
 - 45694c3 に、古い結果が現在のリースを別の Act へ移す故障を一時的に入れると、両方とも失敗する。性質テストは 7 手目で、外に出ている試行のステップと違う Act のリースを出す。
 - 45694c3 に、runtime がハンドラーへ手順を渡さない故障を一時的に入れると、性質テストは 1 手目で `attempt 1 never reached p1's handler` で失敗する。
+
+### 届いていない子のアクション（TLC の軌跡を 3 つの SDK へ）
+
+ADR 0062 の待ちモードの契約を、TLC のモデルと Go・TypeScript・Python の runtime で確かめます。契約は「復旧で子を見つけても、その子に根からのリプレイが届くまでは、子のアクションを呼び出さない」です（#193）。
+
+```sh
+scripts/qualification/tlc-unreached-child.sh   # モデルを検査し、軌跡を traces/ に書く
+KAIRO_RECOVERY_SDKS="go ts python" \
+KAIRO_RECOVERY_TEST='^TestSDKRecoveryQualificationUnreachedChildContract$' \
+  scripts/qualification/compare-sdk-recovery.sh 45694c3 5771c59
+```
+
+Python には wasmtime が要ります。TLC の検査と軌跡の書き出しは、両方のモデルで共通の `tlc-trace.sh` が行います。
+
+モデル（`tla/UnreachedChild.tla`）の前提は次のとおりです。
+
+- 木は、根 → 直接の親 → 対象の子と、その子のアクション held です。
+- 最初のプロセスが held の最中に止まり、同じ owner の次のプロセスが引き継ぎます。引き継ぐのは、根の失った駆動（そのリプレイは根のガードで待つ）と、held の失ったリースです。
+- 根と直接の親は、それぞれのガードが「続ける」と答えたときだけ、次の workflow へ進みます。ガードの答えは 4 通りすべてを探索します。続けない workflow は終わり、その下を取り消します。
+
+`UnreachedChild.cfg`（修正後の規則：届いていない子の復旧は、根の駆動を起こす）では、`ActionOnlyFromRoot`（held が呼ばれるのは、根からのリプレイが直接の親と対象の子に届いた後だけ）と `AtMostOnce` が、16 の状態すべてで成り立ちます。
+
+`UnreachedChildWakeParent.cfg`（旧規則：held の直接の親である対象の子を、単独で駆動する。ガードは #193 の形）では、4 手の反例が出ます。
+
+- `unreached-child-tlc.json`：`init true false, sweep, drive child, elapse, call`
+
+正の確認には、修正後のモデルで held が呼ばれる軌跡を TLC に出させます（`UnreachedChildReached.cfg` の `NoCall`）。
+
+- `reached-child-tlc.json`：`init true true, sweep, answer root, answer parent, elapse, call`
+
+軌跡は言語共通の JSON です。3 つの SDK は、それを同じ順で当てます。
+
+- Go：`sdk/go/recovery_unreached_test.go`
+- TypeScript：`sdk/ts/qualification/unreached-child.test.ts`
+- Python：`sdk/python/qualification/test_unreached_child.py`
+
+どれも通常のテストには入っていません。各 SDK は、最初のプロセスで held の最中に閉じ、ガードの答えを止められるようにしたうえで、手を次のように当てます。
+
+| モデル | 3 つの SDK |
+|---|---|
+| `init r p` | 次のプロセスの、根と直接の親のガードの答えを決める |
+| `sweep` | 同じ owner で開いて始める（失ったものを引き継ぐ）。根のガードが問われるまで待つ |
+| `elapse` | held のバックオフ（1ms）が過ぎるだけの時間（300ms）、held の呼び出しを待つ |
+| `answer w` | w のガードに答えさせる。続けるなら次のガードが問われるまで、続けないなら根が終わるまで待つ |
+| `drive child`、`call` | runtime 自身の動き。当てない（モデルが、実装のすることとして示す手） |
+
+各手の後に、ハンドラーが実際に呼ばれた回数で契約を確かめます。held が呼ばれていれば、根と直接の親のガードがどちらも「続ける」と答えた後でなければなりません。また、呼ばれるのは 1 回までです。
+
+最後に、残ったガードに答えて、根の結果を確かめます。
+
+- 根からのリプレイが子に届いた場合：held が 1 回だけ呼ばれ、根が `"ok"` で完了する。
+- 届かなかった場合：held は 0 回で、根は失敗し、木の実行はすべて終わっている。
+
+固定シードの操作列（8 列、`KAIRO_UNREACHED_SEEDS` で変更）は、ガードの答えと、`elapse` と `answer` の順をシードで決めます。失敗したときは、SDK、シード（または軌跡）、操作列、契約を最初に破った手を出します。
+
+| 版 | Go | TypeScript | Python |
+|---|---|---|---|
+| 45694c3（#192 だけ修正） | 失敗 | 失敗 | 失敗 |
+| 5771c59（#192 と #193 を修正、#195 と #196 を合わせたもの） | 通る | 通る | 通る |
+
+45694c3 での失敗の中身は、次のとおりです。
+
+- 3 つの SDK とも、反例・正の軌跡・シードのすべてで、根からのリプレイが子に届く前に held が呼ばれます。
+- 反例で最初に破る手は、`sweep` か `elapse` です。held は数 ms で呼ばれるので、`sweep` の待ちの間に呼ばれることがあります。
+- 正の軌跡では `answer root` で破ります（直接の親のガードが答える前）。
+
+5771c59 では、反例で held が 0 回で根が失敗し、正の軌跡で held が 1 回呼ばれて根が完了します。
+
+実行時間（Apple M4 Max、比較スクリプトでの各 SDK のビルドと実行の合計）は次のとおりです。
+
+| | Go（`-race`） | TypeScript | Python |
+|---|---|---|---|
+| 5771c59（全部通る） | 8 秒（テストは 4.9 秒、うちシード 3.1 秒） | 17 秒（シード 6.2 秒、wasm のビルドを含む） | 8 秒（テストは 7.7 秒） |
+| 45694c3（最初の失敗で止まる） | 4 秒 | 11 秒 | 1 秒 |
+
+通る版の時間は、ほとんどが `elapse` の待ち（300ms）です。held が呼ばれないことを確かめるためにこの待ちが要るので、シードの数に比例して伸びます。
 
 これは v0.6.0 から修正候補まで同じ条件を当てるための検証です。通常の CI で守る契約は、修正 PR の回帰テストに置きます。プロセスが実際に消えた場合は [`verify-kairo`](../../.claude/skills/verify-kairo/SKILL.md) の SIGKILL 手順を使います。同じ owner を開き直す試験で、前のプロセスの終了を境にするなら、その終了を確認してから開きます（#194）。
 
