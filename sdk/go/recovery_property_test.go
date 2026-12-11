@@ -35,9 +35,10 @@ import (
 //	               runtime applies it
 //
 // After each one, the core and the store agree: an attempt out has its
-// lease, a lease is that of an attempt out (StaleRecoveryKeepsCurrentLease
-// in the model, and its converse), and a lease row that was there before,
-// for the same step and attempt, is the same row.
+// lease, of its step and attempt, and a lease is that of an attempt out
+// (StaleRecoveryKeepsCurrentLease in the model, and its converse); and a
+// lease row that was there before, for the same step and attempt, is the
+// same row.
 type recoveryWorld struct {
 	t       *testing.T
 	ctx     context.Context
@@ -194,11 +195,24 @@ func (w *recoveryWorld) apply(op []any) (bool, error) {
 		if err := w.dispatched(p, 1); err != nil {
 			return true, err
 		}
-		leases := w.stepLeases()
-		if len(leases) != 1 {
-			return true, fmt.Errorf("the start leased %+v", leases)
+		// The step is the activation the core dispatched, not the lease's.
+		row, err := w.store.Get(w.ctx, "run")
+		if err != nil || row == nil {
+			return true, fmt.Errorf("the started run %+v: %v", row, err)
 		}
-		w.act, w.runs[p] = leases[0].Act, 1
+		s, err := core.DecodeState(row.State)
+		if err != nil {
+			return true, err
+		}
+		for id, a := range s.Acts {
+			if core.Dispatched(s, id, a.Attempt) {
+				w.act = id
+			}
+		}
+		if w.act == 0 {
+			return true, fmt.Errorf("the start dispatched no step")
+		}
+		w.runs[p] = 1
 	case "crash":
 		if slices.IndexFunc(recoveryProcs, func(q string) bool { return q != p && w.live(q) }) < 0 {
 			return false, nil
@@ -266,8 +280,8 @@ func (w *recoveryWorld) agree(before []LeaseRow) error {
 	attempt, out, _ := w.state()
 	leases := w.stepLeases()
 	switch {
-	case out && (len(leases) != 1 || leases[0].Attempt != attempt):
-		return fmt.Errorf("attempt %d is out in the core, but the store's leases are %+v", attempt, leases)
+	case out && (len(leases) != 1 || leases[0].Act != w.act || leases[0].Attempt != attempt):
+		return fmt.Errorf("attempt %d of step %d is out in the core, but the store's leases are %+v", attempt, w.act, leases)
 	case !out && len(leases) != 0:
 		return fmt.Errorf("no attempt is out in the core, but the store's leases are %+v", leases)
 	}
