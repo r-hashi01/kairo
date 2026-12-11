@@ -1,0 +1,7 @@
+[
+  ["crash", "p1"],
+  ["start", "p2"],
+  ["sweep-find", "p2"],
+  ["sweep-apply", "p2"],
+  ["drive", "child-alone"]
+]

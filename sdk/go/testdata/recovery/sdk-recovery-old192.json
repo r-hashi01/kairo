@@ -1,0 +1,13 @@
+[
+  ["crash", "p1"],
+  ["start", "p2"],
+  ["sweep-find", "p2"],
+  ["sweep-apply", "p2"],
+  ["sweep-find", "p2"],
+  ["guard", "go"],
+  ["replay", "parent"],
+  ["replay", "child"],
+  ["elapse"],
+  ["fire", "p2"],
+  ["sweep-apply", "p2"]
+]

@@ -40,6 +40,83 @@ cp sdk/go/recovery_synctest_test.go /tmp/kairo-45694c3/sdk/go/
 
 5771c59 に、runtime がハンドラーへ手順を渡さない故障を一時的に入れると、`held's attempt never reached its handler in the first process` で失敗します。
 
+## 組み込み SDK の復旧のドメインモデル（#192・#193）
+
+`tla/SdkRecovery.tla` は、待ちモードの非保護のアクションの復旧のモデルです（ADR 0059・0062・0085）。#192 と #193 の両方を、1 つのモデルで説明します。Go の runtime には、#199 の同期と観測を使って当てます。
+
+```sh
+scripts/qualification/tlc-sdk-recovery.sh   # 検査し、3 つの軌跡を sdk/go/testdata/recovery/ に書く
+go test -race -tags qualification ./sdk/go -run '^TestSDKRecoveryQualificationModel$' -v
+```
+
+### 状態
+
+木は、根 → 直接の親 → 対象の子と、子のアクション held です。
+
+| 状態 | 保存されるか | モデル | 実装で見る場所 |
+|---|---|---|---|
+| 実行と親子 | 保存 | `status` | run の行と `parent` |
+| held の試行と、それが外に出ているか | 保存 | `attempt`、`out` | held の実行の状態（`core.DecodeState`、`core.Dispatched`） |
+| held のリースの持ち主と期限 | 保存 | `lease`（試行と持ち主）。止まったプロセスの持ち主なら期限切れ | lease の行（act ≠ 0）。同じ owner で開き直すと、前のプロセスの分は期限が切れる |
+| 根の駆動のリース | 保存 | `rootLease` | lease の行（act 0）。子のワークフローは持たない |
+| 再試行の期限 | 保存 | `retry`、`due` | timer の行と、held のバックオフ |
+| 親のガード | 保存 | `guard`（closed・go・nogo） | 親が待つ signal `guard-2` |
+| 復旧候補 | p2 のプロセスの中だけ | `batch2`：掃除が読んで、まだ反映していない期限切れのリース | 掃除が `ExpiredLeases` で読んだ行 |
+| リプレイの到達 | p2 のプロセスの中だけ | `replay2`（根・親・子）、`reachedAction2`、単独で駆動する子 `alone2` | runtime の `reached` |
+| ハンドラーが動かしている試行 | p2 のプロセスの中だけ | `handler2` | ハンドラーの本体 |
+
+### 操作
+
+| モデル | 誰の操作か | Go での当て方と観測点 |
+|---|---|---|
+| `crash p1` | 環境 | 最初のプロセスを閉じる。閉じる前に、held の試行 1 がハンドラーの本体に入ったことを確かめる |
+| `start p2` | 環境 | 同じ owner で開いて始める |
+| `sweep-find p2` | 環境 | 掃除が期限切れのリースを読み、保存先で止まった状態（`modelStore.ExpiredLeases`）。最初は `Start` の掃除、2 回目はテストが始める |
+| `sweep-apply p2` | 環境 | 止めた掃除を進める（読んだものを反映する） |
+| `guard v` | 環境 | 親のガードの signal を送る |
+| `elapse` | 環境 | バックオフの分だけ、偽の時計を進める |
+| `complete p2` | 環境 | p2 のハンドラーに成功を返させる |
+| `replay parent`、`replay child`、`drive child-alone`、`fire p2`、`deliver p2` | runtime | 当てない。実装がすること |
+
+各操作の後には `synctest.Wait` で、泡の中のほかの goroutine が待ちに入るまで待ちます。結果は、確定したところで観測します。
+
+- held の復旧：その記録を含む `WithRun` が成功して戻ったとき。
+- 配信：ハンドラーの本体。
+
+### 不変条件
+
+- **`LeaseOfAttemptOut`（#192）：** 外に出ている試行には、その試行の、その dispatch が書いたリースがある。どれだけ遅れて届いた復旧も、これを変えない。
+  - Go では、外に出ている試行のリースの Act と試行番号がコアと一致し、ほかにステップのリースがなく、手の前にあった同じ試行の行が変わっていないことを確かめます。
+  - 2 つのプロセスは同じ owner なので、モデルの持ち主の区別は、行が変わっていないことで確かめます。
+- **`ResumeOnlyFromRoot`（#193）：** p2 で held が復旧または配信されるのは、根からのリプレイが親のガードを通って子に届いた後だけ。
+  - Go では、`held recovered` と `held delivered` が `guard go` より後にあることを確かめます。
+
+### TLC の探索範囲と軌跡
+
+探索範囲は、プロセス 2 つ（p1 が止まり、p2 が引き継ぐ）、試行は最大 2 回、p2 の掃除は 2 回まで、ガードは閉・続ける・続けない、です。
+
+| 設定 | 規則 | 結果 |
+|---|---|---|
+| `SdkRecovery.cfg` | 修正後の規則 | `TypeOK`・`LeaseOfAttemptOut`・`ResumeOnlyFromRoot` が 78 状態すべてで成り立つ |
+| `SdkRecoveryOld192.cfg` | どの結果でもリースを消す | 11 手で `LeaseOfAttemptOut` を破る（`sdk-recovery-old192.json`）。2 回目の掃除が試行 1 のリースを読み、子のリプレイがその試行を復旧して試行 2 が始まった後で、遅れてその復旧を反映する |
+| `SdkRecoveryOld193.cfg` | 直接の親を単独で駆動する | 5 手で `ResumeOnlyFromRoot` を破る（`sdk-recovery-old193.json`）。最初の掃除が、子を単独で駆動して試行を復旧する |
+| `SdkRecoveryCompletes.cfg` | 修正後の規則 | 正の確認の軌跡（`sdk-recovery-completes.json`）。ガードが続けると答え、試行 2 が p2 のハンドラーに届いて完了する |
+
+Go の検証は、3 つの軌跡と、同じ環境の操作から作る固定シードの列（30 列、`KAIRO_MODEL_SEEDS` で変更）を当てます。
+
+- 失敗したときは、操作列と、最初に破った手と条件を出します。
+- 最後に、ガードが続けるなら、1 つの試行が p2 のハンドラーに届いて根が `"ok"` で完了することを確かめます。続けないなら、どの試行も届かず根が失敗することを確かめます。
+
+| 版 | old192 の軌跡 | old193 の軌跡 | 正の軌跡 | シード |
+|---|---|---|---|---|
+| main（a669cf3、修正後） | 通る | 通る | 通る | 通る |
+| main + #192 の旧規則（どの結果でもリースを消す） | **11 手目 `sweep-apply` で `LeaseOfAttemptOut`**（試行 2 のリースが消える） | 通る | 通る | 通る |
+| main + #193 の旧規則（待ちモードで直接の親を再駆動） | 4 手目で `ResumeOnlyFromRoot` | **4 手目 `sweep-apply` で `ResumeOnlyFromRoot`**（ガードが答える前に試行を復旧） | 4 手目で `ResumeOnlyFromRoot` | 失敗 |
+| 45694c3（#193 の旧規則の実物） | 同上 | 同上 | 同上 | 失敗 |
+
+- #193 の旧規則は、子の読み出しを 1 秒遅らせても（`KAIRO_QUAL_CHILD_DELAY_MS=1000`）、同じ手で同じ理由で失敗します。
+- 固定シードの 30 列は、#192 の旧規則を見つけませんでした。2 回目の掃除を含む決まった順が要るためで、この故障は TLC の反例が検出します。
+
 ## 複数 process の qualification
 
 ```sh
