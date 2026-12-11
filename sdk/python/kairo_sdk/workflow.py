@@ -825,7 +825,11 @@ class Kairo:
         await self._plan_workflow()
         if rt is not None:
             rt.lost_drive = self._lost_drive
-            rt.wake_parent = self._redrive
+            # In wait mode the root's drive reaches the child: driving its parent
+            # (or it) on its own would mark it reached without its parent's
+            # replay (issue #193). In suspend mode each workflow is driven on
+            # its own.
+            rt.wake_tree = lambda parent, root: self._redrive(parent if self.suspend else root)
             rt.plan_for = _wait_plan
             rt.lease_parents = self.suspend
         if self.suspend and rt is not None:
@@ -1028,7 +1032,8 @@ class Kairo:
             await asyncio.gather(*list(self._redrives), return_exceptions=True)
 
     def _redrive(self, id: str) -> None:
-        """Suspend mode: drives workflow id on (again, if it is being driven now)."""
+        """Drives workflow id on (again, if it is being driven now): in suspend
+        mode, and for the root a child's lost step wakes in wait mode."""
         if self._closing:
             return  # nothing more is driven here (issue #116)
         if id in self._redriving:
@@ -1048,7 +1053,9 @@ class Kairo:
                     except KairoError:
                         return
                     w = _workflow_of(info.get("input"))
-                    if info.get("plan") != PLAN_WORKFLOW or finished(info) or w is None:
+                    # Closed while it read: close stops what it drives, not
+                    # what starts after (issue #193 review).
+                    if self._closing or info.get("plan") != PLAN_WORKFLOW or finished(info) or w is None:
                         return
                     try:
                         await self._drive(id, w[0], w[2], info.get("parent"), 0)

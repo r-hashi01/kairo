@@ -45,6 +45,7 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 		"PanicIsAFailure":                    testPanicIsAFailure,
 		"StoppedDriverIsTakenUp":             testStoppedDriverIsTakenUp,
 		"WaitingStepsAreNotLeftForReview":    testWaitingStepsAreNotLeftForReview,
+		"LostUnprotectedStepRetriedOnce":     testLostUnprotectedStepRetriedOnce,
 		"LiveDriverIsNotDoubled":             testLiveDriverIsNotDoubled,
 		"SignalBeforeTheWait":                testSignalBeforeTheWait,
 		"SignalIDKeptByTheWait":              testSignalIDKeptByTheWait,
@@ -65,6 +66,7 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 		"WaitInAParallelBranch":              testWaitInAParallelBranch,
 		"DrainKeepsTheOutcome":               testDrainKeepsTheOutcome,
 		"UnreachedChildIsCancelled":          testUnreachedChildIsCancelled,
+		"UnreachedChildIsNotDriven":          testUnreachedChildIsNotDriven,
 		"Progress":                           testProgress,
 		"StoreTree":                          testStoreTree,
 	} {
@@ -398,6 +400,104 @@ func testUnreachedChildIsCancelled(t *testing.T, open Opener) {
 				t.Fatalf("success result: %q %v", out, runErr)
 			}
 		})
+	}
+}
+
+// In wait mode, a child workflow whose parent's replay does not reach it is
+// not driven on its own: a lost step under it wakes the root's drive, not
+// the child's (ADR 0062, decision 1; issue #193). Here the parent's guard
+// goes another way after the restart, and the child's lost call, whose
+// backoff is shorter than the guard, never runs again.
+func testUnreachedChildIsNotDriven(t *testing.T, open Opener) {
+	ctx := context.Background()
+	entered := make(chan struct{})
+	var once sync.Once
+	var held atomic.Int32 // held's runs in the second process
+	start := func(first bool) *kairo.Kairo {
+		k, err := kairo.Open(ctx, kairo.Options{Store: open(), Owner: "unreached-child-wait"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		kairo.Action(k, "held", kairo.Unprotected, func(tc *kairo.TaskContext, in string) (string, error) {
+			if first {
+				once.Do(func() { close(entered) })
+				<-tc.Done() // runs until the process closes
+				return "", tc.Err()
+			}
+			held.Add(1)
+			return "ok", nil
+		}, kairo.MaxAttempts(5), kairo.Backoff(time.Millisecond))
+		guardIn := "as before"
+		if !first {
+			guardIn = "changed"
+		}
+		kairo.Action(k, "guard", kairo.Unprotected, func(tc *kairo.TaskContext, in string) (bool, error) {
+			if in != "as before" {
+				time.Sleep(200 * time.Millisecond) // longer than held's backoff
+				return false, nil
+			}
+			return true, nil
+		})
+		kairo.Workflow(k, "root", func(ctx *kairo.Context, in string) (string, error) {
+			return kairo.Child[string](ctx, "parent", in)
+		})
+		kairo.Workflow(k, "parent", func(ctx *kairo.Context, in string) (string, error) {
+			ok, err := kairo.Call[bool](ctx, "guard", guardIn)
+			if err != nil {
+				return "", err
+			}
+			if !ok {
+				return "", errors.New("went another way") // never reaches c
+			}
+			return kairo.Child[string](ctx, "c", in)
+		})
+		kairo.Workflow(k, "c", func(ctx *kairo.Context, in string) (string, error) {
+			return kairo.Call[string](ctx, "held", in)
+		})
+		if err := k.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	k1 := start(true)
+	if _, err := k1.Submit(ctx, "root", "x", kairo.WithID("unreached-wait")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("held never started")
+	}
+	k1.Close()
+	k2 := start(false)
+	defer k2.Close()
+	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var werr *kairo.WorkflowError
+	if _, err := kairo.Await[string](wctx, k2, "unreached-wait"); !errors.As(err, &werr) {
+		t.Fatalf("root: %v", err)
+	}
+	if n := held.Load(); n != 0 {
+		t.Fatalf("held, under the child its parent's replay never reached, ran %d times", n)
+	}
+	// The parent cancelled the child it did not reach before it failed
+	// (ADR 0062, decision 2).
+	var walk func(id string) []kairo.RunInfo
+	walk = func(id string) []kairo.RunInfo {
+		kids, err := k2.Children(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := kids
+		for _, c := range kids {
+			out = append(out, walk(c.RunID)...)
+		}
+		return out
+	}
+	for _, r := range walk("unreached-wait") {
+		if !r.Finished() {
+			t.Errorf("%s is %s", r.RunID, r.Status)
+		}
 	}
 }
 
@@ -1342,6 +1442,109 @@ func testWaitingStepsAreNotLeftForReview(t *testing.T, open Opener) {
 	out, err := kairo.Await[[]int](wctx, k2, "slots-1")
 	if err != nil || !equalJSON(out, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) {
 		t.Fatalf("%v %v", out, err)
+	}
+}
+
+// A process that closes while an unprotected call of a child workflow runs
+// leaves that attempt's outcome unknown. The next process under its name
+// finds it twice (driving the root, which drives the child, and the child
+// itself), and retries it once, after its backoff (issue #192). An
+// unprotected step records no intent, so it is not one that never acted
+// (ADR 0085 covers real steps only). Nor is it when the next process
+// declares the action real: the attempt started unprotected and may have
+// acted, and a real step's unknown outcome is not retried but left for
+// review (invariant 5).
+func testLostUnprotectedStepRetriedOnce(t *testing.T, open Opener) {
+	for _, now := range []kairo.Effect{kairo.Unprotected, kairo.Real} {
+		t.Run(string(now), func(t *testing.T) { lostUnprotectedStepRetriedOnce(t, open, now) })
+	}
+}
+
+func lostUnprotectedStepRetriedOnce(t *testing.T, open Opener, after kairo.Effect) {
+	const backoff = 500 * time.Millisecond
+	ctx := context.Background()
+	entered := make(chan struct{})
+	var once sync.Once
+	var mu sync.Mutex
+	var starts []time.Time // held's starts in the second process
+	start := func(store kairo.Store, first bool) *kairo.Kairo {
+		k, err := kairo.Open(ctx, kairo.Options{Store: store, Owner: "same-process"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		effect := kairo.Unprotected
+		if !first {
+			effect = after
+		}
+		kairo.Action(k, "held", effect, func(tc *kairo.TaskContext, in string) (string, error) {
+			if first {
+				once.Do(func() { close(entered) })
+				<-tc.Done() // runs until the process closes
+				return "", tc.Err()
+			}
+			mu.Lock()
+			starts = append(starts, time.Now())
+			mu.Unlock()
+			return "ok", nil
+		}, kairo.MaxAttempts(5), kairo.Backoff(backoff))
+		kairo.Workflow(k, "root", func(ctx *kairo.Context, in string) (string, error) {
+			return kairo.Child[string](ctx, "turn", in)
+		})
+		kairo.Workflow(k, "turn", func(ctx *kairo.Context, in string) (string, error) {
+			return kairo.Call[string](ctx, "held", in)
+		})
+		if err := k.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	k1 := start(open(), true)
+	id := "lost-unprotected-" + string(after)
+	if _, err := k1.Submit(ctx, "root", "x", kairo.WithID(id)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("held never started")
+	}
+	k1.Close()
+	opened := time.Now()
+	k2 := start(open(), false)
+	defer k2.Close()
+	if after == kairo.Real {
+		blocked := func() bool {
+			turns, err := k2.Children(ctx, id)
+			if err != nil || len(turns) != 1 {
+				return false
+			}
+			calls, err := k2.Children(ctx, turns[0].RunID)
+			return err == nil && len(calls) == 1 && calls[0].Status == "blocked"
+		}
+		waitUntil(t, blocked)
+		mu.Lock()
+		defer mu.Unlock()
+		if len(starts) != 0 {
+			t.Fatalf("the lost attempt of a step now real was retried %d times", len(starts))
+		}
+		return
+	}
+	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if out, err := kairo.Await[string](wctx, k2, id); err != nil || out != "ok" {
+		t.Fatalf("%q %v", out, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(starts) != 1 {
+		t.Fatalf("the lost attempt was retried %d times", len(starts))
+	}
+	// The core waits the backoff from when the recovery is applied, which
+	// is after the second process opened. The SDK's clock is in whole
+	// milliseconds and a timer may fire a little early: 10ms is left for
+	// them (unfixed, the retry came at once, a whole backoff early).
+	if early := opened.Add(backoff - 10*time.Millisecond).Sub(starts[0]); early > 0 {
+		t.Fatalf("retried %v before its backoff ended", early)
 	}
 }
 

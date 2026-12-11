@@ -15,7 +15,7 @@
 
 import { fileURLToPath } from 'node:url';
 
-import { Core, type Compiled, type CoreCommand, type CoreEvent } from './core.ts';
+import { Core, type Compiled, type CoreCommand, type CoreEvent, type Inspection } from './core.ts';
 import { KairoError, type NodeSpec, type RunInfo } from './client.ts';
 import type { Result, Task } from './protocol.ts';
 import { randomInt, randomUUID } from 'node:crypto';
@@ -145,7 +145,11 @@ export class Embedded {
 	 */
 	leaseParents = false;
 	lostDrive?: (l: LeaseRow) => Promise<void>;
-	wakeParent?: (id: string) => void;
+	/**
+	 * Wakes the drive that can reach a child its parent's replay has not reached: the root's in wait mode, its
+	 * parent's in suspend mode (ADR 0062, decision 1).
+	 */
+	wakeTree?: (parent: string, root: string) => void;
 	planFor?: (name: string) => { name: string; [k: string]: unknown } | undefined;
 	/** Set by Kairo when given (KairoOptions.logger, observe). */
 	logger: Logger;
@@ -543,33 +547,60 @@ export class Embedded {
 	 * recorded may have acted: its outcome is unknown. One without its
 	 * intent was still waiting to pass its limits and never acted (ADR
 	 * 0085): the core's recovery dispatches it again, once no step of its
-	 * run is still out elsewhere (it recovers the whole run).
+	 * run is still out elsewhere (it recovers the whole run). Any other
+	 * step records no intent and may have acted: its attempt's outcome is
+	 * unknown too. That waits for its backoff, and a second recovery of the
+	 * same attempt finds it stale (issue #192).
 	 */
 	private async recover(l: LeaseRow): Promise<boolean> {
 		const row = await this.store.get(l.run);
 		if (row) {
-			const ins = this.core.inspect(row.state);
-			if (ins.dispatched?.includes(l.act) && !ins.intents?.includes(l.act)) {
+			const ins = this.inspectRun(row);
+			if (ins.waiting?.includes(l.act)) {
 				const { leases } = await this.store.recoverable(l.run, this.now());
 				const lost = new Set(leases.filter((x) => x.act !== 0).map((x) => x.act));
 				if (!(ins.dispatched ?? []).every((a) => lost.has(a))) return false; // another step of the run is still out: later
-				// Steps of the run that may have acted are settled as unknown
-				// first (their leases end with it); then the rest go again.
-				for (const a of ins.intents ?? []) {
-					const x = leases.find((y) => y.act === a);
-					if (x) await this.unknownOutcome(x);
+				// Steps of the run that may have acted (all but those waiting)
+				// are settled as unknown first (their leases end with it); then
+				// the rest go again.
+				for (const x of leases) {
+					if (x.act !== 0 && !ins.waiting?.includes(x.act)) await this.unknownOutcome(x);
 				}
 				// Still never acted: another recovery (this process's replay, or
 				// another process) may have dispatched it again meanwhile, its
 				// intent recorded; that one is not recovered twice.
 				return this.advance(l.run, async () => (await this.processReported(l.run, [{ kind: 'recover', at: this.now() }], undefined, [], (r) => {
 					if (!r) return false;
-					const now = this.core.inspect(r.state);
-					return !!now.dispatched?.includes(l.act) && !now.intents?.includes(l.act);
+					return !!this.inspectRun(r).waiting?.includes(l.act);
 				})).existing);
 			}
 		}
 		return this.unknownOutcome(l);
+	}
+
+	/**
+	 * Inspects row with what its plan tells. A step without its intent never acted only if it was real when its attempt started: the
+	 * plan here tells that only if it is the one the run goes on under (same hash). A plan changed since (an action declared real now,
+	 * issue #192 review) or not here tells nothing. Only the SDK's plans adopt a changed plan, and of those only a call's has steps,
+	 * one: an event applied under the new plan either settles its attempt out or was its intent.
+	 */
+	private inspectRun(row: RunRow): Inspection {
+		const plan = this.plan(row.plan);
+		return plan && plan.hash === row.hash ? this.core.inspectRun(plan.plan, row.state) : this.core.inspect(row.state);
+	}
+
+	/**
+	 * Of the steps acts whose outcomes came, those whose leases end. An outcome the core applied ends its attempt's lease; a stale one
+	 * (ignored) ends it only if no attempt of its step is out in state. A step's lease is written with its dispatch, in the same
+	 * transaction as the state, so one of a step with an attempt out is that attempt's.
+	 */
+	private endedLeases(acts: number[], applied: Set<number>, state: Uint8Array): number[] {
+		let out: number[] | undefined;
+		return acts.filter((a) => {
+			if (applied.has(a)) return true;
+			out ??= state.length ? (this.core.inspect(state).dispatched ?? []) : [];
+			return !out.includes(a);
+		});
 	}
 
 	private unknownOutcome(l: LeaseRow): Promise<boolean> {
@@ -580,16 +611,18 @@ export class Embedded {
 	private async advance<T>(runId: string, apply: () => Promise<T>): Promise<T | false> {
 		const row = await this.store.get(runId);
 		if (!row?.parent) return apply();
+		let root = row.parent;
 		for (let parent: string | null = row.parent; parent; ) {
 			const p = await this.store.get(parent);
 			if (!p || DONE.has(p.status)) {
 				await this.cancel(runId);
 				return false;
 			}
+			root = parent;
 			parent = p.parent;
 		}
 		if (!this.reached.has(runId)) {
-			this.wakeParent?.(row.parent);
+			this.wakeTree?.(row.parent, root);
 			throw new ParentNotReached('the parent replay has not reached this child');
 		}
 		return apply();
@@ -717,7 +750,9 @@ export class Embedded {
 		when?: (row: RunRow | undefined) => boolean,
 	) {
 		return this.store.withRun(runId, (row) => {
-			// A step's outcome ends its lease, applied or not (a stale one).
+			// A step's outcome ends its lease; a stale one only if no attempt of
+			// its step is out now, as the lease then is a newer attempt's (issue
+			// #192 review).
 			const endLeases = events.filter((e) => OUTCOMES.has(e.kind) && e.act !== undefined).map((e) => e.act!);
 			if (row && start) return { events: [], result: { existing: true, applied: false, started: false, settled: false, commands: [] as CoreCommand[], row } };
 			// Applied only if the run is still as it was seen.
@@ -732,9 +767,11 @@ export class Embedded {
 			const recorded: CoreEvent[] = [];
 			const commands: CoreCommand[] = [];
 			let res = { status: row?.status ?? 'running', output: row?.output ? JSON.parse(row.output) : undefined, error: row?.error ?? undefined };
+			const appliedOutcome = new Set<number>();
 			const apply = (ev: CoreEvent) => {
 				const [s, r] = this.core.apply(plan.plan, runId, state, ev);
 				if (r.ignored) return;
+				if (OUTCOMES.has(ev.kind) && ev.act !== undefined) appliedOutcome.add(ev.act);
 				state = s;
 				recorded.push(ev);
 				res = { status: r.status, output: r.output, error: r.error };
@@ -753,7 +790,8 @@ export class Embedded {
 				}
 			};
 			for (const ev of events) apply(ev);
-			if (recorded.length === 0) return { events: [], endLeases, result: { existing: false, applied: false, started: false, settled: false, commands, row } };
+			const ended = this.endedLeases(endLeases, appliedOutcome, state);
+			if (recorded.length === 0) return { events: [], endLeases: ended, result: { existing: false, applied: false, started: false, settled: false, commands, row } };
 			const at = start?.at ?? this.now();
 			const next: RunRow = {
 				id: runId,
@@ -798,7 +836,7 @@ export class Embedded {
 				setTimers,
 				deleteTimers,
 				clearTimers: done,
-				endLeases,
+				endLeases: ended,
 				setLeases,
 				// A retry after an ambiguously successful COMMIT sees the outcome
 				// ignored above, so its shared settlement is not applied twice.

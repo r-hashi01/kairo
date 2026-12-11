@@ -348,6 +348,203 @@ describe('driving workflows (ADR 0059)', { skip: !hasGo }, () => {
 		await k1.close();
 	});
 
+	// A process that closes while an unprotected call of a child workflow
+	// runs leaves that attempt's outcome unknown. The next process under its
+	// name finds it twice (driving the root, which drives the child, and the
+	// child itself), and retries it once, after its backoff (issue #192). An
+	// unprotected step records no intent, so it is not one that never acted
+	// (ADR 0085 covers real steps only). Nor is it when the next process
+	// declares the action real: the attempt started unprotected and may have
+	// acted, and a real step's unknown outcome is not retried but left for
+	// review (invariant 5).
+	for (const after of ['unprotected', 'real'] as const)
+	test(`a lost unprotected step is retried once, after its backoff (${after} in the next process)`, async () => {
+		const path = join(dir, `lost-unprotected-${after}.db`);
+		const backoff = 500;
+		let entered!: () => void;
+		const enteredP = new Promise<void>((resolve) => (entered = resolve));
+		const starts: number[] = []; // held's starts in the second process
+		const start = async (first: boolean) => {
+			const k = new Kairo({ backend: await EmbeddedBackend.open({ store: new SQLiteStore(path), wasm, owner: 'same-process' }) });
+			k.defineAction('held', { effect: first ? 'unprotected' : after, maxAttempts: 5, backoff: `${backoff}ms`, handler: async (_: string, ctx) => {
+				if (first) {
+					entered();
+					// Runs until the process closes.
+					await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
+					throw new Error('closed');
+				}
+				starts.push(Date.now());
+				return 'ok';
+			} });
+			k.workflow('root', async (ctx, input: string) => ctx.workflow<string>('turn', input));
+			k.workflow('turn', async (ctx, input: string) => ctx.call<string>('held', input));
+			await k.start();
+			return k;
+		};
+		const k1 = await start(true);
+		await k1.submit('root', 'x', { id: 'lost-unprotected' });
+		await enteredP;
+		await k1.close();
+		const opened = Date.now();
+		const k2 = await start(false);
+		if (after === 'real') {
+			const calls = () => query(path, "SELECT status FROM kairo_run WHERE parent IN (SELECT id FROM kairo_run WHERE parent = 'lost-unprotected')");
+			await waitUntil(async () => (await calls()).some((r) => r.status === 'blocked'));
+			assert.equal(starts.length, 0, 'the lost attempt of a step now real was not retried');
+			await k2.close();
+			return;
+		}
+		assert.equal(await k2.result('lost-unprotected', { signal: AbortSignal.timeout(10_000) }), 'ok');
+		assert.equal(starts.length, 1, 'the lost attempt was retried once');
+		// The core waits the backoff from when the recovery is applied, which
+		// is after the second process opened. The clock is in whole
+		// milliseconds and a timer may fire a little early: 10ms is left for
+		// them (unfixed, the retry came at once, a whole backoff early).
+		assert.ok(starts[0] >= opened + backoff - 10, `retried ${opened + backoff - starts[0]}ms before its backoff ended`);
+		await k2.close();
+	});
+
+	// A recovery of an attempt that comes late, after the next attempt
+	// started, is stale: it leaves the next attempt's lease (issue #192
+	// review). Without it, a process that stopped during the next attempt
+	// would leave nothing for a recovery to take up.
+	test('a stale recovery keeps the next attempt\'s lease', async () => {
+		const path = join(dir, 'stale-recovery.db');
+		const store = new SQLiteStore(path);
+		const backend = await EmbeddedBackend.open({ store, wasm });
+		const k = new Kairo({ backend });
+		let attempts = 0;
+		let second!: () => void;
+		const secondP = new Promise<void>((resolve) => (second = resolve));
+		let release!: () => void;
+		const released = new Promise<void>((resolve) => (release = resolve));
+		k.defineAction('flaky', { effect: 'unprotected', maxAttempts: 3, backoff: '1ms', handler: async () => {
+			if (++attempts === 1) throw new RetryableError('the first attempt fails');
+			second();
+			await released;
+			return 'ok';
+		} });
+		k.workflow('w', async (ctx) => ctx.call<string>('flaky', 'x'));
+		await k.start();
+		try {
+			await k.submit('w', null, { id: 'stale-recovery' });
+			await secondP;
+			const steps = async () => (await store.expiredLeases(Number.MAX_SAFE_INTEGER, 100)).filter((l) => l.act !== 0);
+			const held = await steps();
+			assert.equal(held.length, 1);
+			assert.equal(held[0].attempt, 2);
+			// The first attempt's recovery, late.
+			await (backend.runtime as any).unknownOutcome({ ...held[0], attempt: 1 });
+			assert.deepEqual((await steps()).map((l) => l.attempt), [2], "the second attempt's lease after a stale recovery");
+		} finally {
+			release();
+		}
+		assert.equal(await k.result('stale-recovery', { signal: AbortSignal.timeout(10_000) }), 'ok');
+		await k.close();
+	});
+
+	// In wait mode, a child workflow whose parent's replay does not reach it
+	// is not driven on its own: a lost step under it wakes the root's drive,
+	// not the child's (ADR 0062, decision 1; issue #193). Here the parent's
+	// guard goes another way after the restart, and the child's lost call,
+	// whose backoff is shorter than the guard, never runs again.
+	test('a child its parent no longer reaches is not driven on its own', async () => {
+		const path = join(dir, 'unreached-wait.db');
+		let entered!: () => void;
+		const enteredP = new Promise<void>((resolve) => (entered = resolve));
+		let held = 0; // held's runs in the second process
+		const start = async (first: boolean) => {
+			const k = new Kairo({ backend: await EmbeddedBackend.open({ store: new SQLiteStore(path), wasm, owner: 'unreached-child-wait' }) });
+			k.defineAction('held', { effect: 'unprotected', maxAttempts: 5, backoff: '1ms', handler: async (_: string, ctx) => {
+				if (first) {
+					entered();
+					// Runs until the process closes.
+					await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve, { once: true }));
+					throw new Error('closed');
+				}
+				held++;
+				return 'ok';
+			} });
+			k.defineAction('guard', { effect: 'unprotected', handler: async (input: string) => {
+				if (input !== 'as before') {
+					await new Promise((resolve) => setTimeout(resolve, 200)); // longer than held's backoff
+					return false;
+				}
+				return true;
+			} });
+			const guardIn = first ? 'as before' : 'changed';
+			k.workflow('root', async (ctx, input: string) => ctx.workflow<string>('parent', input));
+			k.workflow('parent', async (ctx, input: string) => {
+				if (!(await ctx.call<boolean>('guard', guardIn))) throw new Error('went another way'); // never reaches c
+				return ctx.workflow<string>('c', input);
+			});
+			k.workflow('c', async (ctx, input: string) => ctx.call<string>('held', input));
+			await k.start();
+			return k;
+		};
+		const k1 = await start(true);
+		await k1.submit('root', 'x', { id: 'unreached-wait' });
+		await enteredP;
+		await k1.close();
+		const k2 = await start(false);
+		await assert.rejects(k2.result('unreached-wait', { signal: AbortSignal.timeout(10_000) }), WorkflowError);
+		assert.equal(held, 0, "held, under the child its parent's replay never reached, ran");
+		// The parent cancelled the child it did not reach before it failed (ADR 0062, decision 2).
+		const unfinished = await query(path, "SELECT id, status FROM kairo_run WHERE status NOT IN ('completed', 'failed', 'cancelled')");
+		assert.deepEqual(unfinished, []);
+		await k2.close();
+	});
+
+	// In wait mode, the root a child's lost step wakes is driven as a
+	// background drive is: a process closed while it read the root drives
+	// nothing (issue #193 review).
+	test('a woken root is not driven once the process closes', async () => {
+		const path = join(dir, 'woken-root.db');
+		// A root workflow suspended elsewhere: no process drives it.
+		const k0 = await open(path, { mode: 'suspend' });
+		k0.workflow('root', async (ctx) => ctx.waitFor<string>('go'));
+		await k0.start();
+		await assert.rejects(k0.run('root', null, { id: 'woken-root' }), Suspended);
+		await k0.close();
+
+		let armed = false;
+		let entered!: () => void;
+		const enteredP = new Promise<void>((resolve) => (entered = resolve));
+		let release!: () => void;
+		const released = new Promise<void>((resolve) => (release = resolve));
+		const inner = new SQLiteStore(path);
+		// Once armed, reads of the root wait until released: a store that answers late.
+		const store = new Proxy(inner, {
+			get(t, p) {
+				if (p === 'get')
+					return async (id: string) => {
+						if (armed && id === 'woken-root') {
+							entered();
+							await released;
+						}
+						return t.get(id);
+					};
+				const v = Reflect.get(t, p, t);
+				return typeof v === 'function' ? v.bind(t) : v;
+			},
+		});
+		const backend = await EmbeddedBackend.open({ store, wasm });
+		const k = new Kairo({ backend });
+		let runs = 0;
+		k.workflow('root', async () => {
+			runs++;
+			return 'driven';
+		});
+		await k.start();
+		armed = true;
+		(backend.runtime as any).wakeTree('woken-root', 'woken-root');
+		await enteredP;
+		const closed = k.close();
+		release();
+		await closed;
+		assert.equal(runs, 0, "the root's function ran while the process closed");
+	});
+
 	// A process that took a workflow up closes while the workflow waits for
 	// calls stopped for review: close returns, and the workflow is left to
 	// go on where it is driven next (issue #116).

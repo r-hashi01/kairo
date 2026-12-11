@@ -1,6 +1,6 @@
 module github.com/r-hashi01/kairo/store/oracle
 
-go 1.27.4
+go 1.27.5
 
 require github.com/r-hashi01/kairo/store/sqlstore v0.6.0
 

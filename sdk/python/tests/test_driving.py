@@ -6,6 +6,7 @@ needs go (to build kairo.wasm from this repository) and wasmtime."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime
 import json
 import logging
@@ -22,7 +23,7 @@ from kairo_sdk.backend import EmbeddedBackend
 from kairo_sdk.embedded import EFFECT_WEAKENED
 from kairo_sdk.client import finished
 from kairo_sdk.observe import RUN_SETTLED, RUN_STARTED, RUN_STUCK, STEP_FINISHED, STEP_STARTED, Observation
-from kairo_sdk.store import SQLiteStore, WorkflowRetryError
+from kairo_sdk.store import LeaseRow, SQLiteStore, WorkflowRetryError
 from kairo_sdk.workflow import CallError, Cancelled, DestinationLimits, Kairo, NotWaitingError, RetryAfterError, RetryableError, SignalReceipt, StoppedError, Suspended, TimedOutError, WorkflowError
 
 try:
@@ -492,6 +493,243 @@ class DrivingTest(unittest.TestCase):
             release.set()
             await k2.close()
             await k1.close()
+
+        asyncio.run(main())
+
+    def test_a_lost_unprotected_step_is_retried_once_after_its_backoff(self) -> None:
+        """A process that closes while an unprotected call of a child workflow
+        runs leaves that attempt's outcome unknown. The next process under its
+        name finds it twice (driving the root, which drives the child, and the
+        child itself), and retries it once, after its backoff (issue #192). An
+        unprotected step records no intent, so it is not one that never acted
+        (ADR 0085 covers real steps only)."""
+        self._lost_unprotected_step("unprotected")
+
+    def test_a_lost_unprotected_step_now_real_is_left_for_review(self) -> None:
+        """Nor is it when the next process declares the action real: the
+        attempt started unprotected and may have acted, and a real step's
+        unknown outcome is not retried but left for review (invariant 5)."""
+        self._lost_unprotected_step("real")
+
+    def _lost_unprotected_step(self, after: str) -> None:
+        path = self.path(f"lost-unprotected-{after}.db")
+        backoff = 0.5
+        entered = threading.Event()
+        starts: list[float] = []  # held's starts in the second process
+
+        async def start(first: bool) -> Kairo:
+            b = await EmbeddedBackend.open(SQLiteStore(path), wasm=self.wasm, owner="same-process")
+            k = Kairo(backend=b)
+
+            @k.action("held", effect="unprotected" if first else after, max_attempts=5, backoff=f"{int(backoff * 1000)}ms")
+            def held(x, ctx):
+                if first:
+                    entered.set()
+                    ctx.cancelled.wait(30)  # runs until the process closes
+                    raise RuntimeError("closed")
+                starts.append(time.time())
+                return "ok"
+
+            @k.workflow("root")
+            async def root(ctx, x):
+                return await ctx.workflow("turn", x)
+
+            @k.workflow("turn")
+            async def turn(ctx, x):
+                return await ctx.call("held", x)
+
+            await k.start()
+            return k
+
+        async def main() -> None:
+            k1 = await start(True)
+            await k1.submit("root", "x", id="lost-unprotected")
+            await wait_until(entered.is_set)
+            await k1.close()
+            opened = time.time()
+            k2 = await start(False)
+            if after == "real":
+                calls = lambda: [r[0] for r in query(path, "SELECT status FROM kairo_run WHERE parent IN (SELECT id FROM kairo_run WHERE parent = 'lost-unprotected')")]
+                await wait_until(lambda: "blocked" in calls())
+                self.assertEqual(len(starts), 0, "the lost attempt of a step now real was retried")
+                await k2.close()
+                return
+            self.assertEqual(await asyncio.wait_for(k2.result("lost-unprotected"), 10), "ok")
+            self.assertEqual(len(starts), 1, "the lost attempt was retried once")
+            # The core waits the backoff from when the recovery is applied,
+            # which is after the second process opened. The clock is in whole
+            # milliseconds and a timer may fire a little early: 10ms is left
+            # for them (unfixed, the retry came at once, a whole backoff early).
+            self.assertGreaterEqual(starts[0], opened + backoff - 0.01, f"retried {opened + backoff - starts[0]:.3f}s before its backoff ended")
+            await k2.close()
+
+        asyncio.run(main())
+
+    def test_a_stale_recovery_keeps_the_next_attempts_lease(self) -> None:
+        """A recovery of an attempt that comes late, after the next attempt
+        started, is stale: it leaves the next attempt's lease (issue #192
+        review). Without it, a process that stopped during the next attempt
+        would leave nothing for a recovery to take up."""
+        path = self.path("stale-recovery.db")
+        second, release = threading.Event(), threading.Event()
+        attempts: list[int] = []
+
+        async def main() -> None:
+            store = SQLiteStore(path)
+            b = await EmbeddedBackend.open(store, wasm=self.wasm)
+            k = Kairo(backend=b)
+
+            @k.action("flaky", effect="unprotected", max_attempts=3, backoff="1ms")
+            def flaky(x, ctx):
+                attempts.append(1)
+                if len(attempts) == 1:
+                    raise RetryableError("the first attempt fails")
+                second.set()
+                release.wait(30)
+                return "ok"
+
+            @k.workflow("w")
+            async def w(ctx, _):
+                return await ctx.call("flaky", "x")
+
+            await k.start()
+            try:
+                await k.submit("w", None, id="stale-recovery")
+                await wait_until(second.is_set)
+
+                async def steps() -> list[LeaseRow]:
+                    return [l for l in await store.expired_leases(2**62, 100) if l.act != 0]
+
+                held = await steps()
+                self.assertEqual([l.attempt for l in held], [2])
+                # The first attempt's recovery, late.
+                await b.runtime._unknown_outcome(dataclasses.replace(held[0], attempt=1))
+                self.assertEqual([l.attempt for l in await steps()], [2], "the second attempt's lease after a stale recovery")
+            finally:
+                release.set()
+            self.assertEqual(await asyncio.wait_for(k.result("stale-recovery"), 10), "ok")
+            await k.close()
+
+        asyncio.run(main())
+
+    def test_a_child_its_parent_no_longer_reaches_is_not_driven_on_its_own(self) -> None:
+        """In wait mode, a child workflow whose parent's replay does not reach it
+        is not driven on its own: a lost step under it wakes the root's drive,
+        not the child's (ADR 0062, decision 1; issue #193). Here the parent's
+        guard goes another way after the restart, and the child's lost call,
+        whose backoff is shorter than the guard, never runs again."""
+        path = self.path("unreached-wait.db")
+        entered = threading.Event()
+        held: list[int] = []  # held's runs in the second process
+
+        async def start(first: bool) -> Kairo:
+            b = await EmbeddedBackend.open(SQLiteStore(path), wasm=self.wasm, owner="unreached-child-wait")
+            k = Kairo(backend=b)
+
+            @k.action("held", effect="unprotected", max_attempts=5, backoff="1ms")
+            def held_(x, ctx):
+                if first:
+                    entered.set()
+                    ctx.cancelled.wait(30)  # runs until the process closes
+                    raise RuntimeError("closed")
+                held.append(1)
+                return "ok"
+
+            @k.action("guard", effect="unprotected")
+            def guard(x, ctx):
+                if x != "as before":
+                    time.sleep(0.2)  # longer than held's backoff
+                    return False
+                return True
+
+            guard_in = "as before" if first else "changed"
+
+            @k.workflow("root")
+            async def root(ctx, x):
+                return await ctx.workflow("parent", x)
+
+            @k.workflow("parent")
+            async def parent(ctx, x):
+                if not await ctx.call("guard", guard_in):
+                    raise RuntimeError("went another way")  # never reaches c
+                return await ctx.workflow("c", x)
+
+            @k.workflow("c")
+            async def c(ctx, x):
+                return await ctx.call("held", x)
+
+            await k.start()
+            return k
+
+        async def main() -> None:
+            k1 = await start(True)
+            await k1.submit("root", "x", id="unreached-wait")
+            await wait_until(entered.is_set)
+            await k1.close()
+            k2 = await start(False)
+            with self.assertRaises(WorkflowError):
+                await asyncio.wait_for(k2.result("unreached-wait"), 10)
+            self.assertEqual(len(held), 0, "held, under the child its parent's replay never reached, ran")
+            # The parent cancelled the child it did not reach before it failed
+            # (ADR 0062, decision 2).
+            self.assertEqual(query(path, "SELECT id, status FROM kairo_run WHERE status NOT IN ('completed', 'failed', 'cancelled')"), [])
+            await k2.close()
+
+        asyncio.run(main())
+
+    def test_a_woken_root_is_not_driven_once_the_process_closes(self) -> None:
+        """In wait mode, the root a child's lost step wakes is driven as a
+        background drive is: a process closed while it read the root drives
+        nothing (issue #193 review)."""
+        path = self.path("woken-root.db")
+
+        class LateStore(SQLiteStore):
+            """Once armed, reads of the root wait until released: a store
+            that answers late."""
+
+            armed = False
+            entered: asyncio.Event
+            released: asyncio.Event
+
+            async def get(self, id: str) -> Any:
+                if self.armed and id == "woken-root":
+                    self.entered.set()
+                    await self.released.wait()
+                return await super().get(id)
+
+        async def main() -> None:
+            # A root workflow suspended elsewhere: no process drives it.
+            k0 = await self.open(path, mode="suspend")
+
+            @k0.workflow("root")
+            async def root0(ctx, _):
+                return await ctx.wait_for("go")
+
+            await k0.start()
+            with self.assertRaises(Suspended):
+                await k0.run("root", None, id="woken-root")
+            await k0.close()
+
+            store = LateStore(path)
+            store.entered, store.released = asyncio.Event(), asyncio.Event()
+            b = await EmbeddedBackend.open(store, wasm=self.wasm)
+            k = Kairo(backend=b)
+            runs: list[int] = []
+
+            @k.workflow("root")
+            async def root(ctx, _):
+                runs.append(1)
+                return "driven"
+
+            await k.start()
+            store.armed = True
+            b.runtime.wake_tree("woken-root", "woken-root")
+            await asyncio.wait_for(store.entered.wait(), 10)
+            closed = asyncio.ensure_future(k.close())
+            await asyncio.sleep(0)  # close has begun
+            store.released.set()
+            await closed
+            self.assertEqual(runs, [], "the root's function ran while the process closed")
 
         asyncio.run(main())
 

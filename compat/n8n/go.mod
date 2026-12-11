@@ -1,6 +1,6 @@
 module github.com/r-hashi01/kairo/compat/n8n
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/r-hashi01/kairo v0.6.0

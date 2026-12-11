@@ -94,19 +94,50 @@ type Inspection struct {
 	Review  []uint32 `json:"review,omitempty"`
 	Intents []uint32 `json:"intents,omitempty"`
 	// Dispatched: the activations with an attempt out, with or without its
-	// intent. One out without its intent never acted (ADR 0085).
+	// intent.
 	Dispatched []uint32 `json:"dispatched,omitempty"`
+	// Waiting: the real activations with an attempt out and no intent yet,
+	// still waiting to pass their limits: they never acted (ADR 0085). An
+	// unprotected or protected step never records an intent, so one of
+	// them out may have acted and is never in it. Only InspectRun, which
+	// knows the run's plan, fills it.
+	Waiting []uint32 `json:"waiting,omitempty"`
 }
 
 // Inspect reads a run's state (the core's encoding).
 func Inspect(state []byte) (Inspection, error) {
+	in, _, err := inspect(state)
+	return in, err
+}
+
+// InspectRun is Inspect of a run of plan, with Waiting filled.
+func (c *Core) InspectRun(plan int, state []byte) (Inspection, error) {
+	if plan < 0 || plan >= len(c.plans) {
+		return Inspection{}, fmt.Errorf("wasmcore: unknown plan %d", plan)
+	}
+	in, s, err := inspect(state)
+	if err != nil || s == nil {
+		return in, err
+	}
+	p := c.plans[plan]
+	for id, a := range s.Acts {
+		if int(a.Node) < len(p.Nodes) && p.Nodes[a.Node].Effect() == ir.EffectReal &&
+			core.Dispatched(s, id, a.Attempt) && !a.IntentDurable() {
+			in.Waiting = append(in.Waiting, id)
+		}
+	}
+	sort.Slice(in.Waiting, func(i, j int) bool { return in.Waiting[i] < in.Waiting[j] })
+	return in, nil
+}
+
+func inspect(state []byte) (Inspection, *core.State, error) {
 	var in Inspection
 	if len(state) == 0 {
-		return in, nil
+		return in, nil, nil
 	}
 	s, err := core.DecodeState(state)
 	if err != nil {
-		return in, err
+		return in, nil, err
 	}
 	for id, a := range s.Acts {
 		if a.IntentDurable() {
@@ -123,7 +154,7 @@ func Inspect(state []byte) (Inspection, error) {
 	sort.Slice(in.Review, func(i, j int) bool { return in.Review[i] < in.Review[j] })
 	sort.Slice(in.Intents, func(i, j int) bool { return in.Intents[i] < in.Intents[j] })
 	sort.Slice(in.Dispatched, func(i, j int) bool { return in.Dispatched[i] < in.Dispatched[j] })
-	return in, nil
+	return in, s, nil
 }
 
 // Event is an input to a run (core.Event).
