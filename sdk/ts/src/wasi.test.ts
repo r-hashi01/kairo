@@ -40,3 +40,21 @@ process.stdout.write(typeof p);`;
 	assert.equal(r.stderr, '');
 	assert.equal(r.stdout, 'object');
 });
+
+// A kairo.wasm of ABI 1 from before an export this SDK calls (kairo_inspect_run,
+// 0.6.1) is refused when it is loaded, with the reason, not when a recovery
+// first calls it (issue #192 review). The module here exports only
+// _initialize and kairo_abi_version (1).
+test('a kairo.wasm without an export this SDK calls is refused at load', async () => {
+	const { Core, CoreError } = await import('./core.ts');
+	const name = (s: string) => [s.length, ...new TextEncoder().encode(s)];
+	const section = (id: number, payload: number[]) => [id, payload.length, ...payload];
+	const old = new Uint8Array([
+		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+		...section(1, [2, 0x60, 0, 1, 0x7f, 0x60, 0, 0]), // () -> i32, () -> ()
+		...section(3, [2, 0, 1]),
+		...section(7, [2, ...name('kairo_abi_version'), 0, 0, ...name('_initialize'), 0, 1]),
+		...section(10, [2, 4, 0, 0x41, 1, 0x0b, 2, 0, 0x0b]), // i32.const 1; nothing
+	]);
+	await assert.rejects(Core.load(old), (e: Error) => e instanceof CoreError && /no kairo_inspect_run: it predates 0\.6\.1/.test(e.message));
+});

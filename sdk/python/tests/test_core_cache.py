@@ -109,3 +109,31 @@ class CoreCacheTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _section(id: int, payload: list[int]) -> list[int]:
+    return [id, len(payload), *payload]
+
+
+def _name(s: str) -> list[int]:
+    return [len(s), *s.encode()]
+
+
+@unittest.skipUnless(HAS_WASMTIME, "wasmtime not found")
+class AddedExportsTest(unittest.TestCase):
+    def test_a_kairo_wasm_without_an_export_this_sdk_calls_is_refused_at_load(self) -> None:
+        """A kairo.wasm of ABI 1 from before an export this SDK calls
+        (kairo_inspect_run, 0.6.1) is refused when it is loaded, with the
+        reason, not when a recovery first calls it (issue #192 review). The
+        module here exports only _initialize and kairo_abi_version (1)."""
+        old = bytes([
+            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+            *_section(1, [2, 0x60, 0, 1, 0x7F, 0x60, 0, 0]),  # () -> i32, () -> ()
+            *_section(3, [2, 0, 1]),
+            *_section(7, [2, *_name("kairo_abi_version"), 0, 0, *_name("_initialize"), 0, 1]),
+            *_section(10, [2, 4, 0, 0x41, 1, 0x0B, 2, 0, 0x0B]),  # i32.const 1; nothing
+        ])
+        cache = tempfile.mkdtemp(prefix="kairo-wasm-cache-")
+        self.addCleanup(shutil.rmtree, cache, True)
+        with mock.patch.dict(os.environ, {"KAIRO_WASM_CACHE": cache}), self.assertRaisesRegex(core.CoreError, r"no kairo_inspect_run: it predates 0\.6\.1"):
+            core.Core(old)

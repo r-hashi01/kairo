@@ -734,17 +734,19 @@ func (r *runtime) recover(ctx context.Context, l LeaseRow) error {
 	// unknown. One without its intent was still waiting to pass its limits
 	// and never acted (ADR 0085): the core's recovery dispatches it again,
 	// once no step of its run is still out elsewhere (it recovers the whole
-	// run).
+	// run). Any other step records no intent and may have acted: its
+	// attempt's outcome is unknown too. That waits for its backoff, and a
+	// second recovery of the same attempt finds it stale (issue #192).
 	row, err := r.store.Get(ctx, l.Run)
 	if err != nil {
 		return err
 	}
 	if row != nil {
-		in, err := wasmcore.Inspect(row.State)
+		in, err := r.inspectRun(row)
 		if err != nil {
 			return err
 		}
-		if slices.Contains(in.Dispatched, l.Act) && !slices.Contains(in.Intents, l.Act) {
+		if slices.Contains(in.Waiting, l.Act) {
 			leases, _, err := r.store.Recoverable(ctx, l.Run, r.now())
 			if err != nil {
 				return err
@@ -758,10 +760,11 @@ func (r *runtime) recover(ctx context.Context, l LeaseRow) error {
 					return nil // another step of the run is still out: later
 				}
 			}
-			// Steps of the run that may have acted are settled as unknown
-			// first (their leases end with it); then the rest go again.
+			// Steps of the run that may have acted (all but those waiting)
+			// are settled as unknown first (their leases end with it); then
+			// the rest go again.
 			for _, x := range leases {
-				if slices.Contains(in.Intents, x.Act) {
+				if x.Act != 0 && !slices.Contains(in.Waiting, x.Act) {
 					if err := r.unknownOutcome(ctx, x); err != nil {
 						return err
 					}
@@ -774,13 +777,58 @@ func (r *runtime) recover(ctx context.Context, l LeaseRow) error {
 				if row == nil {
 					return false
 				}
-				in, err := wasmcore.Inspect(row.State)
-				return err == nil && slices.Contains(in.Dispatched, l.Act) && !slices.Contains(in.Intents, l.Act)
+				in, err := r.inspectRun(row)
+				return err == nil && slices.Contains(in.Waiting, l.Act)
 			})
 			return err
 		}
 	}
 	return r.unknownOutcome(ctx, l)
+}
+
+// inspectRun inspects row with what its plan tells (wasmcore.InspectRun).
+// A step without its intent never acted only if it was real when its
+// attempt started: the plan here tells that only if it is the one the run
+// goes on under (same hash). A plan changed since (an action declared real
+// now, issue #192 review) or not here tells nothing: no step of it is known
+// to have never acted. Only the SDK's plans adopt a changed plan, and of
+// those only a call's has steps, one: an event applied under the new plan
+// either settles its attempt out or was its intent.
+func (r *runtime) inspectRun(row *RunRow) (wasmcore.Inspection, error) {
+	plan, ok := r.plan(row.Plan)
+	if !ok || plan.Hash != row.Hash {
+		return wasmcore.Inspect(row.State)
+	}
+	r.coreMu.RLock()
+	defer r.coreMu.RUnlock()
+	return r.core.InspectRun(plan.Plan, row.State)
+}
+
+func isOutcome(e wasmcore.Event) bool {
+	return e.Kind == "step_ok" || e.Kind == "step_err" || e.Kind == "step_wait"
+}
+
+// endedLeases: of the steps acts whose outcomes came, those whose leases
+// end. An outcome the core applied ends its attempt's lease; a stale one
+// (ignored) ends it only if no attempt of its step is out in state. A
+// step's lease is written with its dispatch, in the same transaction as the
+// state, so one of a step with an attempt out is that attempt's.
+func endedLeases(acts []uint32, applied map[uint32]bool, state []byte) ([]uint32, error) {
+	var out []uint32
+	var in *wasmcore.Inspection
+	for _, a := range acts {
+		if !applied[a] && in == nil {
+			i, err := wasmcore.Inspect(state)
+			if err != nil {
+				return nil, err
+			}
+			in = &i
+		}
+		if applied[a] || !slices.Contains(in.Dispatched, a) {
+			out = append(out, a)
+		}
+	}
+	return out, nil
 }
 
 func (r *runtime) unknownOutcome(ctx context.Context, l LeaseRow) error {
@@ -1060,10 +1108,12 @@ func (r *runtime) processIf(ctx context.Context, runID string, events []wasmcore
 	err := r.store.WithRun(ctx, runID, func(row *RunRow) (*Changes, error) {
 		existing, settled, commands, newRow = false, false, nil, nil
 		withIntent = map[string]bool{}
-		// A step's outcome ends its lease, applied or not (a stale one).
+		// A step's outcome ends its lease; a stale one only if no attempt
+		// of its step is out now, as the lease then is a newer attempt's
+		// (issue #192 review).
 		var endLeases []uint32
 		for _, e := range events {
-			if e.Kind == "step_ok" || e.Kind == "step_err" || e.Kind == "step_wait" {
+			if isOutcome(e) {
 				endLeases = append(endLeases, e.Act)
 			}
 		}
@@ -1100,6 +1150,7 @@ func (r *runtime) processIf(ctx context.Context, runID string, events []wasmcore
 		}
 		var recorded []json.RawMessage
 		var applyErr error
+		appliedOutcome := map[uint32]bool{}
 		var apply func(ev wasmcore.Event)
 		apply = func(ev wasmcore.Event) {
 			if applyErr != nil {
@@ -1119,6 +1170,9 @@ func (r *runtime) processIf(ctx context.Context, runID string, events []wasmcore
 			}
 			if res.Ignored {
 				return
+			}
+			if isOutcome(ev) {
+				appliedOutcome[ev.Act] = true
 			}
 			state = s
 			recorded = append(recorded, evJSON)
@@ -1146,6 +1200,10 @@ func (r *runtime) processIf(ctx context.Context, runID string, events []wasmcore
 		}
 		if applyErr != nil {
 			return nil, applyErr
+		}
+		endLeases, err := endedLeases(endLeases, appliedOutcome, state)
+		if err != nil {
+			return nil, err
 		}
 		if len(recorded) == 0 {
 			return &Changes{EndLeases: endLeases}, nil
