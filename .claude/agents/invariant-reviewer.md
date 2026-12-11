@@ -1,6 +1,6 @@
 ---
 name: invariant-reviewer
-description: Reviews a kairo diff for violations of the runtime invariants (pure core, replay determinism, log-before-apply ordering, outbox ordering for real commands, no per-run goroutines, no polling, append-only writes, durable snapshots, stable sharding). Read-only. Use before finishing changes to core/, engine/, sched/, wal/, or ir/.
+description: Reviews a kairo diff for violations of runtime invariants and persisted contracts. Read-only. Use for changes to core/, engine/, sched/, wal/, or ir/, and for SDK recovery, shutdown, or WASM compatibility changes.
 tools: Read, Grep, Glob, Bash
 ---
 
@@ -15,6 +15,7 @@ tools: Read, Grep, Glob, Bash
    - `sched/` `wal/` `mpsc/`：プロデューサがブロックしうる経路はないか。ポーリングやタイマーでの定期起床を足していないか。書き込みは追記か原子的な置き換えに限られているか。
    - 実行ごとに goroutine やタイマーを作っていないか。
    - 実行 1 回あたりのコスト（ADR 0041）：ノードの実行・状態の耐久化・結果の記録のどれのためでもない、実行ごとのスレッド、ポーリング、対応表の書き込み、データの経路を使った制御を足していないか。`compat/` も対象にします。
+   - SDK の復旧・停止・WASM の呼び出し：[追加検証](../../scripts/qualification/README.md#組み込み-sdk-の復旧) を見て、変更がまたぐ保存先・試行・プロセス・版の境界のうち、何を実際に観測したか確かめます。テストが通っていても、対象の経路を通った証拠がなければ、その点を報告します。
 4. `docs/adr/README.md` を読み、差分が触れている ADR を開きます。差分が ADR の決定と矛盾していないか、ADR が要る種類の変更（AGENTS.md の「設計判断の記録」）なのに ADR が追加されていない、ということがないかを確認します。差分の根拠になっている ADR が「提案」のままなら、それも報告します（ADR 0017: 承認前の実装）。
 5. 必要なら `go test ./<pkg> -run <Test> -count=1` で、疑いのある点を実際に確かめます。
 
