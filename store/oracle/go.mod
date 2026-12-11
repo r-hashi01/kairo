@@ -2,11 +2,11 @@ module github.com/r-hashi01/kairo/store/oracle
 
 go 1.27.5
 
-require github.com/r-hashi01/kairo/store/sqlstore v0.6.0
+require github.com/r-hashi01/kairo/store/sqlstore v0.6.1
 
 require (
 	github.com/sijms/go-ora/v2 v2.9.0
-	github.com/r-hashi01/kairo v0.6.0 // indirect
+	github.com/r-hashi01/kairo v0.6.1 // indirect
 )
 
 replace (

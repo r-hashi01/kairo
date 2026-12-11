@@ -3,12 +3,12 @@ module github.com/r-hashi01/kairo/store/kairod
 go 1.27.5
 
 require (
-	github.com/r-hashi01/kairo v0.6.0
-	github.com/r-hashi01/kairo/store/mysql v0.6.0
-	github.com/r-hashi01/kairo/store/oracle v0.6.0
-	github.com/r-hashi01/kairo/store/postgres v0.6.0
-	github.com/r-hashi01/kairo/store/sqlite v0.6.0
-	github.com/r-hashi01/kairo/store/sqlstore v0.6.0
+	github.com/r-hashi01/kairo v0.6.1
+	github.com/r-hashi01/kairo/store/mysql v0.6.1
+	github.com/r-hashi01/kairo/store/oracle v0.6.1
+	github.com/r-hashi01/kairo/store/postgres v0.6.1
+	github.com/r-hashi01/kairo/store/sqlite v0.6.1
+	github.com/r-hashi01/kairo/store/sqlstore v0.6.1
 )
 
 require (
