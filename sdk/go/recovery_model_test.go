@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -46,9 +47,9 @@ import (
 //	LeaseOfAttemptOut   the attempt out in the core has its lease, of its
 //	                    step and attempt, the row its dispatch wrote; no other
 //	                    step lease is left (#192)
-//	ResumeOnlyFromRoot  held is recovered or delivered in p2 only after
-//	                    Parent's guard said go (a replay from the root reached
-//	                    Child) (#193)
+//	ResumeOnlyFromRoot  held is recovered or delivered in p2 only after a
+//	                    replay from the root reached Child: Child, entered
+//	                    inside Parent's call, inside root's (#193)
 
 // sweepGate holds a sweep at the store once it read expired leases.
 type sweepGate struct {
@@ -123,6 +124,8 @@ type modelWorld struct {
 	gates     map[int32]chan struct{} // p2's handler waits for complete
 	gmu       sync.Mutex
 	before    []LeaseRow // held's step leases before the step
+
+	rootIn, parentIn atomic.Int32 // see open
 }
 
 func newModelWorld(t *testing.T, slow chan struct{}) *modelWorld {
@@ -164,7 +167,17 @@ func (w *modelWorld) open(proc int) *Kairo {
 			return "", tc.Err()
 		}
 	}, MaxAttempts(5), Backoff(time.Millisecond))
-	Workflow(k, "root", func(ctx *Context, in string) (string, error) { return Child[string](ctx, "parent", in) })
+	// A child workflow runs in its parent's call (wait mode): rootIn and
+	// parentIn say a replay is inside root's call to Parent, and inside
+	// Parent's call to Child from there, so Child knows whether the replay
+	// that reached it came from the root.
+	Workflow(k, "root", func(ctx *Context, in string) (string, error) {
+		if proc == 2 {
+			w.rootIn.Add(1)
+			defer w.rootIn.Add(-1)
+		}
+		return Child[string](ctx, "parent", in)
+	})
 	Workflow(k, "parent", func(ctx *Context, in string) (string, error) {
 		ok, err := WaitFor[bool](ctx, fmt.Sprintf("guard-%d", proc))
 		if err != nil {
@@ -173,9 +186,18 @@ func (w *modelWorld) open(proc int) *Kairo {
 		if !ok {
 			return "", errors.New("parent went another way") // never reaches child
 		}
+		if proc == 2 && w.rootIn.Load() > 0 {
+			w.parentIn.Add(1)
+			defer w.parentIn.Add(-1)
+		}
 		return Child[string](ctx, "child", in)
 	})
-	Workflow(k, "child", func(ctx *Context, in string) (string, error) { return Call[string](ctx, "held", in) })
+	Workflow(k, "child", func(ctx *Context, in string) (string, error) {
+		if proc == 2 {
+			w.log.add(fmt.Sprintf("child reached (from the root: %v)", w.parentIn.Load() > 0))
+		}
+		return Call[string](ctx, "held", in)
+	})
 	if err := k.Start(w.ctx); err != nil {
 		w.t.Fatal(err)
 	}
@@ -349,12 +371,14 @@ func (w *modelWorld) check() error {
 			}
 		}
 	}
+	// Held is resumed only after a replay from the root reached Child: not
+	// after the guard's answer alone, nor after Child replayed on its own.
 	for _, e := range w.log.snapshot() {
-		if e == "guard go" {
+		if e == "child reached (from the root: true)" {
 			break
 		}
 		if e == "held recovered" || strings.HasPrefix(e, "held delivered") {
-			return fmt.Errorf("ResumeOnlyFromRoot: %q before Parent's guard said go; in order: %v", e, w.log.snapshot())
+			return fmt.Errorf("ResumeOnlyFromRoot: %q before a replay from the root reached Child; in order: %v", e, w.log.snapshot())
 		}
 	}
 	return nil
@@ -439,19 +463,18 @@ func runModel(t *testing.T, label string, ops [][]any, slow chan struct{}) {
 }
 
 func TestSDKRecoveryQualificationModel(t *testing.T) {
-	traces, err := filepath.Glob(filepath.Join("testdata", "recovery", "sdk-recovery-*.json"))
-	if err != nil || len(traces) == 0 {
-		t.Fatalf("no TLC traces: %v", err)
-	}
-	for _, file := range traces {
+	// The three traces of scripts/qualification/tlc-sdk-recovery.sh: each is
+	// required (the fixed seeds do not find #192's old rule; its trace does).
+	for _, name := range []string{"sdk-recovery-old192.json", "sdk-recovery-old193.json", "sdk-recovery-completes.json"} {
+		file := filepath.Join("testdata", "recovery", name)
 		t.Run(filepath.Base(file), func(t *testing.T) {
 			b, err := os.ReadFile(file)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("the TLC trace %s is required: %v", file, err)
 			}
 			var ops [][]any
-			if err := json.Unmarshal(b, &ops); err != nil {
-				t.Fatal(err)
+			if err := json.Unmarshal(b, &ops); err != nil || len(ops) == 0 {
+				t.Fatalf("the TLC trace %s: %d operations, %v", file, len(ops), err)
 			}
 			runModel(t, "trace "+filepath.Base(file), ops, slowTickets(t, childDelay(t)))
 		})
