@@ -57,7 +57,7 @@ type genWorld struct {
 	closedB bool
 	// run1: the generations of run 1's tree (its workflow's and its call's)
 	run1 map[string]bool
-	in      json.RawMessage
+	in   json.RawMessage
 	// the model's state, for what is enabled
 	wGen, wStatus  string // "", "1", "2"
 	handlerA, upB  bool
