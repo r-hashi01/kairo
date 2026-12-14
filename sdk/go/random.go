@@ -38,6 +38,16 @@ func (s *randomSource) id() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
+// generation returns a run's generation (ADR 0097): 128 random bits, in
+// hex.
+func (s *randomSource) generation() (string, error) {
+	var b [16]byte
+	if err := s.read(b[:]); err != nil {
+		return "", fmt.Errorf("kairo: generating a run's generation: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
 // token returns a drive lease's cryptographically random token (never 0:
 // no lease). The int32 shape is shared with the Python and TypeScript SDKs.
 func (s *randomSource) token() (int32, error) {

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"slices"
 	"sort"
@@ -69,6 +70,7 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 		"UnreachedChildIsNotDriven":          testUnreachedChildIsNotDriven,
 		"Progress":                           testProgress,
 		"StoreTree":                          testStoreTree,
+		"EarlierRunsLateOutcome":             testEarlierRunsLateOutcome,
 	} {
 		t.Run(name, func(t *testing.T) { test(t, fresh(t)) })
 	}
@@ -1256,11 +1258,11 @@ func (d *deadStore) HandOver(ctx context.Context, l kairo.LeaseRow) error {
 	return d.Store.HandOver(ctx, l)
 }
 
-func (d *deadStore) EndDrive(ctx context.Context, run, owner string, token int32, now int64, resume bool) error {
+func (d *deadStore) EndDrive(ctx context.Context, l kairo.LeaseRow, now int64, resume bool) error {
 	if d.dead.Load() {
 		return errDead
 	}
-	return d.Store.EndDrive(ctx, run, owner, token, now, resume)
+	return d.Store.EndDrive(ctx, l, now, resume)
 }
 
 // A resident process that stops without closing: another one takes its
@@ -3090,5 +3092,99 @@ func testDrainKeepsTheOutcome(t *testing.T, open Opener) {
 	// Each step once for each workflow: none run again, none to review.
 	if runs.get("pay") != 2 || runs.get("mail") != 2 {
 		t.Fatalf("pay %d, mail %d", runs.get("pay"), runs.get("mail"))
+	}
+}
+
+// messages keeps the messages logged, for a test to see what the runtime
+// reported.
+type messages struct {
+	mu   sync.Mutex
+	seen []string
+}
+
+func (m *messages) Enabled(context.Context, slog.Level) bool { return true }
+func (m *messages) Handle(_ context.Context, r slog.Record) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seen = append(m.seen, r.Message)
+	return nil
+}
+func (m *messages) WithAttrs([]slog.Attr) slog.Handler { return m }
+func (m *messages) WithGroup(string) slog.Handler      { return m }
+
+func (m *messages) has(part string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.ContainsFunc(m.seen, func(s string) bool { return strings.Contains(s, part) })
+}
+
+// An id used again after its earlier run's tree was removed (ADR 0054) is
+// another run: the earlier run's handler, returning late in the process
+// that ran it, does not settle the new run's call; it is reported, and the
+// new run goes on (ADR 0097).
+func testEarlierRunsLateOutcome(t *testing.T, open Opener) {
+	var skew atomic.Int64
+	now := func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	var calls atomic.Int32
+	old, next := make(chan string), make(chan string)
+	logged := &messages{}
+	process := func(owner string, logger *slog.Logger) *kairo.Kairo {
+		k, err := kairo.Open(context.Background(), kairo.Options{Store: open(), Owner: owner, KeepFinished: time.Hour, Logger: logger, Now: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		kairo.Action(k, "held", kairo.Unprotected, func(_ *kairo.TaskContext, in string) (string, error) {
+			if calls.Add(1) == 1 {
+				return <-old, nil // ignores the cancellation of its run
+			}
+			return <-next, nil
+		})
+		kairo.Workflow(k, "w", func(ctx *kairo.Context, in string) (string, error) { return kairo.Call[string](ctx, "held", in) })
+		if err := k.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	// k1 runs the earlier run's step; k2 (another process on the data)
+	// removes its tree and runs the new one.
+	k1 := process("k1", slog.New(logged))
+	defer func() {
+		select {
+		case old <- "":
+		default:
+		}
+		k1.Close()
+	}()
+	k2 := process("k2", nil)
+	defer k2.Close()
+	const id = "reused-id"
+	ctx := context.Background()
+	if _, err := k1.Submit(ctx, "w", "x", kairo.WithID(id)); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, func() bool { return calls.Load() == 1 })
+	if err := k2.Cancel(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	skew.Store(int64(2 * time.Hour))
+	if _, _, err := k2.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k2.Get(ctx, id); !errors.Is(err, kairo.ErrUnknownRun) {
+		t.Fatalf("the earlier run is still there: %v", err)
+	}
+	if _, err := k2.Submit(ctx, "w", "x", kairo.WithID(id)); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, func() bool { return calls.Load() == 2 })
+	old <- "old"
+	waitUntil(t, func() bool { return logged.has("earlier run") })
+	kids, err := k2.Children(ctx, id)
+	if err != nil || len(kids) != 1 || kids[0].Status != "running" {
+		t.Fatalf("the new run's call after the earlier run's outcome: %+v, %v", kids, err)
+	}
+	next <- "new"
+	if out, err := kairo.Await[string](ctx, k2, id); err != nil || out != "new" {
+		t.Fatalf("the new run: %q, %v", out, err)
 	}
 }

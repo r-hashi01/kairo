@@ -431,11 +431,24 @@ class EmbeddedBackend:
     async def list(self, **opts: Any) -> list[dict[str, Any]]:
         return await self.runtime.list(**opts)
 
-    async def finish(self, run_id: str, payload: Any) -> None:
-        await self.runtime.signal(run_id, "done", payload)
+    async def finish(self, run_id: str, payload: Any, *, generation: str = "") -> None:
+        """Finishes workflow run_id; with generation, the run of it a drive
+        drives only (ADR 0097)."""
+        if generation:
+            await self.runtime.signal_gen(run_id, generation, "done", payload)
+        else:
+            await self.runtime.signal(run_id, "done", payload)
 
-    async def cancel(self, run_id: str) -> None:
-        await self.runtime.cancel(run_id)
+    async def cancel(self, run_id: str, *, generation: str = "", parent_generation: str = "") -> None:
+        """Cancels run run_id; with generation, the run of it of that
+        generation only; with parent_generation, only if it is a child of the
+        parent run of that generation (ADR 0097)."""
+        if parent_generation:
+            await self.runtime.cancel_child(run_id, parent_generation)
+        elif generation:
+            await self.runtime.cancel_gen(run_id, generation)
+        else:
+            await self.runtime.cancel(run_id)
 
     async def resolve(self, run_id: str, output: Any, error: str | None = None) -> None:
         """Settles a step stopped for review, or a real attempt out that cannot
@@ -457,5 +470,5 @@ class EmbeddedBackend:
     async def next_wake(self) -> int | None:
         return await self.runtime.next_wake()
 
-    async def complete(self, run_id: str, act: int, attempt: int, res: Result) -> None:
-        await self.runtime.complete(run_id, act, attempt, res)
+    async def complete(self, run_id: str, act: int, attempt: int, res: Result, generation: str = "") -> None:
+        await self.runtime.complete(run_id, act, attempt, res, generation)

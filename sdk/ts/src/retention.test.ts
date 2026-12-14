@@ -11,7 +11,7 @@ import { after, before, describe, test } from 'node:test';
 
 import { EmbeddedBackend } from './backend.ts';
 import { Embedded, keepFinished } from './embedded.ts';
-import { ParentUnavailableError, SQLiteStore } from './store.ts';
+import { ParentUnavailableError, SQLiteStore, StaleRunError } from './store.ts';
 import { Kairo } from './workflow.ts';
 
 const repo = resolve(import.meta.dirname, '../../..');
@@ -230,8 +230,8 @@ describe('removing finished runs (ADR 0054)', { skip: !hasGo }, () => {
 		skew = HOUR + 1000;
 		await rt.tick();
 		assert.deepEqual(await rows(path, 'u-1'), { run: 0, event: 0, timer: 0, lease: 0 });
-		// An outcome that comes for a removed run does nothing.
-		await rt.complete('u-1/waits/step', 1, 1, { output: 'late' });
+		// An outcome that comes for a removed run does nothing (ADR 0097: it is for no run known).
+		await assert.rejects(rt.complete('u-1/waits/step', 1, 1, { output: 'late' }), StaleRunError);
 		assert.equal((await rows(path, 'u-1')).run, 0);
 		await rt.close();
 	});

@@ -18,10 +18,10 @@ import { fileURLToPath } from 'node:url';
 import { Core, type Compiled, type CoreCommand, type CoreEvent, type Inspection } from './core.ts';
 import { KairoError, type NodeSpec, type RunInfo } from './client.ts';
 import type { Result, Task } from './protocol.ts';
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 
 import { consoleLogger, observe, stepStatus, type Logger, type Observation, type Observer } from './observe.ts';
-import { isWorkflowRetry, retryingStore, type LeaseRow, type ListFilter, type RunRow, type SharedRateRequest, type SharedRateSettlement, type Store, type TimerRow } from './store.ts';
+import { isWorkflowRetry, retryingStore, StaleRunError, type LeaseRow, type ListFilter, type RunRow, type SharedRateRequest, type SharedRateSettlement, type Store, type TimerRow } from './store.ts';
 import type { Liveness } from './liveness.ts';
 import type { TaskContext } from './worker.ts';
 
@@ -290,38 +290,71 @@ export class Embedded {
 	 * Starts a run of plan, or finds it: a run id is an idempotency key, and
 	 * a run that exists (running or finished) is not started again. parent:
 	 * the run that makes this one, which it is kept and removed with (ADR 0054).
+	 * generation: that of the run made or found (ADR 0097; "" for one made
+	 * before generations).
 	 */
-	async run(plan: string, input: unknown, opts: RunStart): Promise<{ run_id: string; existing: boolean }> {
+	async run(plan: string, input: unknown, opts: RunStart): Promise<{ run_id: string; existing: boolean; generation: string }> {
 		const p = this.plan(plan);
 		if (!p) throw new KairoError(404, `no plan ${plan}`);
 		const at = this.now();
 		const ev: CoreEvent = { kind: 'start', at, data: input ?? null, ...(opts.vars ? { vars: opts.vars } : {}) };
 		const then = (opts.then ?? []).map((e) => ({ ...e, at }) as CoreEvent);
 		try {
-			const existing = await this.process(opts.runId, [ev, ...then], { ...opts, plan: p, at });
-			return { run_id: opts.runId, existing };
+			const r = await this.processReported(opts.runId, ANY_RUN, [ev, ...then], { ...opts, plan: p, at });
+			return { run_id: opts.runId, existing: r.existing, generation: r.generation };
 		} catch (e) {
 			// Two processes starting one id at once: the one that lost finds it.
-			if (await this.store.get(opts.runId).catch(() => undefined)) return { run_id: opts.runId, existing: true };
+			// Not for an earlier run of the id: the row found is another's.
+			if (e instanceof StaleRunError) throw e;
+			const row = await this.store.get(opts.runId).catch(() => undefined);
+			if (row) return { run_id: opts.runId, existing: true, generation: row.generation ?? '' };
 			throw e;
 		}
 	}
 
-	/** Claims workflow run's drive lease with token for this process (ADR 0059): whether no other process holds it. */
-	claimDrive(run: string, token: number): Promise<boolean> {
+	/**
+	 * Claims workflow run's drive lease with token for this process (ADR
+	 * 0059): whether no other process holds it. Only for the run of
+	 * generation gen (ADR 0097).
+	 */
+	claimDrive(run: string, token: number, gen: string): Promise<boolean> {
 		const now = this.now();
-		return this.store.claimDrive({ run, act: 0, attempt: token, owner: this.owner, until: now + this.leaseMs }, now);
+		return this.store.claimDrive({ run, act: 0, attempt: token, owner: this.owner, until: now + this.leaseMs, generation: gen }, now);
 	}
 
-	/** Ends a drive lease (this process's, unless owner is given): removed, or (resume) left expired. */
-	endDrive(run: string, token: number, resume: boolean, owner = this.owner): Promise<void> {
-		return this.store.endDrive(run, owner, token, this.now(), resume);
+	/**
+	 * Ends the drive lease of the run of generation gen (this process's,
+	 * unless owner is given): removed, or (resume) left expired.
+	 */
+	endDrive(run: string, token: number, gen: string, resume: boolean, owner = this.owner): Promise<void> {
+		return this.store.endDrive({ run, act: 0, attempt: token, owner, until: 0, generation: gen }, this.now(), resume);
 	}
 
-	/** Leaves a drive ownerless until its ordinary lease expiry (ADR 0063). */
-	retryDrive(run: string, token: number): { at: number; done: Promise<void> } {
+	/** Leaves a drive of the run of generation gen ownerless until its ordinary lease expiry (ADR 0063). */
+	retryDrive(run: string, token: number, gen: string): { at: number; done: Promise<void> } {
 		const at = this.now() + this.leaseMs;
-		return { at, done: this.store.handOver({ run, act: 0, attempt: token, owner: '', until: at }) };
+		return { at, done: this.store.handOver({ run, act: 0, attempt: token, owner: '', until: at, generation: gen }) };
+	}
+
+	/**
+	 * The generation of run runId ("" if there is no such run), giving one
+	 * first to a run made before generations (ADR 0097), with its leases
+	 * and timers.
+	 */
+	ensureGeneration(runId: string): Promise<string> {
+		return this.store.withRun(runId, (row) => {
+			if (!row) return { events: [], result: '' };
+			if (row.generation) return { events: [], result: row.generation };
+			const gen = newGeneration();
+			return { events: [], row: adopted(row, gen), adoptGeneration: true, generation: gen, result: gen };
+		});
+	}
+
+	/** The generation of the run of runId now ("": none), given one first if it was made before generations (ADR 0097). */
+	async currentGeneration(runId: string): Promise<string> {
+		const row = await this.store.get(runId);
+		if (!row) return '';
+		return row.generation || this.ensureGeneration(runId);
 	}
 
 	/** Counts a workflow driven here (its lease renewed) while it is. */
@@ -350,16 +383,46 @@ export class Embedded {
 		return (await this.store.children(runId)).map(info);
 	}
 
-	reach(runId: string, on: boolean): void {
-		const n = this.reached.get(runId) ?? 0;
-		if (on) this.reached.set(runId, n + 1);
-		else if (n <= 1) this.reached.delete(runId);
-		else this.reached.set(runId, n - 1);
+	/**
+	 * Marks (on) or unmarks the reach of child run runId by a replay of the
+	 * parent run of generation parentGen (ADR 0062, 0097): a replay of an
+	 * earlier run of the parent's id does not reach the child made under the
+	 * parent run now.
+	 */
+	reach(runId: string, parentGen: string, on: boolean): void {
+		const key = reachKey(runId, parentGen);
+		const n = this.reached.get(key) ?? 0;
+		if (on) this.reached.set(key, n + 1);
+		else if (n <= 1) this.reached.delete(key);
+		else this.reached.set(key, n - 1);
 	}
 
-	/** Processes this child's recovery work after its parent replay reaches it. */
-	async resumeReached(runId: string): Promise<void> {
-		const pending = await this.store.recoverable(runId, this.now());
+	/** Whether a replay of the parent run of generation parentGen reached child run runId. */
+	private reachedBy(runId: string, parentGen: string): boolean {
+		return this.reached.has(reachKey(runId, parentGen));
+	}
+
+	/**
+	 * Processes this child's recovery work after its parent replay reaches
+	 * it. parentGen is the generation of the parent run whose replay reached
+	 * it, and gen the child run's (ADR 0097): a run of the id made under
+	 * another parent run is not resumed, and only what is of the child run
+	 * checked is (one made again after the check is another, which this
+	 * replay did not reach). parentGen "": not checked (the run was made just
+	 * now, under that run); gen "": read with the check.
+	 */
+	async resumeReached(runId: string, parentGen = '', gen = ''): Promise<void> {
+		if (!gen || parentGen) {
+			const row = await this.store.get(runId);
+			if (!row) return;
+			if (parentGen && (row.parentGeneration ?? '') !== parentGen)
+				throw new StaleRunError(`kairo: the work is for an earlier run of the same id: ${runId} is not a child of this run of ${row.parent}`);
+			if (gen && (row.generation ?? '') !== gen) throw new StaleRunError(`kairo: the work is for an earlier run of the same id: ${runId}`);
+			// Made before generations: given one first.
+			gen = row.generation || (await this.ensureGeneration(runId));
+		}
+		const all = await this.store.recoverable(runId, this.now());
+		const pending = { leases: all.leases.filter((l) => l.generation === gen), timers: all.timers.filter((t) => t.generation === gen) };
 		for (const l of pending.leases) {
 			try {
 				await this.recover(l);
@@ -375,9 +438,7 @@ export class Embedded {
 				await this.fire(t);
 			} catch (e) {
 				this.recordStuck(runId, e);
-				const later = { ...t, at: this.now() + this.leaseMs };
-				await this.store.withRun(runId, (row) => ({ events: [], setTimers: row ? [later] : [], result: undefined }))
-					.catch((putOff) => this.logger.warn('kairo: putting off a timer', { run: runId, err: putOff }));
+				await this.putOff(t);
 				throw e;
 			}
 		}
@@ -446,11 +507,32 @@ export class Embedded {
 	async signalApplied(runId: string, name: string, payload: unknown = null, meta?: unknown): Promise<boolean> {
 		const ev: CoreEvent = { kind: 'signal', at: this.now(), name, data: payload };
 		if (meta !== undefined) ev.meta = meta;
-		return (await this.processReported(runId, [ev])).applied;
+		return (await this.processReported(runId, ANY_RUN, [ev])).applied;
+	}
+
+	/** Applies signal name to the run of runId of generation gen (ADR 0097; "": whichever run has the id). */
+	async signalGen(runId: string, gen: string, name: string, payload: unknown = null): Promise<void> {
+		await this.processReported(runId, orAny(gen), [{ kind: 'signal', at: this.now(), name, data: payload }]);
 	}
 
 	async cancel(runId: string): Promise<void> {
-		await this.process(runId, [{ kind: 'cancel', at: this.now(), error: 'cancelled' }]);
+		await this.cancelGen(runId, '');
+	}
+
+	/** Cancels the run of runId of generation gen (ADR 0097; "": whichever run has the id). */
+	async cancelGen(runId: string, gen: string): Promise<void> {
+		await this.process(runId, orAny(gen), [{ kind: 'cancel', at: this.now(), error: 'cancelled' }]);
+	}
+
+	/**
+	 * Cancels run runId if it is a child of the parent run of generation
+	 * parentGen (ADR 0097): one made for an earlier run of the parent's id
+	 * is not this parent's. parentGen "": any.
+	 */
+	async cancelChild(runId: string, parentGen: string): Promise<void> {
+		if (!parentGen) return this.cancel(runId);
+		await this.processReported(runId, ANY_RUN, [{ kind: 'cancel', at: this.now(), error: 'cancelled' }], undefined, [],
+			(row) => !!row && (row.parentGeneration ?? '') === parentGen);
 	}
 
 	/**
@@ -479,7 +561,7 @@ export class Embedded {
 			...(out ? { unknown: true } : {}),
 			...(error !== undefined ? { error } : { data: output ?? null }),
 		};
-		await this.process(runId, [ev]);
+		await this.process(runId, orAny(row.generation), [ev]);
 	}
 
 	/**
@@ -494,7 +576,10 @@ export class Embedded {
 	async tick(): Promise<void> {
 		await this.checkOwners().catch((e) => this.logger.warn('kairo: checking owners', { err: e }));
 		this.lastSweep = this.now();
-		for (const l of await this.store.expiredLeases(this.now(), 1000)) {
+		let leases = await this.store.expiredLeases(this.now(), 1000);
+		// Of runs made before generations: given theirs first, and read again (ADR 0097).
+		if (await this.adoptRuns(leases.filter((l) => !l.generation).map((l) => l.run))) leases = await this.store.expiredLeases(this.now(), 1000);
+		for (const l of leases) {
 			if (this.closed) return;
 			// A workflow's driver stopped (ADR 0059).
 			const p = l.act === 0
@@ -503,13 +588,11 @@ export class Embedded {
 			if (await this.stuck(l.run, p))
 				await this.store.handOver({ ...l, owner: '', until: this.now() + this.leaseMs }).catch((e) => this.logger.warn('kairo: putting off a lease', { run: l.run, err: e }));
 		}
-		for (const t of await this.store.dueTimers(this.now(), 1000)) {
+		let timers = await this.store.dueTimers(this.now(), 1000);
+		if (await this.adoptRuns(timers.filter((t) => !t.generation).map((t) => t.run))) timers = await this.store.dueTimers(this.now(), 1000);
+		for (const t of timers) {
 			if (this.closed) return;
-			if (!(await this.stuck(t.run, this.fire(t)))) continue;
-			const later: TimerRow = { ...t, at: this.now() + this.leaseMs };
-			await this.store
-				.withRun(t.run, (row) => (row ? { events: [], setTimers: [later], result: undefined } : { events: [], result: undefined }))
-				.catch((e) => this.logger.warn('kairo: putting off a timer', { run: t.run, err: e }));
+			if (await this.stuck(t.run, this.fire(t))) await this.putOff(t);
 		}
 		// Finished trees past the time they are kept (ADR 0054).
 		if (Number.isFinite(this.keepMs)) await this.store.removeFinished(this.now() - this.keepMs, REMOVE_PER_TICK);
@@ -517,8 +600,37 @@ export class Embedded {
 	}
 
 	/**
+	 * Gives runs made before generations theirs, with their leases and
+	 * timers (ADR 0097); whether some were, so what was read of them is to be
+	 * read again (it now carries the generation).
+	 */
+	private async adoptRuns(runs: string[]): Promise<boolean> {
+		const seen = new Set(runs);
+		for (const id of seen) await this.ensureGeneration(id);
+		return seen.size > 0;
+	}
+
+	/**
+	 * Arms due timer t a lease period later: a run that cannot go on does
+	 * not stay first of what each tick takes up. A timer of an earlier run of
+	 * the id (ADR 0097) is removed instead.
+	 */
+	private async putOff(t: TimerRow): Promise<void> {
+		const gen = t.generation ?? '';
+		const later: TimerRow = { ...t, at: this.now() + this.leaseMs };
+		await this.store
+			.withRun(t.run, (row) => {
+				if (!row) return { events: [], result: undefined };
+				if ((row.generation ?? '') !== gen) return { events: [], generation: gen, deleteTimers: [t.timer], result: undefined };
+				return { events: [], generation: gen, setTimers: [later], result: undefined };
+			})
+			.catch((e) => this.logger.warn('kairo: putting off a timer', { run: t.run, err: e }));
+	}
+
+	/**
 	 * Awaits p; logs and observes the run if it could not go on now (but one
-	 * whose plan is another process's): whether it could not.
+	 * whose plan is another process's, and work for an earlier run of the id,
+	 * which is logged where it is found, ADR 0097): whether it could not.
 	 */
 	private async stuck(runId: string, p: Promise<unknown> | undefined): Promise<boolean> {
 		try {
@@ -526,6 +638,7 @@ export class Embedded {
 			return false;
 		} catch (e) {
 			if (e instanceof ParentNotReached) return false;
+			if (e instanceof StaleRunError) return true;
 			try {
 				skipUnknownPlan(e);
 				return false;
@@ -569,7 +682,7 @@ export class Embedded {
 				// Still never acted: another recovery (this process's replay, or
 				// another process) may have dispatched it again meanwhile, its
 				// intent recorded; that one is not recovered twice.
-				return this.advance(l.run, async () => (await this.processReported(l.run, [{ kind: 'recover', at: this.now() }], undefined, [], (r) => {
+				return this.advance(l.run, async () => (await this.processReported(l.run, l.generation ?? '', [{ kind: 'recover', at: this.now() }], undefined, [], (r) => {
 					if (!r) return false;
 					return !!this.inspectRun(r).waiting?.includes(l.act);
 				})).existing);
@@ -604,24 +717,36 @@ export class Embedded {
 	}
 
 	private unknownOutcome(l: LeaseRow): Promise<boolean> {
-		return this.advance(l.run, () => this.process(l.run, [{ kind: 'step_err', at: this.now(), act: l.act, attempt: l.attempt, unknown: true, retryable: true,
+		return this.advance(l.run, () => this.process(l.run, l.generation ?? '', [{ kind: 'step_err', at: this.now(), act: l.act, attempt: l.attempt, unknown: true, retryable: true,
 			error: 'the process running the step stopped', error_type: 'process_lost' }]));
 	}
 
+	/**
+	 * Applies apply to run runId if it may go on: one with a parent only once
+	 * a replay of the parent run it was made under reached it (ADR 0062,
+	 * 0097). One whose parent (or a run above it) is gone, finished, or made
+	 * again since is cancelled instead.
+	 */
 	private async advance<T>(runId: string, apply: () => Promise<T>): Promise<T | false> {
 		const row = await this.store.get(runId);
 		if (!row?.parent) return apply();
 		let root = row.parent;
+		let parentGen = row.parentGeneration ?? ''; // of the parent run each one was made under
 		for (let parent: string | null = row.parent; parent; ) {
 			const p = await this.store.get(parent);
-			if (!p || DONE.has(p.status)) {
-				await this.cancel(runId);
+			// Gone, finished, or made again since (ADR 0097): the run each one
+			// was made under is gone.
+			if (!p || DONE.has(p.status) || (parentGen && p.generation && p.generation !== parentGen)) {
+				await this.cancelGen(runId, row.generation ?? '');
 				return false;
 			}
 			root = parent;
 			parent = p.parent;
+			parentGen = p.parentGeneration ?? '';
 		}
-		if (!this.reached.has(runId)) {
+		// Reached by a replay of the parent run it was made under, not of an
+		// earlier run of the parent's id (ADR 0097).
+		if (!this.reachedBy(runId, row.parentGeneration ?? '')) {
 			this.wakeTree?.(row.parent, root);
 			throw new ParentNotReached('the parent replay has not reached this child');
 		}
@@ -694,9 +819,14 @@ export class Embedded {
 	 * Applies events to run id in one transaction, then carries out the
 	 * commands. With start, a new run of that plan (or the existing one: the
 	 * answer says which).
+	 *
+	 * gen is the generation of the run the events are for (ADR 0097): they
+	 * apply to that run only, checked in the same transaction; ANY_RUN for
+	 * whichever run has the id; "" (work that carries none) for no run.
+	 * Work for another run changes nothing of it, and throws StaleRunError.
 	 */
-	private async process(runId: string, events: CoreEvent[], start?: RunStart & { plan: Compiled; at: number }, sharedRates: SharedRateSettlement[] = []): Promise<boolean> {
-		return (await this.processReported(runId, events, start, sharedRates)).existing;
+	private async process(runId: string, gen: string, events: CoreEvent[], start?: RunStart & { plan: Compiled; at: number }, sharedRates: SharedRateSettlement[] = []): Promise<boolean> {
+		return (await this.processReported(runId, gen, events, start, sharedRates)).existing;
 	}
 
 	/**
@@ -706,47 +836,54 @@ export class Embedded {
 	 * wait records it once it passes (recordIntent, ADR 0085). Without it,
 	 * every real step's intent goes with its dispatch.
 	 */
-	admitNow?: (runId: string, c: CoreCommand) => boolean;
+	admitNow?: (runId: string, gen: string, c: CoreCommand) => boolean;
 	/** Gives back what admitNow took for a step that is not carried out. */
-	unadmit?: (runId: string, c: CoreCommand) => void;
+	unadmit?: (runId: string, gen: string, c: CoreCommand) => void;
 
 	/**
 	 * Records the intent of a real step that passed its limits after it was
 	 * dispatched (ADR 0085): whether it was (not if the step is no longer
-	 * that attempt's, cancelled or taken up elsewhere).
+	 * that attempt's, cancelled or taken up elsewhere). gen: the generation
+	 * of the step's run (ADR 0097).
 	 */
-	async recordIntent(runId: string, act: number, attempt: number): Promise<boolean> {
-		return (await this.processReported(runId, [{ kind: 'intent', at: this.now(), act, attempt }])).applied;
+	async recordIntent(runId: string, act: number, attempt: number, gen: string): Promise<boolean> {
+		return (await this.processReported(runId, gen, [{ kind: 'intent', at: this.now(), act, attempt }])).applied;
 	}
 
 	private async processReported(
 		runId: string,
+		gen: string,
 		events: CoreEvent[],
 		start?: RunStart & { plan: Compiled; at: number },
 		sharedRates: SharedRateSettlement[] = [],
 		when?: (row: RunRow | undefined) => boolean,
-	): Promise<{ existing: boolean; applied: boolean }> {
+	): Promise<{ existing: boolean; applied: boolean; generation: string }> {
 		// Steps admitted at once, in any try of the transaction below: given
 		// back unless carried out.
-		const admitted = new Map<string, CoreCommand>();
+		const admitted = new Map<string, { c: CoreCommand; gen: string }>();
 		let out: Awaited<ReturnType<Embedded["transact"]>>;
 		try {
-			out = await this.transact(runId, events, start, sharedRates, admitted, when);
+			out = await this.transact(runId, gen, events, start, sharedRates, admitted, when);
 		} catch (e) {
-			for (const c of admitted.values()) this.unadmit?.(runId, c);
+			for (const a of admitted.values()) this.unadmit?.(runId, a.gen, a.c);
 			throw e;
 		}
-		const carried = new Set(this.closed ? [] : out.commands.filter((c) => c.intent).map((c) => `${c.act}\0${c.attempt}`));
-		for (const [k, c] of admitted) if (!carried.has(k)) this.unadmit?.(runId, c);
-		return this.afterTransaction(runId, out);
+		const carried = new Set(this.closed || out.stale ? [] : out.commands.filter((c) => c.intent).map((c) => `${c.act}\0${c.attempt}`));
+		for (const [k, a] of admitted) if (!carried.has(k)) this.unadmit?.(runId, a.gen, a.c);
+		if (out.stale) {
+			this.logger.warn('kairo: work for an earlier run of the id changed nothing (ADR 0097)', { run: runId });
+			throw new StaleRunError(`kairo: the work is for an earlier run of the same id: ${runId}`);
+		}
+		return { ...this.afterTransaction(runId, out), generation: out.generation };
 	}
 
 	private transact(
 		runId: string,
+		gen: string,
 		events: CoreEvent[],
 		start: (RunStart & { plan: Compiled; at: number }) | undefined,
 		sharedRates: SharedRateSettlement[],
-		admitted: Map<string, CoreCommand>,
+		admitted: Map<string, { c: CoreCommand; gen: string }>,
 		when?: (row: RunRow | undefined) => boolean,
 	) {
 		return this.store.withRun(runId, (row) => {
@@ -754,11 +891,30 @@ export class Embedded {
 			// its step is out now, as the lease then is a newer attempt's (issue
 			// #192 review).
 			const endLeases = events.filter((e) => OUTCOMES.has(e.kind) && e.act !== undefined).map((e) => e.act!);
-			if (row && start) return { events: [], result: { existing: true, applied: false, started: false, settled: false, commands: [] as CoreCommand[], row } };
+			const nothing = { existing: false, applied: false, started: false, settled: false, stale: false, commands: [] as CoreCommand[], row, generation: '' };
+			// The run driven is gone, or made again since: no other is made for it.
+			if (start?.existingGen && (!row || (row.generation ?? '') !== start.existingGen)) return { events: [], result: { ...nothing, stale: true } };
+			if (row && start) return { events: [], result: { ...nothing, existing: true, generation: row.generation ?? '' } };
+			// The run's generation; a run made before them is given one now.
+			let runGen = '';
+			let adopt = false;
+			if (row) {
+				runGen = row.generation ?? '';
+				if (!runGen) [runGen, adopt] = [newGeneration(), true];
+			} else if (start) runGen = newGeneration();
+			const adoption = adopt ? { row: adopted(row!, runGen), adoptGeneration: true } : {};
+			if (!row && !start && gen === ANY_RUN) return { events: [], result: nothing }; // no run of the id
+			if (gen !== ANY_RUN && ((!row && !start) || (row && gen !== runGen))) {
+				// For an earlier run of the id (or for none known): nothing of
+				// this run changes. The leases of its own generation, if any
+				// are left, are that earlier run's, and end. With no run of the
+				// id, leases left without generation are of none, and end too
+				// (a run made since has its own).
+				const ends = gen || !row ? { generation: gen, endLeases } : {};
+				return { events: [], ...ends, ...adoption, result: { ...nothing, stale: true } };
+			}
 			// Applied only if the run is still as it was seen.
-			if (when && !when(row)) return { events: [], result: { existing: !!row, applied: false, started: false, settled: false, commands: [] as CoreCommand[], row } };
-			if (!row && !start)
-				return { events: [], endLeases, result: { existing: false, applied: false, started: false, settled: false, commands: [] as CoreCommand[], row: undefined } };
+			if (when && !when(row)) return { events: [], ...(adopt ? { ...adoption, generation: runGen } : {}), result: { ...nothing, existing: !!row, generation: runGen } };
 			const plan = start ? start.plan : this.plan(row!.plan);
 			if (!plan) throw new KairoError(404, `run ${runId}: plan ${row!.plan} is not registered here`);
 			// Goes on under the current plan, if it may (ADR 0060): next has its hash.
@@ -781,8 +937,8 @@ export class Embedded {
 					// it passes its limits at once; else once it does (ADR 0085).
 					if (c.kind === 'dispatch' && c.effect === 'real') {
 						const k = `${c.act}\0${c.attempt}`;
-						if (!this.admitNow || admitted.has(k) || this.admitNow(runId, c)) {
-							if (this.admitNow) admitted.set(k, c);
+						if (!this.admitNow || admitted.has(k) || this.admitNow(runId, runGen, c)) {
+							if (this.admitNow) admitted.set(k, { c, gen: runGen });
 							c.intent = true;
 							apply({ kind: 'intent', at: ev.at, act: c.act, attempt: c.attempt });
 						}
@@ -791,7 +947,7 @@ export class Embedded {
 			};
 			for (const ev of events) apply(ev);
 			const ended = this.endedLeases(endLeases, appliedOutcome, state);
-			if (recorded.length === 0) return { events: [], endLeases: ended, result: { existing: false, applied: false, started: false, settled: false, commands, row } };
+			if (recorded.length === 0) return { events: [], endLeases: ended, generation: runGen, ...adoption, result: { ...nothing, commands, generation: runGen } };
 			const at = start?.at ?? this.now();
 			const next: RunRow = {
 				id: runId,
@@ -809,39 +965,44 @@ export class Embedded {
 				parent: row ? row.parent : (start?.parent ?? null),
 				workflow: row ? row.workflow : (start?.workflow ?? null),
 				meta: row ? row.meta : start?.meta !== undefined ? JSON.stringify(start.meta) : null,
+				generation: runGen,
+				parentGeneration: row ? (row.parentGeneration ?? '') : (start?.parentGen ?? ''),
 			};
 			const setTimers: TimerRow[] = [];
 			const deleteTimers: number[] = [];
 			const setLeases: LeaseRow[] = [];
 			for (const c of commands) {
-				if (c.kind === 'timer') setTimers.push({ run: runId, timer: c.timer!, act: c.act ?? 0, at: c.at! });
+				if (c.kind === 'timer') setTimers.push({ run: runId, timer: c.timer!, act: c.act ?? 0, at: c.at!, generation: runGen });
 				if (c.kind === 'cancel_timer') deleteTimers.push(c.timer!);
 				// Dispatched to this process: leased to it while it runs.
-				if (c.kind === 'dispatch') setLeases.push({ run: runId, act: c.act!, attempt: c.attempt ?? 0, owner: this.owner, until: at + this.leaseMs });
+				if (c.kind === 'dispatch') setLeases.push({ run: runId, act: c.act!, attempt: c.attempt ?? 0, owner: this.owner, until: at + this.leaseMs, generation: runGen });
 			}
 			const done = DONE.has(res.status);
 			// Driven by this process from its start (ADR 0059).
-			if (!row && start?.drive && !done) setLeases.push({ run: runId, act: 0, attempt: start.drive, owner: this.owner, until: at + this.leaseMs });
+			if (!row && start?.drive && !done) setLeases.push({ run: runId, act: 0, attempt: start.drive, owner: this.owner, until: at + this.leaseMs, generation: runGen });
 			const settled = SETTLED.has(res.status) && res.status !== row?.status;
 			// Its workflow is to be driven on: by this process, or, if it
 			// stops first, by whichever takes the lease up (ADR 0059).
-			if (settled && next.parent && this.leaseParents && !this.reached.has(runId))
-				setLeases.push({ run: next.parent, act: 0, attempt: newToken(), owner: this.owner, until: at + this.leaseMs });
+			if (settled && next.parent && this.leaseParents && !this.reachedBy(runId, next.parentGeneration ?? ''))
+				setLeases.push({ run: next.parent, act: 0, attempt: newToken(), owner: this.owner, until: at + this.leaseMs, generation: next.parentGeneration });
 			return {
 				notify: settled,
 				events: recorded,
 				row: next,
 				...(!row && start?.guardParent && start.parent ? { guardParent: start.parent } : {}),
+				...(!row && start?.parentGen ? { guardParentGeneration: start.parentGen } : {}),
 				...(next.workflow && done ? { guardTreeSettled: true } : {}),
 				setTimers,
 				deleteTimers,
 				clearTimers: done,
 				endLeases: ended,
 				setLeases,
+				generation: runGen,
+				adoptGeneration: adopt,
 				// A retry after an ambiguously successful COMMIT sees the outcome
 				// ignored above, so its shared settlement is not applied twice.
 				sharedRates,
-				result: { existing: false, applied: true, started: !row, settled, commands, row: next },
+				result: { ...nothing, applied: true, started: !row, settled, commands, row: next, generation: runGen },
 			};
 		});
 	}
@@ -850,7 +1011,7 @@ export class Embedded {
 		if (this.closed) return { existing: out.existing, applied: out.applied };
 		const row = out.row;
 		if (out.started && row) this.observe({ kind: 'run.started', runId, ...runAttrs(row) });
-		for (const c of out.commands) this.carryOut(runId, c);
+		for (const c of out.commands) this.carryOut(runId, out.generation, c);
 		// Settled by this transaction (not a run found settled already).
 		if (out.settled && row) {
 			this.observe({ kind: 'run.settled', runId, ...runAttrs(row), status: row.status, ...(row.error ? { error: row.error } : {}) });
@@ -882,17 +1043,22 @@ export class Embedded {
 		return sdkPlan(plan.name) && !strictlyReal(plan) && this.core.inspect(row.state).intent_durable;
 	}
 
-	private carryOut(runId: string, c: CoreCommand): void {
-		const key = `${runId}\0${c.act ?? 0}`;
+	/**
+	 * Carries out command c of the run of runId of generation gen. What
+	 * this process keeps of it is keyed by both: a run of the id made again
+	 * is another (ADR 0097).
+	 */
+	private carryOut(runId: string, gen: string, c: CoreCommand): void {
+		const key = `${runId}\0${gen}\0${c.act ?? 0}`;
 		switch (c.kind) {
 			case 'dispatch':
-				this.background(this.dispatch(runId, c), "kairo: applying a step's outcome", { run: runId });
+				this.background(this.dispatch(runId, gen, c), "kairo: applying a step's outcome", { run: runId });
 				return;
 			case 'timer': {
 				if (this.manualTimers || this.draining) return; // fired by tick only, or by another process
-				const tk = `${runId}\0t${c.timer}`;
+				const tk = `${runId}\0${gen}\0t${c.timer}`;
 				clearTimeout(this.timers.get(tk));
-				const t: TimerRow = { run: runId, timer: c.timer!, act: c.act ?? 0, at: c.at! };
+				const t: TimerRow = { run: runId, timer: c.timer!, act: c.act ?? 0, at: c.at!, generation: gen };
 				this.timers.set(tk, setTimeout(() => {
 					this.timers.delete(tk);
 					if (!this.closed) this.background(this.fire(t), 'kairo: firing a timer', { run: runId });
@@ -900,7 +1066,7 @@ export class Embedded {
 				return;
 			}
 			case 'cancel_timer': {
-				const tk = `${runId}\0t${c.timer}`;
+				const tk = `${runId}\0${gen}\0t${c.timer}`;
 				clearTimeout(this.timers.get(tk));
 				this.timers.delete(tk);
 				return;
@@ -911,14 +1077,15 @@ export class Embedded {
 		}
 	}
 
+	/** Fires timer t, for the run of its generation only (ADR 0097). */
 	private async fire(t: TimerRow): Promise<void> {
-		await this.advance(t.run, () => this.process(t.run, [{ kind: 'timer', at: this.now(), act: t.act, timer: t.timer }])).then(() => {});
+		await this.advance(t.run, () => this.process(t.run, t.generation ?? '', [{ kind: 'timer', at: this.now(), act: t.act, timer: t.timer }])).then(() => {});
 	}
 
-	/** Runs a dispatched step here and applies its outcome. */
-	private async dispatch(runId: string, c: CoreCommand): Promise<void> {
+	/** Runs a dispatched step of the run of runId of generation gen here and applies its outcome. */
+	private async dispatch(runId: string, gen: string, c: CoreCommand): Promise<void> {
 		if (!this.handler) return;
-		const key = `${runId}\0${c.act}`;
+		const key = `${runId}\0${gen}\0${c.act}`;
 		const abort = new AbortController();
 		this.running.set(key, abort);
 		this.renew();
@@ -931,6 +1098,7 @@ export class Embedded {
 			action: c.action ?? '',
 			destination: c.destination ?? c.action ?? '',
 			input: c.input ?? null,
+			generation: gen,
 		} as Task;
 		const step = { runId, action: task.action, stepId: task.step_id, attempt: task.attempt };
 		const finishRunning = () => {
@@ -977,7 +1145,7 @@ export class Embedded {
 			// It runs elsewhere (ADR 0052): its lease goes there, until its
 			// outcome comes (complete) or the lease expires. An outcome that
 			// came first ended the lease; then nothing is handed over.
-			const lease = { run: runId, act: c.act!, attempt: c.attempt ?? 0, owner: res.pending.owner, until: this.now() + res.pending.leaseMs };
+			const lease = { run: runId, act: c.act!, attempt: c.attempt ?? 0, owner: res.pending.owner, until: this.now() + res.pending.leaseMs, generation: gen };
 			await this.store.handOver(lease).catch((e) => this.logger.warn('kairo: handing over a lease', { run: runId, err: e }));
 			finishRunning();
 			return;
@@ -985,9 +1153,11 @@ export class Embedded {
 		const ev = outcome(res, c.act!, c.attempt ?? 0, this.now());
 		for (let delay = 100; !this.closed; delay = Math.min(delay * 2, 5000)) {
 			try {
-				await this.process(runId, [ev], undefined, res.sharedRate ? [res.sharedRate] : []);
+				await this.process(runId, gen, [ev], undefined, res.sharedRate ? [res.sharedRate] : []);
 				break;
 			} catch (e) {
+				// For an earlier run of the id: it changed nothing, and is not tried again (ADR 0097).
+				if (e instanceof StaleRunError) break;
 				if (!isWorkflowRetry(e)) {
 					finishRunning();
 					throw e;
@@ -1004,10 +1174,14 @@ export class Embedded {
 		return this.store.nextWake();
 	}
 
-	/** Applies the outcome of a step that ran elsewhere (ADR 0052). A stale one is ignored. */
-	async complete(runId: string, act: number, attempt: number, res: Result): Promise<void> {
+	/**
+	 * Applies the outcome of a step that ran elsewhere (ADR 0052), to the
+	 * run of generation gen only (ADR 0097; "": to none). One of an attempt
+	 * no longer out is ignored; one for another run throws StaleRunError.
+	 */
+	async complete(runId: string, act: number, attempt: number, res: Result, gen = ''): Promise<void> {
 		this.observe({ kind: 'step.finished', runId, attempt, status: stepStatus(res), ...(res.error ? { error: res.error } : {}) });
-		await this.process(runId, [outcome(res, act, attempt, this.now())]);
+		await this.process(runId, gen, [outcome(res, act, attempt, this.now())]);
 	}
 }
 
@@ -1037,6 +1211,17 @@ export interface RunStart {
 	parent?: string;
 	/** Atomically require parent to be an unfinished workflow when creating this run (ADR 0065). */
 	guardParent?: boolean;
+	/**
+	 * For a run a workflow's drive makes: the generation of the parent run it
+	 * drives. The run is made only under that run (ADR 0097; embedded).
+	 */
+	parentGen?: string;
+	/**
+	 * For a drive of a run of the id: the run of this generation is found,
+	 * and none is made (ADR 0097). Gone, or made again since: StaleRunError,
+	 * checked in the transaction that would make it. Embedded.
+	 */
+	existingGen?: string;
 	/** A workflow run's workflow, and what the application gave it (ADR 0059). Set once. */
 	workflow?: string;
 	meta?: Record<string, unknown>;
@@ -1048,12 +1233,55 @@ export interface RunStart {
 	initialSignal?: { name: string; payload: unknown; signal_id: string; only_if_waiting?: boolean };
 }
 
+/**
+ * Keys a replay's reach of child run runId made under the parent run of
+ * generation parentGen (ADR 0097).
+ */
+function reachKey(runId: string, parentGen: string): string {
+	return `${runId}\0${parentGen}`;
+}
+
 /** A drive lease's token: a nonzero int32 (ADR 0059). */
 export function newToken(): number {
 	for (;;) {
 		const t = randomInt(-0x80000000, 0x80000000);
 		if (t !== 0) return t;
 	}
+}
+
+/**
+ * As the generation work is for: work addressed to whichever run has the
+ * id now (the application's signal, cancel, resolve), not work begun for a
+ * run (ADR 0097).
+ */
+const ANY_RUN = '\0any';
+
+/** gen, or ANY_RUN for a run read without one (made before generations: given one as the work applies). */
+function orAny(gen: string | undefined): string {
+	return gen ? gen : ANY_RUN;
+}
+
+/** A run's generation (ADR 0097): 128 random bits, in hex. */
+function newGeneration(): string {
+	return randomBytes(16).toString('hex');
+}
+
+/** row given generation gen (ADR 0097): written as it is, with Changes.adoptGeneration. */
+function adopted(row: RunRow, gen: string): RunRow {
+	return { ...row, generation: gen };
+}
+
+/** Where a RunInfo keeps its run's generations, out of sight: not enumerable, not in its JSON (ADR 0097). */
+const GENERATIONS = Symbol('kairo.generations');
+
+/**
+ * Run r's generation, and its parent's when it was made (ADR 0097; "" when
+ * none, or from kairod).
+ * @internal
+ */
+export function generationsOf(r: RunInfo): { generation: string; parentGeneration: string } {
+	const g = (r as unknown as Record<symbol, { generation: string; parentGeneration: string } | undefined>)[GENERATIONS];
+	return g ?? { generation: '', parentGeneration: '' };
 }
 
 /** Events applied under the current plan whatever it is (ADR 0060): an outcome that is in, cancel, resolve. */
@@ -1078,7 +1306,7 @@ function skipUnknownPlan(e: unknown): void {
 function info(row: RunRow): RunInfo {
 	// A workflow run's version (ADR 0060).
 	const version = row.plan === PLAN_WORKFLOW && row.input !== null ? (JSON.parse(row.input) as { version?: unknown } | null)?.version : undefined;
-	return {
+	const r: RunInfo = {
 		run_id: row.id,
 		plan: row.plan,
 		tenant: 'default',
@@ -1093,4 +1321,6 @@ function info(row: RunRow): RunInfo {
 		createdAt: row.createdAt,
 		updatedAt: row.updatedAt,
 	};
+	Object.defineProperty(r, GENERATIONS, { value: { generation: row.generation ?? '', parentGeneration: row.parentGeneration ?? '' } });
+	return r;
 }

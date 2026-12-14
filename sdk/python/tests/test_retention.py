@@ -15,7 +15,7 @@ import unittest
 from kairo_sdk.backend import EmbeddedBackend
 from kairo_sdk.embedded import Embedded, keep_finished_ms
 from kairo_sdk.protocol import Result
-from kairo_sdk.store import ParentUnavailableError, SQLiteStore
+from kairo_sdk.store import ParentUnavailableError, SQLiteStore, StaleRunError
 from kairo_sdk.workflow import Kairo, Suspended
 
 from test_workflow import HAS_GO, HAS_WASMTIME, build_wasm
@@ -300,7 +300,9 @@ class RetentionTest(unittest.TestCase):
             clock.skew = HOUR + 1000
             await rt.tick()
             self.assertEqual(rows(path, "u-1"), {"run": 0, "event": 0, "timer": 0, "lease": 0})
-            await rt.complete("u-1/waits/step", 1, 1, Result(output="late"))  # does nothing
+            # An outcome without a generation applies to no run (ADR 0097).
+            with self.assertRaises(StaleRunError):
+                await rt.complete("u-1/waits/step", 1, 1, Result(output="late"))
             self.assertEqual(rows(path, "u-1")["run"], 0)
             await rt.close()
 

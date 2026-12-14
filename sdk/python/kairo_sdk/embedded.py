@@ -19,6 +19,7 @@ The same runtime as the TypeScript SDK's (sdk/ts/src/embedded.ts).
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -33,7 +34,7 @@ from .client import KairoError
 from .core import Core
 from .observe import LOGGER, RUN_SETTLED, RUN_STARTED, RUN_STUCK, STEP_FINISHED, STEP_STARTED, Observation, Observer, observe, step_status
 from .protocol import Result
-from .store import Changes, LeaseRow, RunRow, SharedRateRequest, SharedRateSettlement, Store, TimerRow, is_workflow_retry, retrying_store
+from .store import Changes, LeaseRow, RunRow, SharedRateRequest, SharedRateSettlement, StaleRunError, Store, TimerRow, is_workflow_retry, retrying_store
 from .worker import Task, TaskContext
 
 #: Runs the action of a dispatched step here (it may block: it runs on a thread).
@@ -137,6 +138,36 @@ def new_token() -> int:
         t = secrets.randbelow(1 << 32) - (1 << 31)
         if t != 0:
             return t
+
+
+def new_generation() -> str:
+    """A run's generation (ADR 0097): 128 random bits, in hex."""
+    return secrets.token_hex(16)
+
+
+#: As the generation work is for: work addressed to whichever run has the id
+#: now (the application's signal, cancel, resolve), not work begun for a run
+#: (ADR 0097).
+ANY_RUN = "\x00any"
+
+
+def or_any(gen: str) -> str:
+    """gen, or ANY_RUN for a run read without one (made before generations:
+    given one as the work applies)."""
+    return gen or ANY_RUN
+
+
+def _reach_key(run_id: str, parent_gen: str) -> str:
+    """Keys a replay's reach of child run run_id made under the parent run of
+    generation parent_gen (ADR 0097): a replay of an earlier run of the
+    parent's id does not reach the child made under the parent run now."""
+    return run_id + "\0" + parent_gen
+
+
+def _adopted(row: RunRow, gen: str) -> RunRow:
+    """row given generation gen (ADR 0097): written as it is, with
+    Changes.adopt_generation."""
+    return dataclasses.replace(row, generation=gen)
 
 
 class Embedded:
@@ -313,13 +344,22 @@ class Embedded:
         meta: dict[str, Any] | None = None,
         drive: int = 0,
         then: list[dict[str, Any]] | None = None,
+        parent_gen: str = "",
+        existing_gen: str = "",
     ) -> dict[str, Any]:
         """Starts a run of plan, or finds it: a run id is an idempotency key.
         parent: the run that makes this one, which it is kept and removed with
         (ADR 0054). ADR 0059: workflow and meta, a workflow run's workflow and
         what the application gave it (set once); drive, its drive lease for
         this process (a token), set with its start; then, events applied in
-        the start's transaction (a signal received before its wait)."""
+        the start's transaction (a signal received before its wait).
+        parent_gen, for a run a workflow's drive makes: the generation of the
+        parent run it drives; the run is made only under that run (ADR 0097).
+        existing_gen, for a drive of a run of the id: the run of this
+        generation is found, and none is made; gone, or made again since:
+        StaleRunError, checked in the transaction that would make it. The
+        answer's "generation" is the run's ("" for one made before
+        generations)."""
         p = self._plan(plan)
         if p is None:
             raise KairoError(404, f"no plan {plan}")
@@ -334,9 +374,14 @@ class Embedded:
             "workflow": workflow,
             "meta": None if meta is None else json.dumps(meta),
             "drive": drive,
+            "parent_gen": parent_gen,
+            "existing_gen": existing_gen,
         }
         try:
-            existing = await self._process(run_id, [ev] + [dict(e, at=at) for e in then or ()], begin=begin)
+            out = await self._process_report(run_id, ANY_RUN, [ev] + [dict(e, at=at) for e in then or ()], begin=begin)
+            existing, gen = out["existing"], out["generation"]
+        except StaleRunError:
+            raise  # not a race lost: a run found now would be another's
         except Exception:
             # Two processes starting one id at once: the one that lost finds it.
             try:
@@ -345,29 +390,32 @@ class Embedded:
                 found = None
             if found is None:
                 raise
-            existing = True
-        return {"run_id": run_id, "existing": existing}
+            existing, gen = True, found.generation
+        return {"run_id": run_id, "existing": existing, "generation": gen}
 
     @property
     def lease(self) -> int:
         """The lease period (ms)."""
         return self.lease_ms
 
-    async def claim_drive(self, run: str, token: int) -> bool:
+    async def claim_drive(self, run: str, token: int, generation: str) -> bool:
         """Claims workflow run's drive lease with token for this process (ADR
-        0059): whether no other process holds it."""
+        0059): whether no other process holds it. Only for the run of
+        generation (ADR 0097)."""
         now = self.now()
-        return await self.store.claim_drive(LeaseRow(run, 0, token, self.owner, now + self.lease_ms), now)
+        return await self.store.claim_drive(LeaseRow(run, 0, token, self.owner, now + self.lease_ms, generation), now)
 
-    async def end_drive(self, run: str, token: int, resume: bool, owner: str | None = None) -> None:
-        """Ends a drive lease (this process's, unless owner is given): removed,
-        or (resume) left expired, for a tick to take up."""
-        await self.store.end_drive(run, self.owner if owner is None else owner, token, self.now(), resume)
+    async def end_drive(self, run: str, token: int, resume: bool, owner: str | None = None, generation: str = "") -> None:
+        """Ends a drive lease of the run of generation (this process's, unless
+        owner is given): removed, or (resume) left expired, for a tick to take
+        up."""
+        lease = LeaseRow(run, 0, token, self.owner if owner is None else owner, 0, generation)
+        await self.store.end_drive(lease, self.now(), resume)
 
-    async def retry_drive(self, run: str, token: int) -> int:
+    async def retry_drive(self, run: str, token: int, generation: str) -> int:
         """Leaves a drive ownerless until its ordinary lease expiry (ADR 0063)."""
         at = self.now() + self.lease_ms
-        await self.store.hand_over(LeaseRow(run, 0, token, "", at))
+        await self.store.hand_over(LeaseRow(run, 0, token, "", at, generation))
         return at
 
     def driving(self, on: bool) -> None:
@@ -392,10 +440,14 @@ class Embedded:
                         f.set_result(r)
 
     async def get(self, run_id: str) -> dict[str, Any]:
+        return info(await self.row(run_id))
+
+    async def row(self, run_id: str) -> RunRow:
+        """Run run_id's row (with its generations, ADR 0097)."""
         row = await self.store.get(run_id)
         if row is None:
             raise KairoError(404, f"no run {run_id}")
-        return info(row)
+        return row
 
     async def children(self, run_id: str) -> list[dict[str, Any]]:
         return [info(row) for row in await self.store.children(run_id)]
@@ -410,25 +462,50 @@ class Embedded:
         tree = await read(run_id)
         return None if tree is None else [(info(t.run), t.events) for t in tree]
 
-    def reach(self, run_id: str, on: bool) -> None:
-        n = self._reached.get(run_id, 0)
+    def reach(self, run_id: str, parent_gen: str, on: bool) -> None:
+        """Marks (on) or unmarks the reach of child run run_id by a replay of
+        the parent run of generation parent_gen (ADR 0062, 0097)."""
+        key = _reach_key(run_id, parent_gen)
+        n = self._reached.get(key, 0)
         if on:
-            self._reached[run_id] = n + 1
+            self._reached[key] = n + 1
         elif n <= 1:
-            self._reached.pop(run_id, None)
+            self._reached.pop(key, None)
         else:
-            self._reached[run_id] = n - 1
+            self._reached[key] = n - 1
 
-    async def resume_reached(self, run_id: str) -> None:
-        """Processes this child's recovery work after its parent replay reaches it."""
+    def reached_by(self, run_id: str, parent_gen: str) -> bool:
+        """Whether a replay of the parent run of generation parent_gen reached
+        child run run_id."""
+        return _reach_key(run_id, parent_gen) in self._reached
+
+    async def resume_reached(self, run_id: str, parent_gen: str = "", gen: str = "") -> None:
+        """Processes this child's recovery work after its parent replay reaches
+        it. parent_gen is the generation of the parent run whose replay
+        reached it, and gen the child run's (ADR 0097): a run of the id made
+        under another parent run is not resumed, and only what is of the
+        child run checked is (one made again after the check is another,
+        which this replay did not reach). gen "": read with the check."""
+        if not gen or parent_gen:
+            row = await self.store.get(run_id)
+            if row is None:
+                return
+            if parent_gen and row.parent_generation != parent_gen:
+                raise StaleRunError(f"{run_id} is not a child of this run of {row.parent}")
+            if gen and row.generation != gen:
+                raise StaleRunError(f"{run_id}: the work is for an earlier run of the same id")
+            # Made before generations: given one first.
+            gen = row.generation or await self.ensure_generation(run_id)
         leases, timers = await self.store.recoverable(run_id, self.now())
+        leases = [x for x in leases if x.generation == gen]
+        timers = [t for t in timers if t.generation == gen]
         for lease in leases:
             try:
                 await self._recover(lease)
             except Exception as e:
                 self._record_stuck(run_id, e)
                 try:
-                    await self.store.hand_over(LeaseRow(lease.run, lease.act, lease.attempt, "", self.now() + self.lease_ms))
+                    await self.store.hand_over(LeaseRow(lease.run, lease.act, lease.attempt, "", self.now() + self.lease_ms, lease.generation))
                 except Exception as put_off:
                     self.logger.warning("kairo: run %s: putting off a lease: %s", run_id, put_off)
                 raise
@@ -437,19 +514,51 @@ class Embedded:
                 await self._fire(timer)
             except Exception as e:
                 self._record_stuck(run_id, e)
-                later = TimerRow(timer.run, timer.timer, timer.act, self.now() + self.lease_ms)
-
-                def put_off(row: RunRow | None) -> Changes[None]:
-                    ch: Changes[None] = Changes(None)
-                    if row is not None:
-                        ch.set_timers.append(later)
-                    return ch
-
-                try:
-                    await self.store.with_run(run_id, put_off)
-                except Exception as put_off_error:
-                    self.logger.warning("kairo: run %s: putting off a timer: %s", run_id, put_off_error)
+                await self._put_off(timer)
                 raise
+
+    async def _put_off(self, t: TimerRow) -> None:
+        """Arms due timer t a lease period later: a run that cannot go on does
+        not stay first of what each tick takes up. A timer of an earlier run
+        of the id (ADR 0097) is removed instead."""
+        later = dataclasses.replace(t, at=self.now() + self.lease_ms)
+
+        def put_off(row: RunRow | None) -> Changes[None]:
+            ch: Changes[None] = Changes(None, generation=t.generation)
+            if row is None:
+                return Changes(None)
+            if row.generation != t.generation:
+                ch.delete_timers.append(t.timer)
+            else:
+                ch.set_timers.append(later)
+            return ch
+
+        try:
+            await self.store.with_run(t.run, put_off)
+        except Exception as e:
+            self.logger.warning("kairo: run %s: putting off a timer: %s", t.run, e)
+
+    async def ensure_generation(self, run_id: str) -> str:
+        """The generation of run run_id ("" if there is no such run), giving
+        one first to a run made before generations (ADR 0097)."""
+
+        def adopt(row: RunRow | None) -> Changes[str]:
+            if row is None:
+                return Changes("")
+            if row.generation:
+                return Changes(row.generation)
+            g = new_generation()
+            return Changes(g, row=_adopted(row, g), adopt_generation=True, generation=g)
+
+        return await self.store.with_run(run_id, adopt)
+
+    async def _adopt_runs(self, runs: list[str]) -> bool:
+        """Gives runs made before generations theirs, with their leases and
+        timers (ADR 0097): whether there were any (what was read of them is
+        then read again: it now carries the generation)."""
+        for id in dict.fromkeys(runs):
+            await self.ensure_generation(id)
+        return bool(runs)
 
     async def wait(self, run_id: str, until: frozenset[str] | set[str] = SETTLED) -> dict[str, Any]:
         """Waits until the run has finished or stopped for review (in this
@@ -485,14 +594,36 @@ class Embedded:
     async def signal_applied(self, run_id: str, name: str, payload: Any = None, meta: Any = None) -> bool:
         """Applies a signal and says whether its event was recorded (ADR 0064).
         meta, if any, is kept in the wait's outcome as "_kairo_signal" (ADR 0071)."""
+        return await self._signal(run_id, ANY_RUN, name, payload, meta)
+
+    async def signal_gen(self, run_id: str, gen: str, name: str, payload: Any = None) -> None:
+        """Applies signal name to the run of run_id of generation gen (ADR 0097)."""
+        await self._signal(run_id, gen, name, payload)
+
+    async def _signal(self, run_id: str, gen: str, name: str, payload: Any, meta: Any = None) -> bool:
         ev: dict[str, Any] = {"kind": "signal", "at": self.now(), "name": name, "data": payload}
         if meta is not None:
             ev["meta"] = meta
-        out = await self._process_report(run_id, [ev])
+        out = await self._process_report(run_id, gen, [ev])
         return bool(out["applied"])
 
     async def cancel(self, run_id: str) -> None:
-        await self._process(run_id, [{"kind": "cancel", "at": self.now(), "error": "cancelled"}])
+        await self.cancel_gen(run_id, ANY_RUN)
+
+    async def cancel_gen(self, run_id: str, gen: str) -> None:
+        """Cancels the run of run_id of generation gen (ADR 0097; "": whichever
+        run has the id)."""
+        await self._process(run_id, or_any(gen), [{"kind": "cancel", "at": self.now(), "error": "cancelled"}])
+
+    async def cancel_child(self, run_id: str, parent_gen: str) -> None:
+        """Cancels run run_id if it is a child of the parent run of generation
+        parent_gen (ADR 0097): one made for an earlier run of the parent's id
+        is not this parent's. parent_gen "": any."""
+        if not parent_gen:
+            await self.cancel(run_id)
+            return
+        await self._process_report(run_id, ANY_RUN, [{"kind": "cancel", "at": self.now(), "error": "cancelled"}],
+                                   when=lambda row: row is not None and row.parent_generation == parent_gen)
 
     async def resolve(self, run_id: str, output: Any, error: str | None = None) -> None:
         """Settles a step stopped for review (ADR 0058), or a real attempt out
@@ -520,7 +651,7 @@ class Embedded:
             ev["error"] = error
         else:
             ev["data"] = output
-        await self._process(run_id, [ev])
+        await self._process(run_id, or_any(row.generation), [ev])
 
     async def tick(self) -> None:
         """Takes up what no process is doing: steps whose lease expired and
@@ -535,7 +666,12 @@ class Embedded:
         except Exception as e:
             self.logger.warning("kairo: checking owners: %s", e)
         self._last_sweep = self.now()
-        for lease in await self.store.expired_leases(self.now(), 1000):
+        leases = await self.store.expired_leases(self.now(), 1000)
+        # Read for runs made before generations: given theirs first, and read
+        # again (ADR 0097).
+        if await self._adopt_runs([x.run for x in leases if not x.generation]):
+            leases = await self.store.expired_leases(self.now(), 1000)
+        for lease in leases:
             if self._closed:
                 return
             # A workflow's driver stopped (ADR 0059).
@@ -548,26 +684,17 @@ class Embedded:
             )
             if aw is not None and await self._stuck(lease.run, aw):
                 try:
-                    await self.store.hand_over(LeaseRow(lease.run, lease.act, lease.attempt, "", self.now() + self.lease_ms))
+                    await self.store.hand_over(LeaseRow(lease.run, lease.act, lease.attempt, "", self.now() + self.lease_ms, lease.generation))
                 except Exception as e:
                     self.logger.warning("kairo: run %s: putting off a lease: %s", lease.run, e)
-        for t in await self.store.due_timers(self.now(), 1000):
+        timers = await self.store.due_timers(self.now(), 1000)
+        if await self._adopt_runs([t.run for t in timers if not t.generation]):
+            timers = await self.store.due_timers(self.now(), 1000)
+        for t in timers:
             if self._closed:
                 return
-            if not await self._stuck(t.run, self._fire(t)):
-                continue
-            later = TimerRow(t.run, t.timer, t.act, self.now() + self.lease_ms)
-
-            def put_off(row: RunRow | None, later: TimerRow = later) -> Changes[None]:
-                ch: Changes[None] = Changes(None)
-                if row is not None:
-                    ch.set_timers.append(later)
-                return ch
-
-            try:
-                await self.store.with_run(t.run, put_off)
-            except Exception as e:
-                self.logger.warning("kairo: run %s: putting off a timer: %s", t.run, e)
+            if await self._stuck(t.run, self._fire(t)):
+                await self._put_off(t)
         # Finished trees past the time they are kept (ADR 0054).
         if self.keep_ms is not None:
             await self.store.remove_finished(self.now() - self.keep_ms, REMOVE_PER_TICK)
@@ -688,12 +815,15 @@ class Embedded:
 
     async def _stuck(self, run_id: str, aw: Awaitable[Any]) -> bool:
         """Awaits aw; logs and observes the run if it could not go on now (but
-        one whose plan is another process's): whether it could not."""
+        one whose plan is another process's, and work for an earlier run of
+        the id, ADR 0097): whether it could not."""
         try:
             await _skip_unknown_plan(aw)
             return False
         except _ParentNotReached:
             return False
+        except StaleRunError:
+            return True
         except Exception as e:
             self._record_stuck(run_id, e)
             return True
@@ -755,7 +885,7 @@ class Embedded:
                     return lease.act in (self._inspect_run(r).get("waiting") or [])
 
                 async def again() -> bool:
-                    return bool((await self._process_report(lease.run, [{"kind": "recover", "at": self.now()}], when=still))["existing"])
+                    return bool((await self._process_report(lease.run, lease.generation, [{"kind": "recover", "at": self.now()}], when=still))["existing"])
 
                 return await self._advance(lease.run, again)
         return await self._unknown_outcome(lease)
@@ -792,7 +922,7 @@ class Embedded:
     async def _unknown_outcome(self, lease: LeaseRow) -> bool:
         return await self._advance(
             lease.run,
-            lambda: self._process(lease.run, [
+            lambda: self._process(lease.run, lease.generation, [
                 {
                     "kind": "step_err",
                     "at": self.now(),
@@ -807,38 +937,48 @@ class Embedded:
         )
 
     async def _fire(self, t: TimerRow) -> None:
-        await self._advance(t.run, lambda: self._process(t.run, [{"kind": "timer", "at": self.now(), "act": t.act, "timer": t.timer}]))
+        await self._advance(t.run, lambda: self._process(t.run, t.generation, [{"kind": "timer", "at": self.now(), "act": t.act, "timer": t.timer}]))
 
     async def _advance(self, run_id: str, apply: Callable[[], Awaitable[Any]]) -> Any:
         row = await self.store.get(run_id)
         if row is None or not row.parent:
             return await apply()
         parent = root = row.parent
+        parent_gen = row.parent_generation  # of the parent run each one was made under
         while parent:
             p = await self.store.get(parent)
-            if p is None or p.status in DONE:
-                await self.cancel(run_id)
+            # Gone, finished, or made again since (ADR 0097): the run each one
+            # was made under is gone.
+            if p is None or p.status in DONE or (parent_gen and p.generation and p.generation != parent_gen):
+                await self.cancel_gen(run_id, row.generation)
                 return False
-            root, parent = parent, p.parent
-        if run_id not in self._reached:
+            root, parent, parent_gen = parent, p.parent, p.parent_generation
+        # Reached by a replay of the parent run it was made under, not of an
+        # earlier run of the parent's id (ADR 0097).
+        if not self.reached_by(run_id, row.parent_generation):
             if self.wake_tree is not None:
                 self.wake_tree(row.parent, root)
             raise _ParentNotReached("the parent replay has not reached this child")
         return await apply()
 
-    async def _process(self, run_id: str, events: list[dict[str, Any]], begin: dict[str, Any] | None = None,
+    async def _process(self, run_id: str, gen: str, events: list[dict[str, Any]], begin: dict[str, Any] | None = None,
                        shared_rates: list[SharedRateSettlement] | None = None) -> bool:
-        out = await self._process_report(run_id, events, begin, shared_rates)
+        out = await self._process_report(run_id, gen, events, begin, shared_rates)
         return bool(out["existing"])
 
     async def _process_report(
-        self, run_id: str, events: list[dict[str, Any]], begin: dict[str, Any] | None = None,
+        self, run_id: str, gen: str, events: list[dict[str, Any]], begin: dict[str, Any] | None = None,
         shared_rates: list[SharedRateSettlement] | None = None,
         when: Callable[[RunRow | None], bool] | None = None,
-    ) -> dict[str, bool]:
+    ) -> dict[str, Any]:
         """Applies events to run_id in one transaction, then carries out the
         commands. With begin, a new run of its plan (or the existing one: the
-        answer says which)."""
+        answer says which, and "generation" is the run's).
+
+        gen is the generation of the run the events are for (ADR 0097): they
+        apply to that run only, checked in the same transaction; ANY_RUN for
+        whichever run has the id; "" (work that carries none) for no run.
+        Work for another run changes nothing of it: StaleRunError."""
         start = begin["plan"] if begin is not None else None
         # Steps admitted at once, in any try of the transaction below: given
         # back unless carried out.
@@ -849,13 +989,41 @@ class Embedded:
             # its step is out now, as the lease then is a newer attempt's (issue
             # #192 review).
             end_leases = [e["act"] for e in events if e["kind"] in OUTCOMES and e.get("act") is not None]
+            none: dict[str, Any] = {"existing": False, "applied": False, "started": False, "settled": False, "commands": [], "row": row,
+                                    "stale": False, "generation": ""}
+            if start is not None and begin["existing_gen"] and (row is None or row.generation != begin["existing_gen"]):  # type: ignore[index]
+                return Changes(dict(none, stale=True))  # the run driven is gone: no other is made for it
             if row is not None and start is not None:
-                return Changes({"existing": True, "applied": False, "started": False, "settled": False, "commands": [], "row": row})
+                return Changes(dict(none, existing=True, generation=row.generation))
+            # The run's generation; a run made before them is given one now.
+            adopt = False
+            run_gen = ""
+            if row is not None:
+                run_gen = row.generation
+                if not run_gen:
+                    run_gen, adopt = new_generation(), True
+            elif start is not None:
+                run_gen = new_generation()
+            if row is None and start is None and gen == ANY_RUN:
+                return Changes(none)  # no run of the id
+            if gen != ANY_RUN and ((row is None and start is None) or (row is not None and gen != run_gen)):
+                # For an earlier run of the id (or for none known): nothing of
+                # this run changes. The leases of its own generation, if any
+                # are left, are that earlier run's, and end. With no run of the
+                # id, one without a generation is no run's, and ends too (a
+                # run made since has its generation's).
+                ch: Changes[dict[str, Any]] = Changes(dict(none, existing=row is not None, stale=True))
+                if gen or row is None:
+                    ch.generation, ch.end_leases = gen, end_leases
+                if adopt:
+                    ch.row, ch.adopt_generation = _adopted(row, run_gen), True  # type: ignore[arg-type]
+                return ch
             # Applied only if the run is still as it was seen.
             if when is not None and not when(row):
-                return Changes({"existing": row is not None, "applied": False, "started": False, "settled": False, "commands": [], "row": row})
-            if row is None and start is None:
-                return Changes({"existing": False, "applied": False, "started": False, "settled": False, "commands": [], "row": None}, end_leases=end_leases)
+                ch = Changes(dict(none, existing=row is not None))
+                if adopt:
+                    ch.row, ch.adopt_generation, ch.generation = _adopted(row, run_gen), True, run_gen  # type: ignore[arg-type]
+                return ch
             plan = start if start is not None else self._plan(row.plan)  # type: ignore[union-attr]
             if plan is None:
                 raise KairoError(404, f"run {run_id}: plan {row.plan} is not registered here")  # type: ignore[union-attr]
@@ -901,7 +1069,10 @@ class Embedded:
                 apply(ev)
             end_leases = self._ended_leases(end_leases, applied_outcome, state)
             if not recorded:
-                return Changes({"existing": False, "applied": False, "started": False, "settled": False, "commands": commands, "row": row}, end_leases=end_leases)
+                ch = Changes(dict(none, commands=commands, generation=run_gen), end_leases=end_leases, generation=run_gen)
+                if adopt:
+                    ch.row, ch.adopt_generation = _adopted(row, run_gen), True  # type: ignore[arg-type]
+                return ch
             at = self.now()
             nxt = RunRow(
                 id=run_id,
@@ -919,16 +1090,21 @@ class Embedded:
                 parent=row.parent if row is not None else begin["parent"],  # type: ignore[index]
                 workflow=row.workflow if row is not None else begin["workflow"],  # type: ignore[index]
                 meta=row.meta if row is not None else begin["meta"],  # type: ignore[index]
+                generation=run_gen,
+                parent_generation=row.parent_generation if row is not None else begin["parent_gen"],  # type: ignore[index]
             )
             settled = res["status"] in SETTLED and res["status"] != (row.status if row else None)
-            ch: Changes[dict[str, Any]] = Changes(
-                {"existing": False, "applied": True, "started": row is None, "settled": settled, "commands": commands, "row": nxt},
+            ch = Changes(
+                dict(none, applied=True, started=row is None, settled=settled, commands=commands, row=nxt, generation=run_gen),
                 events=recorded,
                 row=nxt,
                 guard_parent=begin["parent"] if row is None and begin is not None and begin["guard_parent"] else None,
+                guard_parent_generation=begin["parent_gen"] if row is None and begin is not None else "",
                 guard_tree_settled=bool(nxt.workflow and res["status"] in DONE),
                 clear=res["status"] in DONE,
+                adopt_generation=adopt,
                 end_leases=end_leases,
+                generation=run_gen,
                 notify=settled,
                 # A retry after an ambiguously successful COMMIT sees the outcome
                 # ignored above, so its shared settlement is not applied twice.
@@ -936,20 +1112,20 @@ class Embedded:
             )
             for c in commands:
                 if c["kind"] == "timer":
-                    ch.set_timers.append(TimerRow(run_id, c["timer"], c.get("act", 0), c["at"]))
+                    ch.set_timers.append(TimerRow(run_id, c["timer"], c.get("act", 0), c["at"], run_gen))
                 elif c["kind"] == "cancel_timer":
                     ch.delete_timers.append(c["timer"])
                 elif c["kind"] == "dispatch":
                     # Dispatched to this process: leased to it while it runs.
-                    ch.set_leases.append(LeaseRow(run_id, c["act"], c.get("attempt", 0), self.owner, at + self.lease_ms))
+                    ch.set_leases.append(LeaseRow(run_id, c["act"], c.get("attempt", 0), self.owner, at + self.lease_ms, run_gen))
             done = res["status"] in DONE
             # Driven by this process from its start (ADR 0059).
             if row is None and begin is not None and begin["drive"] and not done:
-                ch.set_leases.append(LeaseRow(run_id, 0, begin["drive"], self.owner, at + self.lease_ms))
+                ch.set_leases.append(LeaseRow(run_id, 0, begin["drive"], self.owner, at + self.lease_ms, run_gen))
             # Its workflow is to be driven on: by this process, or, if it
             # stops first, by whichever takes the lease up (ADR 0059).
-            if settled and nxt.parent and self.lease_parents and run_id not in self._reached:
-                ch.set_leases.append(LeaseRow(nxt.parent, 0, new_token(), self.owner, at + self.lease_ms))
+            if settled and nxt.parent and self.lease_parents and not self.reached_by(run_id, nxt.parent_generation):
+                ch.set_leases.append(LeaseRow(nxt.parent, 0, new_token(), self.owner, at + self.lease_ms, nxt.parent_generation))
             return ch
 
         try:
@@ -958,19 +1134,24 @@ class Embedded:
             for finish in admitted.values():
                 finish(Result())
             raise
+        run_gen = out["generation"]
         carried = set() if self._closed else {f"{c['act']}\0{c.get('attempt', 0)}" for c in out["commands"] if c.get("intent")}
         for k, finish in admitted.items():
             if k in carried:
-                self._admitted_at_once[f"{run_id}\0{k}"] = finish
+                self._admitted_at_once[f"{run_id}\0{run_gen}\0{k}"] = finish
             else:
                 finish(Result())
+        if out["stale"]:
+            self.logger.warning("kairo: run %s: work for an earlier run of the id changed nothing (ADR 0097)", run_id)
+            raise StaleRunError(f"{run_id}: the work is for an earlier run of the same id")
+        report = {"existing": bool(out["existing"]), "applied": bool(out["applied"]), "generation": run_gen}
         if self._closed:
-            return {"existing": bool(out["existing"]), "applied": bool(out["applied"])}
+            return report
         row = out["row"]
         if out["started"] and row is not None:
             self._observe(Observation(RUN_STARTED, run_id=run_id, parent=row.parent or "", plan=row.plan, workflow=row.workflow or ""))
         for c in out["commands"]:
-            self._carry_out(run_id, c)
+            self._carry_out(run_id, run_gen, c)
         # Settled by this transaction (not a run found settled already).
         if out["settled"] and row is not None:
             self._observe(
@@ -993,20 +1174,23 @@ class Embedded:
         # Along the way: what no process is doing (at most once a lease period).
         if self.now() - self._last_sweep >= self.lease_ms and not self._draining:
             self._background(self.tick(), "kairo: sweeping")
-        return {"existing": bool(out["existing"]), "applied": bool(out["applied"])}
+        return report
 
-    def _carry_out(self, run_id: str, c: dict[str, Any]) -> None:
+    def _carry_out(self, run_id: str, gen: str, c: dict[str, Any]) -> None:
+        """Carries out command c of the run of run_id of generation gen. What
+        this process keeps of it is keyed by both: a run of the id made again
+        is another (ADR 0097)."""
         kind = c["kind"]
         if kind == "dispatch":
-            self._background(self._dispatch(run_id, c), "kairo: run %s: applying a step's outcome", run_id)
+            self._background(self._dispatch(run_id, gen, c), "kairo: run %s: applying a step's outcome", run_id)
         elif kind == "timer":
             if self._manual_timers or self._draining:
                 return  # fired by tick only, or by another process
-            key = f"{run_id}\0t{c['timer']}"
+            key = f"{run_id}\0{gen}\0t{c['timer']}"
             old = self._timers.pop(key, None)
             if old is not None:
                 old.cancel()
-            t = TimerRow(run_id, c["timer"], c.get("act", 0), c["at"])
+            t = TimerRow(run_id, c["timer"], c.get("act", 0), c["at"], gen)
 
             def due() -> None:
                 self._timers.pop(key, None)
@@ -1016,19 +1200,20 @@ class Embedded:
             delay = max(0, c["at"] - self.now()) / 1000
             self._timers[key] = asyncio.get_running_loop().call_later(delay, due)
         elif kind == "cancel_timer":
-            h = self._timers.pop(f"{run_id}\0t{c['timer']}", None)
+            h = self._timers.pop(f"{run_id}\0{gen}\0t{c['timer']}", None)
             if h is not None:
                 h.cancel()
         elif kind == "abort":
-            ctx = self._running.get(f"{run_id}\0{c.get('act', 0)}")
+            ctx = self._running.get(f"{run_id}\0{gen}\0{c.get('act', 0)}")
             if ctx is not None:
                 ctx.cancelled.set()
 
-    async def _dispatch(self, run_id: str, c: dict[str, Any]) -> None:
-        """Runs a dispatched step here (on a thread) and applies its outcome."""
+    async def _dispatch(self, run_id: str, gen: str, c: dict[str, Any]) -> None:
+        """Runs a dispatched step of the run of generation gen here (on a
+        thread) and applies its outcome to that run only (ADR 0097)."""
         if self.handler is None:
             return
-        key = f"{run_id}\0{c['act']}"
+        key = f"{run_id}\0{gen}\0{c['act']}"
         ctx = TaskContext(lambda _d: None)
         self._running[key] = ctx
         self._renew()
@@ -1041,6 +1226,7 @@ class Embedded:
             action=c.get("action", ""),
             destination=c.get("destination", c.get("action", "")),
             input=c.get("input"),
+            generation=gen,
         )
         step = {"run_id": run_id, "action": task.action, "step_id": task.step_id, "attempt": task.attempt}
         release: Callable[[], None] | None = None
@@ -1048,7 +1234,7 @@ class Embedded:
         try:
             # Over a limit, the step waits here for a slot, leased (ADR 0059);
             # unless it passed at once, its intent recorded with its dispatch.
-            at_once = self._admitted_at_once.pop(f"{run_id}\0{c['act']}\0{c.get('attempt', 0)}", None)
+            at_once = self._admitted_at_once.pop(f"{run_id}\0{gen}\0{c['act']}\0{c.get('attempt', 0)}", None)
             while True:
                 if at_once is not None:
                     got = at_once
@@ -1059,7 +1245,9 @@ class Embedded:
                         # A real step dispatched without its intent: recorded now
                         # that it passed, before it acts (ADR 0085, invariant 4).
                         try:
-                            recorded = (await self._process_report(run_id, [{"kind": "intent", "at": self.now(), "act": c["act"], "attempt": c.get("attempt", 0)}]))["applied"]
+                            recorded = (await self._process_report(run_id, gen, [{"kind": "intent", "at": self.now(), "act": c["act"], "attempt": c.get("attempt", 0)}]))["applied"]
+                        except StaleRunError:
+                            recorded = False  # the step is an earlier run's (ADR 0097)
                         except BaseException:
                             got(Result())
                             raise
@@ -1103,7 +1291,7 @@ class Embedded:
             # came first ended the lease; then nothing is handed over.
             until = self.now() + int(res.pending["lease_ms"])
             try:
-                await self.store.hand_over(LeaseRow(run_id, c["act"], c.get("attempt", 0), res.pending["owner"], until))
+                await self.store.hand_over(LeaseRow(run_id, c["act"], c.get("attempt", 0), res.pending["owner"], until, gen))
             except Exception as e:
                 self.logger.warning("kairo: run %s: handing over a lease: %s", run_id, e)
             self._running.pop(key, None)
@@ -1113,8 +1301,10 @@ class Embedded:
         delay = 0.1
         while not self._closed:
             try:
-                await self._process(run_id, [event], shared_rates=[res.shared_rate] if res.shared_rate is not None else [])
+                await self._process(run_id, gen, [event], shared_rates=[res.shared_rate] if res.shared_rate is not None else [])
                 break
+            except StaleRunError:
+                break  # for an earlier run of the id: it changed nothing (ADR 0097)
             except Exception as e:
                 if not is_workflow_retry(e):
                     self._running.pop(key, None)
@@ -1130,10 +1320,12 @@ class Embedded:
         """When something is next to do: the earliest timer or lease expiry (ADR 0053)."""
         return await self.store.next_wake()
 
-    async def complete(self, run_id: str, act: int, attempt: int, res: Result) -> None:
-        """Applies the outcome of a step that ran elsewhere (ADR 0052). A stale one is ignored."""
+    async def complete(self, run_id: str, act: int, attempt: int, res: Result, generation: str = "") -> None:
+        """Applies the outcome of a step that ran elsewhere (ADR 0052), to the
+        run of generation only (ADR 0097; "": to none): StaleRunError for
+        another. A stale attempt's is ignored."""
         self._observe(Observation(STEP_FINISHED, run_id=run_id, attempt=attempt, status=step_status(res), error=res.error))
-        await self._process(run_id, [_outcome(res, act, attempt, self.now())])
+        await self._process(run_id, generation, [_outcome(res, act, attempt, self.now())])
 
 
 def _outcome(res: Result, act: int, attempt: int, at: int) -> dict[str, Any]:

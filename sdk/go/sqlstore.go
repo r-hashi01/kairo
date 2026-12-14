@@ -149,21 +149,23 @@ func (s *SQLStore) schema(ctx context.Context, ex execer) error {
 		}
 	}
 	// Columns added to tables made before them: parent (ADR 0054),
-	// workflow and meta (ADR 0059), created_order.
-	added := [][2]string{{"parent", "TEXT"}, {"workflow", "TEXT"}, {"meta", "TEXT"}, {"created_order", big + " NOT NULL DEFAULT 0"}}
+	// workflow and meta (ADR 0059), created_order, the generations (ADR
+	// 0097; NULL: made before them).
+	added := [][3]string{{"run", "parent", "TEXT"}, {"run", "workflow", "TEXT"}, {"run", "meta", "TEXT"}, {"run", "created_order", big + " NOT NULL DEFAULT 0"},
+		{"run", "generation", "TEXT"}, {"run", "parent_generation", "TEXT"}, {"timer", "generation", "TEXT"}, {"lease", "generation", "TEXT"}}
 	for _, c := range added {
 		if s.dialect == Postgres {
-			if _, err := ex.ExecContext(ctx, `ALTER TABLE `+p+`run ADD COLUMN IF NOT EXISTS `+c[0]+` `+c[1]); err != nil {
+			if _, err := ex.ExecContext(ctx, `ALTER TABLE `+p+c[0]+` ADD COLUMN IF NOT EXISTS `+c[1]+` `+c[2]); err != nil {
 				return err
 			}
 			continue
 		}
-		has, err := hasColumn(ctx, ex, p+"run", c[0])
+		has, err := hasColumn(ctx, ex, p+c[0], c[1])
 		if err != nil {
 			return err
 		}
 		if !has {
-			if _, err := ex.ExecContext(ctx, `ALTER TABLE `+p+`run ADD COLUMN `+c[0]+` `+c[1]); err != nil {
+			if _, err := ex.ExecContext(ctx, `ALTER TABLE `+p+c[0]+` ADD COLUMN `+c[1]+` `+c[2]); err != nil {
 				return err
 			}
 		}
@@ -230,7 +232,7 @@ func asString(v any) string {
 	}
 }
 
-const runCols = `id, plan, hash, state, input, status, output, error, seq, created_order, created_at, updated_at, parent, workflow, meta`
+const runCols = `id, plan, hash, state, input, status, output, error, seq, created_order, created_at, updated_at, parent, workflow, meta, generation, parent_generation`
 
 const runOrderSQL = `created_order, created_at, id`
 
@@ -238,10 +240,11 @@ type scanner interface{ Scan(dest ...any) error }
 
 func scanRun(sc scanner) (*RunRow, error) {
 	var r RunRow
-	var input, output, errMsg, parent, workflow, meta sql.NullString
-	if err := sc.Scan(&r.ID, &r.Plan, &r.Hash, &r.State, &input, &r.Status, &output, &errMsg, &r.Seq, &r.CreationOrder, &r.CreatedAt, &r.UpdatedAt, &parent, &workflow, &meta); err != nil {
+	var input, output, errMsg, parent, workflow, meta, gen, parentGen sql.NullString
+	if err := sc.Scan(&r.ID, &r.Plan, &r.Hash, &r.State, &input, &r.Status, &output, &errMsg, &r.Seq, &r.CreationOrder, &r.CreatedAt, &r.UpdatedAt, &parent, &workflow, &meta, &gen, &parentGen); err != nil {
 		return nil, err
 	}
+	r.Generation, r.ParentGeneration = gen.String, parentGen.String
 	r.Workflow = workflow.String
 	if meta.Valid {
 		r.Meta = json.RawMessage(meta.String)
@@ -351,6 +354,32 @@ func (s *SQLStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*Ch
 			if err := checkParent(parent, ch.GuardParent, id); err != nil {
 				return err
 			}
+			if before == nil && ch.Row != nil && parent != nil {
+				ch.Row.ParentGeneration = parent.Generation
+			}
+		}
+		if ch.GuardParentGeneration != "" && ch.Row != nil {
+			// The parent is not removed (RemoveFinished) while the child is
+			// made: SQLite's transaction holds the write lock; PostgreSQL
+			// shares the parent row's lock.
+			lock := ""
+			if s.dialect == Postgres {
+				lock = " FOR SHARE"
+			}
+			var gen sql.NullString
+			err := ex.QueryRowContext(ctx, s.q(`SELECT generation FROM `+p+`run WHERE id = ?`+lock), ch.Row.Parent).Scan(&gen)
+			if err == sql.ErrNoRows {
+				err = nil
+			}
+			if err != nil {
+				return err
+			}
+			if !gen.Valid || gen.String != ch.GuardParentGeneration {
+				return fmt.Errorf("%w: %s", errStaleRun, ch.Row.Parent)
+			}
+			if before == nil {
+				ch.Row.ParentGeneration = gen.String
+			}
 		}
 		if ch.GuardTreeSettled {
 			if s.dialect != Postgres {
@@ -384,7 +413,10 @@ func (s *SQLStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*Ch
 		}
 		if r := ch.Row; r != nil {
 			if before != nil {
-				r.CreationOrder = before.CreationOrder
+				r.CreationOrder, r.ParentGeneration = before.CreationOrder, before.ParentGeneration
+				if before.Generation != "" {
+					r.Generation = before.Generation
+				}
 			} else if r.Parent != "" || r.Workflow != "" {
 				res, err := ex.ExecContext(ctx, s.q(`UPDATE `+p+`counter SET value = value + 1 WHERE name = 'run_order' AND value < ?`), maxCreationOrder)
 				if err != nil {
@@ -403,12 +435,24 @@ func (s *SQLStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*Ch
 			}
 			// A new run's row: two submissions racing for one id insert it
 			// once; the loser's transaction fails and rolls back.
-			if _, err := ex.ExecContext(ctx, s.q(`INSERT INTO `+p+`run (`+runCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			if _, err := ex.ExecContext(ctx, s.q(`INSERT INTO `+p+`run (`+runCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT (id) DO UPDATE SET state = excluded.state, status = excluded.status, output = excluded.output,
-				error = excluded.error, seq = excluded.seq, updated_at = excluded.updated_at`),
+				error = excluded.error, seq = excluded.seq, updated_at = excluded.updated_at, generation = excluded.generation`),
 				r.ID, r.Plan, r.Hash, r.State, nullable(r.Input), r.Status, nullable(r.Output), nullStr(r.Error), seq, r.CreationOrder, r.CreatedAt, r.UpdatedAt, nullStr(r.Parent),
-				nullStr(r.Workflow), nullable(r.Meta)); err != nil {
+				nullStr(r.Workflow), nullable(r.Meta), nullStr(r.Generation), nullStr(r.ParentGeneration)); err != nil {
 				return err
+			}
+			if ch.AdoptGeneration && r.Generation != "" {
+				// What the run made before generations keeps with it (ADR 0097).
+				for _, q := range []string{
+					`UPDATE ` + p + `timer SET generation = ? WHERE run = ? AND generation IS NULL`,
+					`UPDATE ` + p + `lease SET generation = ? WHERE run = ? AND generation IS NULL`,
+					`UPDATE ` + p + `run SET parent_generation = ? WHERE parent = ? AND parent_generation IS NULL`,
+				} {
+					if _, err := ex.ExecContext(ctx, s.q(q), r.Generation, id); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		if ch.Clear {
@@ -419,25 +463,27 @@ func (s *SQLStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*Ch
 			}
 		}
 		for _, t := range ch.DeleteTimers {
-			if _, err := ex.ExecContext(ctx, s.q(`DELETE FROM `+p+`timer WHERE run = ? AND timer = ?`), id, t); err != nil {
+			if _, err := ex.ExecContext(ctx, s.q(`DELETE FROM `+p+`timer WHERE run = ? AND timer = ? AND COALESCE(generation, '') = ?`), id, t, ch.Generation); err != nil {
 				return err
 			}
 		}
 		for _, t := range ch.SetTimers {
-			if _, err := ex.ExecContext(ctx, s.q(`INSERT INTO `+p+`timer (run, timer, act, at) VALUES (?, ?, ?, ?)
-				ON CONFLICT (run, timer) DO UPDATE SET at = excluded.at`), t.Run, t.Timer, t.Act, t.At); err != nil {
+			if _, err := ex.ExecContext(ctx, s.q(`INSERT INTO `+p+`timer (run, timer, act, at, generation) VALUES (?, ?, ?, ?, ?)
+				ON CONFLICT (run, timer) DO UPDATE SET act = excluded.act, at = excluded.at, generation = excluded.generation`), t.Run, t.Timer, t.Act, t.At, nullStr(t.Generation)); err != nil {
 				return err
 			}
 		}
 		for _, a := range ch.EndLeases {
-			if _, err := ex.ExecContext(ctx, s.q(`DELETE FROM `+p+`lease WHERE run = ? AND act = ?`), id, a); err != nil {
+			if _, err := ex.ExecContext(ctx, s.q(`DELETE FROM `+p+`lease WHERE run = ? AND act = ? AND COALESCE(generation, '') = ?`), id, a, ch.Generation); err != nil {
 				return err
 			}
 		}
 		for _, l := range ch.SetLeases {
-			if _, err := ex.ExecContext(ctx, s.q(`INSERT INTO `+p+`lease (run, act, attempt, owner, until) VALUES (?, ?, ?, ?, ?)
-				ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until`),
-				l.Run, l.Act, l.Attempt, l.Owner, l.Until); err != nil {
+			// A lease of another generation is not replaced (ADR 0097).
+			if _, err := ex.ExecContext(ctx, s.q(`INSERT INTO `+p+`lease (run, act, attempt, owner, until, generation) VALUES (?, ?, ?, ?, ?, ?)
+				ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until
+				WHERE COALESCE(`+p+`lease.generation, '') = COALESCE(excluded.generation, '')`),
+				l.Run, l.Act, l.Attempt, l.Owner, l.Until, nullStr(l.Generation)); err != nil {
 				return err
 			}
 		}
@@ -754,7 +800,7 @@ func (s *SQLStore) Children(ctx context.Context, parent string) ([]RunRow, error
 }
 
 func (s *SQLStore) DueTimers(ctx context.Context, now int64, limit int) ([]TimerRow, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT run, timer, act, at FROM `+s.p+`timer WHERE at <= ? ORDER BY at LIMIT ?`), now, limit)
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT run, timer, act, at, COALESCE(generation, '') FROM `+s.p+`timer WHERE at <= ? ORDER BY at LIMIT ?`), now, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -762,7 +808,7 @@ func (s *SQLStore) DueTimers(ctx context.Context, now int64, limit int) ([]Timer
 	var out []TimerRow
 	for rows.Next() {
 		var t TimerRow
-		if err := rows.Scan(&t.Run, &t.Timer, &t.Act, &t.At); err != nil {
+		if err := rows.Scan(&t.Run, &t.Timer, &t.Act, &t.At, &t.Generation); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -771,7 +817,7 @@ func (s *SQLStore) DueTimers(ctx context.Context, now int64, limit int) ([]Timer
 }
 
 func (s *SQLStore) ExpiredLeases(ctx context.Context, now int64, limit int) ([]LeaseRow, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT run, act, attempt, owner, until FROM `+s.p+`lease WHERE until < ? ORDER BY until LIMIT ?`), now, limit)
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT run, act, attempt, owner, until, COALESCE(generation, '') FROM `+s.p+`lease WHERE until < ? ORDER BY until LIMIT ?`), now, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -779,7 +825,7 @@ func (s *SQLStore) ExpiredLeases(ctx context.Context, now int64, limit int) ([]L
 	var out []LeaseRow
 	for rows.Next() {
 		var l LeaseRow
-		if err := rows.Scan(&l.Run, &l.Act, &l.Attempt, &l.Owner, &l.Until); err != nil {
+		if err := rows.Scan(&l.Run, &l.Act, &l.Attempt, &l.Owner, &l.Until, &l.Generation); err != nil {
 			return nil, err
 		}
 		out = append(out, l)
@@ -788,14 +834,14 @@ func (s *SQLStore) ExpiredLeases(ctx context.Context, now int64, limit int) ([]L
 }
 
 func (s *SQLStore) Recoverable(ctx context.Context, run string, now int64) ([]LeaseRow, []TimerRow, error) {
-	leaseRows, err := s.db.QueryContext(ctx, s.q(`SELECT run, act, attempt, owner, until FROM `+s.p+`lease WHERE run = ? AND act <> 0 AND until < ? ORDER BY until`), run, now)
+	leaseRows, err := s.db.QueryContext(ctx, s.q(`SELECT run, act, attempt, owner, until, COALESCE(generation, '') FROM `+s.p+`lease WHERE run = ? AND act <> 0 AND until < ? ORDER BY until`), run, now)
 	if err != nil {
 		return nil, nil, err
 	}
 	var leases []LeaseRow
 	for leaseRows.Next() {
 		var l LeaseRow
-		if err := leaseRows.Scan(&l.Run, &l.Act, &l.Attempt, &l.Owner, &l.Until); err != nil {
+		if err := leaseRows.Scan(&l.Run, &l.Act, &l.Attempt, &l.Owner, &l.Until, &l.Generation); err != nil {
 			leaseRows.Close()
 			return nil, nil, err
 		}
@@ -804,7 +850,7 @@ func (s *SQLStore) Recoverable(ctx context.Context, run string, now int64) ([]Le
 	if err := leaseRows.Close(); err != nil {
 		return nil, nil, err
 	}
-	timerRows, err := s.db.QueryContext(ctx, s.q(`SELECT run, timer, act, at FROM `+s.p+`timer WHERE run = ? AND at <= ? ORDER BY at`), run, now)
+	timerRows, err := s.db.QueryContext(ctx, s.q(`SELECT run, timer, act, at, COALESCE(generation, '') FROM `+s.p+`timer WHERE run = ? AND at <= ? ORDER BY at`), run, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -812,7 +858,7 @@ func (s *SQLStore) Recoverable(ctx context.Context, run string, now int64) ([]Le
 	var timers []TimerRow
 	for timerRows.Next() {
 		var t TimerRow
-		if err := timerRows.Scan(&t.Run, &t.Timer, &t.Act, &t.At); err != nil {
+		if err := timerRows.Scan(&t.Run, &t.Timer, &t.Act, &t.At, &t.Generation); err != nil {
 			return nil, nil, err
 		}
 		timers = append(timers, t)
@@ -831,8 +877,8 @@ func (s *SQLStore) ExpireLeases(ctx context.Context, owner string, now int64) er
 }
 
 func (s *SQLStore) HandOver(ctx context.Context, l LeaseRow) error {
-	_, err := s.db.ExecContext(ctx, s.q(`UPDATE `+s.p+`lease SET owner = ?, until = ? WHERE run = ? AND act = ? AND attempt = ?`),
-		l.Owner, l.Until, l.Run, l.Act, l.Attempt)
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE `+s.p+`lease SET owner = ?, until = ? WHERE run = ? AND act = ? AND attempt = ? AND COALESCE(generation, '') = ?`),
+		l.Owner, l.Until, l.Run, l.Act, l.Attempt, l.Generation)
 	return err
 }
 
@@ -920,9 +966,14 @@ func (s *SQLStore) RemoveFinished(ctx context.Context, cutoff int64, limit int) 
 func (s *SQLStore) ClaimDrive(ctx context.Context, l LeaseRow, now int64) (bool, error) {
 	p := s.p
 	// One statement: two processes claiming at once, one of them wins.
-	res, err := s.db.ExecContext(ctx, s.q(`INSERT INTO `+p+`lease (run, act, attempt, owner, until) VALUES (?, 0, ?, ?, ?)
-		ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until
-		WHERE `+p+`lease.owner = excluded.owner OR `+p+`lease.until < ?`), l.Run, l.Attempt, l.Owner, l.Until, now)
+	// Only for the run of l.Generation; a lease of another generation is an
+	// earlier run's (ADR 0097). The values are cast: PostgreSQL gives the
+	// parameters of a SELECT list no type from the columns they go to.
+	res, err := s.db.ExecContext(ctx, s.q(`INSERT INTO `+p+`lease (run, act, attempt, owner, until, generation)
+		SELECT CAST(? AS TEXT), 0, CAST(? AS BIGINT), CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS TEXT) WHERE EXISTS (SELECT 1 FROM `+p+`run WHERE id = ? AND generation = ?)
+		ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until, generation = excluded.generation
+		WHERE `+p+`lease.owner = excluded.owner OR `+p+`lease.until < ? OR COALESCE(`+p+`lease.generation, '') <> excluded.generation`),
+		l.Run, l.Attempt, l.Owner, l.Until, l.Generation, l.Run, l.Generation, now)
 	if err != nil {
 		return false, err
 	}
@@ -930,13 +981,13 @@ func (s *SQLStore) ClaimDrive(ctx context.Context, l LeaseRow, now int64) (bool,
 	return n > 0, err
 }
 
-func (s *SQLStore) EndDrive(ctx context.Context, run, owner string, token int32, now int64, resume bool) error {
-	where := ` WHERE run = ? AND act = 0 AND owner = ? AND attempt = ?`
+func (s *SQLStore) EndDrive(ctx context.Context, l LeaseRow, now int64, resume bool) error {
+	where := ` WHERE run = ? AND act = 0 AND owner = ? AND attempt = ? AND COALESCE(generation, '') = ?`
 	var err error
 	if resume {
-		_, err = s.db.ExecContext(ctx, s.q(`UPDATE `+s.p+`lease SET until = ?, owner = ''`+where), now-1, run, owner, token)
+		_, err = s.db.ExecContext(ctx, s.q(`UPDATE `+s.p+`lease SET until = ?, owner = ''`+where), now-1, l.Run, l.Owner, l.Attempt, l.Generation)
 	} else {
-		_, err = s.db.ExecContext(ctx, s.q(`DELETE FROM `+s.p+`lease`+where), run, owner, token)
+		_, err = s.db.ExecContext(ctx, s.q(`DELETE FROM `+s.p+`lease`+where), l.Run, l.Owner, l.Attempt, l.Generation)
 	}
 	return err
 }

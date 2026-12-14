@@ -45,9 +45,20 @@ func (m *MemStore) WithRun(_ context.Context, id string, fn func(*RunRow) (*Chan
 	if err != nil || ch == nil {
 		return err
 	}
+	parentGen, parentRead := "", false
 	if ch.GuardParent != "" {
 		if err := checkParent(m.runs[ch.GuardParent], ch.GuardParent, id); err != nil {
 			return err
+		}
+	}
+	if ch.GuardParentGeneration != "" && ch.Row != nil {
+		if err := checkParentGeneration(m.runs[ch.Row.Parent], ch.Row.Parent, ch.GuardParentGeneration); err != nil {
+			return err
+		}
+	}
+	if before == nil && ch.Row != nil && ch.Row.Parent != "" && (ch.GuardParent != "" || ch.GuardParentGeneration != "") {
+		if p := m.runs[ch.Row.Parent]; p != nil {
+			parentGen, parentRead = p.Generation, true
 		}
 	}
 	if ch.GuardTreeSettled {
@@ -73,7 +84,14 @@ func (m *MemStore) WithRun(_ context.Context, id string, fn func(*RunRow) (*Chan
 		r.Seq = int64(len(m.events[id]))
 		if before != nil {
 			r.CreationOrder, r.CreatedAt, r.Input, r.Parent, r.Workflow, r.Meta = before.CreationOrder, before.CreatedAt, before.Input, before.Parent, before.Workflow, before.Meta
-		} else if r.Parent != "" || r.Workflow != "" {
+			r.ParentGeneration = before.ParentGeneration
+			if before.Generation != "" {
+				r.Generation = before.Generation
+			}
+		} else if parentRead {
+			r.ParentGeneration = parentGen
+		}
+		if before == nil && (r.Parent != "" || r.Workflow != "") {
 			if m.order >= maxCreationOrder {
 				return errCreationOrderExhausted
 			}
@@ -81,13 +99,34 @@ func (m *MemStore) WithRun(_ context.Context, id string, fn func(*RunRow) (*Chan
 			r.CreationOrder = m.order
 		}
 		m.runs[id] = r
+		if ch.AdoptGeneration && r.Generation != "" {
+			for k, t := range m.timers[id] {
+				if t.Generation == "" {
+					t.Generation = r.Generation
+					m.timers[id][k] = t
+				}
+			}
+			for k, l := range m.leases[id] {
+				if l.Generation == "" {
+					l.Generation = r.Generation
+					m.leases[id][k] = l
+				}
+			}
+			for _, c := range m.runs {
+				if c.Parent == id && c.ParentGeneration == "" {
+					c.ParentGeneration = r.Generation
+				}
+			}
+		}
 	}
 	if ch.Clear {
 		delete(m.timers, id)
 		delete(m.leases, id)
 	}
 	for _, t := range ch.DeleteTimers {
-		delete(m.timers[id], t)
+		if x, ok := m.timers[id][t]; ok && x.Generation == ch.Generation {
+			delete(m.timers[id], t)
+		}
 	}
 	for _, t := range ch.SetTimers {
 		if m.timers[t.Run] == nil {
@@ -96,11 +135,17 @@ func (m *MemStore) WithRun(_ context.Context, id string, fn func(*RunRow) (*Chan
 		m.timers[t.Run][t.Timer] = t
 	}
 	for _, a := range ch.EndLeases {
-		delete(m.leases[id], a)
+		if l, ok := m.leases[id][a]; ok && l.Generation == ch.Generation {
+			delete(m.leases[id], a)
+		}
 	}
 	for _, l := range ch.SetLeases {
 		if m.leases[l.Run] == nil {
 			m.leases[l.Run] = map[uint32]LeaseRow{}
+		}
+		// A lease of another generation is not replaced (ADR 0097).
+		if old, ok := m.leases[l.Run][l.Act]; ok && old.Generation != l.Generation {
+			continue
 		}
 		m.leases[l.Run][l.Act] = l
 	}
@@ -210,7 +255,7 @@ func (m *MemStore) ExpireLeases(_ context.Context, owner string, now int64) erro
 func (m *MemStore) HandOver(_ context.Context, l LeaseRow) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if cur, ok := m.leases[l.Run][l.Act]; ok && cur.Attempt == l.Attempt {
+	if cur, ok := m.leases[l.Run][l.Act]; ok && cur.Attempt == l.Attempt && cur.Generation == l.Generation {
 		m.leases[l.Run][l.Act] = l
 	}
 	return nil
@@ -277,7 +322,10 @@ func (m *MemStore) RemoveFinished(_ context.Context, cutoff int64, limit int) (i
 func (m *MemStore) ClaimDrive(_ context.Context, l LeaseRow, now int64) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if cur, ok := m.leases[l.Run][0]; ok && cur.Owner != l.Owner && cur.Until >= now {
+	if run := m.runs[l.Run]; run == nil || run.Generation != l.Generation {
+		return false, nil
+	}
+	if cur, ok := m.leases[l.Run][0]; ok && cur.Owner != l.Owner && cur.Until >= now && cur.Generation == l.Generation {
 		return false, nil
 	}
 	if m.leases[l.Run] == nil {
@@ -288,11 +336,12 @@ func (m *MemStore) ClaimDrive(_ context.Context, l LeaseRow, now int64) (bool, e
 	return true, nil
 }
 
-func (m *MemStore) EndDrive(_ context.Context, run, owner string, token int32, now int64, resume bool) error {
+func (m *MemStore) EndDrive(_ context.Context, l LeaseRow, now int64, resume bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	run := l.Run
 	cur, ok := m.leases[run][0]
-	if !ok || cur.Owner != owner || cur.Attempt != token {
+	if !ok || cur.Owner != l.Owner || cur.Attempt != l.Attempt || cur.Generation != l.Generation {
 		return nil
 	}
 	if resume {

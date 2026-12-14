@@ -30,6 +30,14 @@ export class ChildrenUnsettledError extends Error {
 	override name = 'ChildrenUnsettledError';
 }
 
+/**
+ * Work for an earlier run of an id, the id since used again by another run
+ * (ADR 0097). It changed nothing of the current run.
+ */
+export class StaleRunError extends Error {
+	override name = 'StaleRunError';
+}
+
 /** Whether error or one of its causes asks for workflow replay. */
 export function isWorkflowRetry(error: unknown): boolean {
 	const seen = new Set<unknown>();
@@ -61,6 +69,14 @@ export interface RunRow {
 	/** The workflow of a workflow run (null for a call), and what it was started with (JSON; ADR 0059). */
 	workflow: string | null;
 	meta: string | null;
+	/**
+	 * Tells this run apart from earlier runs of the same id (ADR 0097):
+	 * random, set when the run is made. Empty: a run made before
+	 * generations, given one before it goes on.
+	 */
+	generation?: string;
+	/** parent's generation when this run was made under it (empty: no parent, or made before generations). */
+	parentGeneration?: string;
 }
 
 /** Root runs for list (ADR 0059): of workflow, in status, created in [since, until), after the run after, at most limit. */
@@ -85,6 +101,8 @@ export interface LeaseRow {
 	owner: string;
 	/** Unix ms: past it, the owner is taken to have stopped. */
 	until: number;
+	/** The generation of the run the lease is for (ADR 0097). */
+	generation?: string;
 }
 
 export interface TimerRow {
@@ -92,6 +110,8 @@ export interface TimerRow {
 	timer: number;
 	act: number;
 	at: number;
+	/** The generation of the run that armed it (ADR 0097). */
+	generation?: string;
 }
 
 /** What a transaction on a run writes; computed from the row as read. */
@@ -100,15 +120,31 @@ export interface Changes<T> {
 	row?: RunRow;
 	/** Atomically require this unfinished workflow before writing a new child. */
 	guardParent?: string;
+	/**
+	 * Atomically require the new child's parent (row.parent) to be the run of
+	 * this generation (ADR 0097): a workflow driven for an earlier run of its
+	 * id makes no child of the current one.
+	 */
+	guardParentGeneration?: string;
 	/** Require every descendant to be finished before writing a terminal workflow state. */
 	guardTreeSettled?: boolean;
 	setTimers?: TimerRow[];
+	/** Timers of generation that are removed. */
 	deleteTimers?: number[];
 	/** Drop every timer and lease of the run (it ended). */
 	clearTimers?: boolean;
+	/**
+	 * row gives a run made before generations its generation (ADR 0097). Its
+	 * timers and leases, and its children's parentGeneration, that have none
+	 * take it in the same transaction: kept while the run is (removed with
+	 * it), they are its.
+	 */
+	adoptGeneration?: boolean;
 	setLeases?: LeaseRow[];
-	/** Steps (acts) whose leases end: their outcome is in. */
+	/** Steps (acts) whose leases end: their outcome is in. Only leases of generation end (ADR 0097). */
 	endLeases?: number[];
+	/** The generation of the run the changes are for (ADR 0097). */
+	generation?: string;
 	/** The run settled (finished, or stopped for review): tell the listeners at commit. */
 	notify?: boolean;
 	sharedRates?: SharedRateSettlement[];
@@ -160,7 +196,8 @@ export interface Store {
 	renewLeases(owner: string, until: number): Promise<void>;
 	/**
 	 * Hands a step's lease to l.owner until l.until (ADR 0052: the step runs
-	 * elsewhere). Nothing if the lease is gone: its outcome is in already.
+	 * elsewhere). Nothing if the lease is gone (its outcome is in already),
+	 * or is of another generation than l.generation (ADR 0097).
 	 */
 	handOver(l: LeaseRow): Promise<void>;
 	/** Ends owner's leases now (a process that knows its earlier self stopped). */
@@ -179,13 +216,19 @@ export interface Store {
 	 * runs settled in other processes are not heard of.
 	 */
 	listen?(settled: (runId: string) => void): Promise<() => Promise<void>>;
-	/** Sets the drive lease l (act 0) unless another owner holds it unexpired at now; whether it did (ADR 0059). */
+	/**
+	 * Sets the drive lease l (act 0) unless another owner holds it unexpired
+	 * at now; whether it did (ADR 0059). Only for the run of l.generation,
+	 * checked in the same statement; a lease of another generation is an
+	 * earlier run's, and does not hold it (ADR 0097).
+	 */
 	claimDrive(l: LeaseRow, now: number): Promise<boolean>;
 	/**
-	 * Ends run's drive lease held by owner with token: removed, or (resume)
-	 * left expired and ownerless at now, for a tick to take up.
+	 * Ends the drive lease l (run, owner, attempt: its token, and
+	 * generation, all as held): removed, or (resume) left expired and
+	 * ownerless at now, for a tick to take up.
 	 */
-	endDrive(run: string, owner: string, token: number, now: number, resume: boolean): Promise<void>;
+	endDrive(l: LeaseRow, now: number, resume: boolean): Promise<void>;
 	/** Root runs (no parent) in creation order (ADR 0059). */
 	list(f: ListFilter): Promise<RunRow[]>;
 	/**
@@ -230,7 +273,7 @@ export function retryingStore(store: Store): Store {
 				try {
 					return await Reflect.apply(value, target, args);
 				} catch (e) {
-					if (e === callbackError || e instanceof ParentUnavailableError || e instanceof ChildrenUnsettledError || isWorkflowRetry(e)) throw e;
+					if (e === callbackError || e instanceof ParentUnavailableError || e instanceof ChildrenUnsettledError || e instanceof StaleRunError || isWorkflowRetry(e)) throw e;
 					throw new WorkflowRetryError(`kairo store: ${String((e as Error)?.message ?? e)}`, { cause: e });
 				}
 			};
@@ -296,8 +339,15 @@ function rateExpiry(r: SharedRateRow, now: number): number {
 	return expires;
 }
 
-/** Columns added to tables made before them: parent (ADR 0054), workflow and meta (ADR 0059). */
-const ADDED = ['parent', 'workflow', 'meta'];
+/**
+ * Columns added to tables made before them (table, column, type): parent
+ * (ADR 0054), workflow and meta (ADR 0059), created_order (ADR 0083), the
+ * generations (ADR 0097; NULL: made before them).
+ */
+const ADDED = (big: string): [string, string, string][] => [
+	['run', 'parent', 'TEXT'], ['run', 'workflow', 'TEXT'], ['run', 'meta', 'TEXT'], ['run', 'created_order', `${big} NOT NULL DEFAULT 0`],
+	['run', 'generation', 'TEXT'], ['run', 'parent_generation', 'TEXT'], ['timer', 'generation', 'TEXT'], ['lease', 'generation', 'TEXT'],
+];
 
 /** After the tables (and the columns added to older ones): the indexes for removal (ADR 0054) and listing (ADR 0059). */
 const DDL_REMOVAL = (p: string) => [
@@ -307,23 +357,55 @@ const DDL_REMOVAL = (p: string) => [
 	`CREATE INDEX IF NOT EXISTS ${p}run_roots_order ON ${p}run (created_order, created_at, id) WHERE parent IS NULL`,
 ];
 
-const RUN_COLS = 'id, plan, hash, state, input, status, output, error, seq, created_at, updated_at, parent, workflow, meta, created_order';
+const RUN_COLS = 'id, plan, hash, state, input, status, output, error, seq, created_at, updated_at, parent, workflow, meta, created_order, generation, parent_generation';
 const RUN_ORDER = 'created_order, created_at, id';
 const MAX_CREATION_ORDER = Number.MAX_SAFE_INTEGER;
 
-/** A new run's row, or the changes to it: workflow and meta are set once (ADR 0059). */
+/**
+ * A new run's row, or the changes to it: workflow, meta and the parent's
+ * generation are set once (ADR 0059, 0097); the generation is given to a
+ * run made before generations (the store keeps one already set).
+ */
 const PUT = (p: string, ph: (i: number) => string) =>
-	`INSERT INTO ${p}run (${RUN_COLS}) VALUES (${Array.from({ length: 15 }, (_, i) => ph(i + 1)).join(', ')})
+	`INSERT INTO ${p}run (${RUN_COLS}) VALUES (${Array.from({ length: 17 }, (_, i) => ph(i + 1)).join(', ')})
 	 ON CONFLICT (id) DO UPDATE SET state = excluded.state, status = excluded.status, output = excluded.output, error = excluded.error,
-	 seq = excluded.seq, updated_at = excluded.updated_at`;
+	 seq = excluded.seq, updated_at = excluded.updated_at, generation = excluded.generation`;
 
-/** One statement: of two processes claiming at once, one wins. */
+/**
+ * One statement: of two processes claiming at once, one wins. Only for the
+ * run of the lease's generation; a lease of another generation is an
+ * earlier run's (ADR 0097). Parameters: run, attempt, owner, until,
+ * generation, run, generation, now. The selected ones are typed: PostgreSQL
+ * takes an untyped parameter in a select list as text.
+ */
 const CLAIM = (p: string, ph: (i: number) => string) =>
-	`INSERT INTO ${p}lease (run, act, attempt, owner, until) VALUES (${ph(1)}, 0, ${ph(2)}, ${ph(3)}, ${ph(4)})
-	 ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until
-	 WHERE ${p}lease.owner = excluded.owner OR ${p}lease.until < ${ph(5)}`;
+	`INSERT INTO ${p}lease (run, act, attempt, owner, until, generation)
+	 SELECT CAST(${ph(1)} AS TEXT), 0, CAST(${ph(2)} AS BIGINT), CAST(${ph(3)} AS TEXT), CAST(${ph(4)} AS BIGINT), CAST(${ph(5)} AS TEXT) WHERE EXISTS (SELECT 1 FROM ${p}run WHERE id = ${ph(6)} AND generation = ${ph(7)})
+	 ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until, generation = excluded.generation
+	 WHERE ${p}lease.owner = excluded.owner OR ${p}lease.until < ${ph(8)} OR COALESCE(${p}lease.generation, '') <> excluded.generation`;
 
-const DRIVE_WHERE = (ph: (i: number) => string, from: number) => `WHERE run = ${ph(from)} AND act = 0 AND owner = ${ph(from + 1)} AND attempt = ${ph(from + 2)}`;
+const DRIVE_WHERE = (ph: (i: number) => string, from: number) =>
+	`WHERE run = ${ph(from)} AND act = 0 AND owner = ${ph(from + 1)} AND attempt = ${ph(from + 2)} AND COALESCE(generation, '') = ${ph(from + 3)}`;
+
+/** A step's or drive's lease, written with its generation; one of another generation is not replaced (ADR 0097). */
+const SET_LEASE = (p: string, ph: (i: number) => string) =>
+	`INSERT INTO ${p}lease (run, act, attempt, owner, until, generation) VALUES (${ph(1)}, ${ph(2)}, ${ph(3)}, ${ph(4)}, ${ph(5)}, ${ph(6)})
+	 ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until
+	 WHERE COALESCE(${p}lease.generation, '') = COALESCE(excluded.generation, '')`;
+
+const SET_TIMER = (p: string, ph: (i: number) => string) =>
+	`INSERT INTO ${p}timer (run, timer, act, at, generation) VALUES (${ph(1)}, ${ph(2)}, ${ph(3)}, ${ph(4)}, ${ph(5)})
+	 ON CONFLICT (run, timer) DO UPDATE SET act = excluded.act, at = excluded.at, generation = excluded.generation`;
+
+/** What a run made before generations keeps with it takes the generation it is given (ADR 0097): parameters generation, run. */
+const ADOPT = (p: string, ph: (i: number) => string) => [
+	`UPDATE ${p}timer SET generation = ${ph(1)} WHERE run = ${ph(2)} AND generation IS NULL`,
+	`UPDATE ${p}lease SET generation = ${ph(1)} WHERE run = ${ph(2)} AND generation IS NULL`,
+	`UPDATE ${p}run SET parent_generation = ${ph(1)} WHERE parent = ${ph(2)} AND parent_generation IS NULL`,
+];
+
+/** A generation as the tables keep it: none is NULL (ADR 0097). */
+const nullGen = (g: string | undefined): string | null => (g ? g : null);
 
 /** The query of list, and its parameters. */
 function listQuery(p: string, f: ListFilter, ph: (i: number) => string, after?: RunRow): [string, unknown[]] {
@@ -360,11 +442,24 @@ function runRow(r: any): RunRow | undefined {
 	if (!r) return undefined;
 	return { id: r.id, plan: r.plan, hash: r.hash, state: new Uint8Array(r.state), input: r.input ?? null, status: r.status, output: r.output, error: r.error,
 		seq: Number(r.seq), createdOrder: Number(r.created_order), createdAt: Number(r.created_at), updatedAt: Number(r.updated_at), parent: r.parent ?? null,
-		workflow: r.workflow ?? null, meta: r.meta ?? null };
+		workflow: r.workflow ?? null, meta: r.meta ?? null, generation: r.generation ?? '', parentGeneration: r.parent_generation ?? '' };
+}
+
+/** A timer row as the database gives it. */
+function timerRow(t: any): TimerRow {
+	return { run: t.run, timer: Number(t.timer), act: Number(t.act), at: Number(t.at), generation: t.generation ?? '' };
 }
 
 const DONE_SQL = `('completed', 'failed', 'cancelled')`;
 const DONE = new Set(['completed', 'failed', 'cancelled']);
+
+/**
+ * A child is made for the parent run of generation gen only (ADR 0097):
+ * parentGen is parentId's, read in the transaction ("": none, or no such run).
+ */
+function checkParentGeneration(parentGen: string, parentId: string, gen: string): void {
+	if (parentGen !== gen) throw new StaleRunError(`kairo: the work is for an earlier run of the same id: ${parentId}`);
+}
 
 function checkParent(parent: RunRow | undefined, parentId: string, childId: string): void {
 	let reason: string | undefined;
@@ -458,9 +553,10 @@ export class SQLiteStore implements Store {
 		this.db.exec('BEGIN IMMEDIATE');
 		try {
 			for (const q of DDL(this.p, 'BLOB', 'INTEGER')) this.db.exec(q);
-			const cols = this.db.prepare(`PRAGMA table_info(${this.p}run)`).all() as { name: string }[];
-			for (const col of ADDED) if (!cols.some((c) => c.name === col)) this.db.exec(`ALTER TABLE ${this.p}run ADD COLUMN ${col} TEXT`);
-			if (!cols.some((c) => c.name === 'created_order')) this.db.exec(`ALTER TABLE ${this.p}run ADD COLUMN created_order INTEGER NOT NULL DEFAULT 0`);
+			for (const [table, col, type] of ADDED('INTEGER')) {
+				const cols = this.db.prepare(`PRAGMA table_info(${this.p}${table})`).all() as { name: string }[];
+				if (!cols.some((c) => c.name === col)) this.db.exec(`ALTER TABLE ${this.p}${table} ADD COLUMN ${col} ${type}`);
+			}
 			this.db.exec(`INSERT INTO ${this.p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING`);
 			for (const q of DDL_REMOVAL(this.p)) this.db.exec(q);
 			this.db.exec('COMMIT');
@@ -472,28 +568,30 @@ export class SQLiteStore implements Store {
 		this.q = {
 			get: this.db.prepare(`SELECT ${RUN_COLS} FROM ${p}run WHERE id = ?`),
 			children: this.db.prepare(`SELECT ${RUN_COLS} FROM ${p}run WHERE parent = ? ORDER BY ${RUN_ORDER}`),
-			recoverableTimers: this.db.prepare(`SELECT run, timer, act, at FROM ${p}timer WHERE run = ? AND at <= ? ORDER BY at`),
-			recoverableLeases: this.db.prepare(`SELECT run, act, attempt, owner, until FROM ${p}lease WHERE run = ? AND act <> 0 AND until < ? ORDER BY until`),
+			generation: this.db.prepare(`SELECT generation FROM ${p}run WHERE id = ?`),
+			recoverableTimers: this.db.prepare(`SELECT run, timer, act, at, COALESCE(generation, '') AS generation FROM ${p}timer WHERE run = ? AND at <= ? ORDER BY at`),
+			recoverableLeases: this.db.prepare(`SELECT run, act, attempt, owner, until, COALESCE(generation, '') AS generation FROM ${p}lease
+				WHERE run = ? AND act <> 0 AND until < ? ORDER BY until`),
 			put: this.db.prepare(PUT(p, qmark)),
+			adopt: ADOPT(p, qmark).map((q) => this.db.prepare(q)),
 			claim: this.db.prepare(CLAIM(p, qmark)),
 			endDrive: this.db.prepare(`DELETE FROM ${p}lease ${DRIVE_WHERE(qmark, 1)}`),
 			resumeDrive: this.db.prepare(`UPDATE ${p}lease SET until = ?, owner = '' ${DRIVE_WHERE(qmark, 2)}`),
 			event: this.db.prepare(`INSERT INTO ${p}event (run, seq, body) VALUES (?, ?, ?)`),
-			setTimer: this.db.prepare(`INSERT INTO ${p}timer (run, timer, act, at) VALUES (?, ?, ?, ?) ON CONFLICT (run, timer) DO UPDATE SET at = excluded.at`),
-			delTimer: this.db.prepare(`DELETE FROM ${p}timer WHERE run = ? AND timer = ?`),
+			setTimer: this.db.prepare(SET_TIMER(p, qmark)),
+			delTimer: this.db.prepare(`DELETE FROM ${p}timer WHERE run = ? AND timer = ? AND COALESCE(generation, '') = ?`),
 			clearTimers: this.db.prepare(`DELETE FROM ${p}timer WHERE run = ?`),
-			due: this.db.prepare(`SELECT run, timer, act, at FROM ${p}timer WHERE at <= ? ORDER BY at LIMIT ?`),
-			setLease: this.db.prepare(`INSERT INTO ${p}lease (run, act, attempt, owner, until) VALUES (?, ?, ?, ?, ?)
-				ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until`),
-			endLease: this.db.prepare(`DELETE FROM ${p}lease WHERE run = ? AND act = ?`),
+			due: this.db.prepare(`SELECT run, timer, act, at, COALESCE(generation, '') AS generation FROM ${p}timer WHERE at <= ? ORDER BY at LIMIT ?`),
+			setLease: this.db.prepare(SET_LEASE(p, qmark)),
+			endLease: this.db.prepare(`DELETE FROM ${p}lease WHERE run = ? AND act = ? AND COALESCE(generation, '') = ?`),
 			clearLeases: this.db.prepare(`DELETE FROM ${p}lease WHERE run = ?`),
-			expired: this.db.prepare(`SELECT run, act, attempt, owner, until FROM ${p}lease WHERE until < ? ORDER BY until LIMIT ?`),
+			expired: this.db.prepare(`SELECT run, act, attempt, owner, until, COALESCE(generation, '') AS generation FROM ${p}lease WHERE until < ? ORDER BY until LIMIT ?`),
 			renew: this.db.prepare(`UPDATE ${p}lease SET until = ? WHERE owner = ?`),
 			expire: this.db.prepare(`UPDATE ${p}lease SET until = ? WHERE owner = ?`),
 			leaseOwners: this.db.prepare(`SELECT DISTINCT owner FROM ${p}lease WHERE until >= ? AND owner <> ''`),
 			nextTimer: this.db.prepare(`SELECT MIN(at) AS t FROM ${p}timer`),
 			nextLease: this.db.prepare(`SELECT MIN(until) AS t FROM ${p}lease`),
-			handOver: this.db.prepare(`UPDATE ${p}lease SET owner = ?, until = ? WHERE run = ? AND act = ? AND attempt = ?`),
+			handOver: this.db.prepare(`UPDATE ${p}lease SET owner = ?, until = ? WHERE run = ? AND act = ? AND attempt = ? AND COALESCE(generation, '') = ?`),
 			roots: this.db.prepare(ROOTS(p, '?', '?')),
 			isRoot: this.db.prepare(IS_ROOT(p, '?', '?')),
 			rmEvents: this.db.prepare(`DELETE FROM ${p}event WHERE run IN (${TREE(p, '?')})`),
@@ -536,28 +634,45 @@ export class SQLiteStore implements Store {
 		try {
 			const before = this.row(this.q.get.get(id));
 			const c = fn(before);
-			if (c.guardParent) checkParent(this.row(this.q.get.get(c.guardParent)), c.guardParent, id);
+			if (c.guardParent) {
+				const parent = this.row(this.q.get.get(c.guardParent));
+				checkParent(parent, c.guardParent, id);
+				if (!before && c.row && parent) c.row.parentGeneration = parent.generation;
+			}
+			if (c.guardParentGeneration && c.row) {
+				// The parent is not removed while the child is made: this
+				// transaction holds the write lock (ADR 0097).
+				const parentId = c.row.parent ?? '';
+				const gen: string = (this.q.generation.get(parentId) as { generation: string | null } | undefined)?.generation ?? '';
+				checkParentGeneration(gen, parentId, c.guardParentGeneration);
+				if (!before) c.row.parentGeneration = gen;
+			}
 			if (c.guardTreeSettled) checkTreeSettled(this.db, this.p, id);
 			let seq = before?.seq ?? 0;
 			for (const ev of c.events) this.q.event.run(id, seq++, JSON.stringify(ev));
 			if (c.row) {
 				const r = c.row;
-				if (before) r.createdOrder = before.createdOrder;
-				else if (r.parent || r.workflow) {
+				if (before) {
+					r.createdOrder = before.createdOrder;
+					r.parentGeneration = before.parentGeneration;
+					if (before.generation) r.generation = before.generation;
+				} else if (r.parent || r.workflow) {
 					const next = this.db.prepare(`UPDATE ${this.p}counter SET value = value + 1 WHERE name = 'run_order' AND value < ? RETURNING value`).get(MAX_CREATION_ORDER);
 					if (!next) throw new Error('kairo: creation order exhausted');
 					r.createdOrder = Number(next.value);
 				}
-				this.q.put.run(r.id, r.plan, r.hash, r.state, r.input, r.status, r.output, r.error, seq, r.createdAt, r.updatedAt, r.parent, r.workflow, r.meta, r.createdOrder ?? 0);
+				this.q.put.run(r.id, r.plan, r.hash, r.state, r.input, r.status, r.output, r.error, seq, r.createdAt, r.updatedAt, r.parent, r.workflow, r.meta, r.createdOrder ?? 0,
+					nullGen(r.generation), nullGen(r.parentGeneration));
+				if (c.adoptGeneration && r.generation) for (const q of this.q.adopt) q.run(r.generation, id);
 			}
 			if (c.clearTimers) {
 				this.q.clearTimers.run(id);
 				this.q.clearLeases.run(id);
 			}
-			for (const t of c.deleteTimers ?? []) this.q.delTimer.run(id, t);
-			for (const t of c.setTimers ?? []) this.q.setTimer.run(t.run, t.timer, t.act, t.at);
-			for (const a of c.endLeases ?? []) this.q.endLease.run(id, a);
-			for (const l of c.setLeases ?? []) this.q.setLease.run(l.run, l.act, l.attempt, l.owner, l.until);
+			for (const t of c.deleteTimers ?? []) this.q.delTimer.run(id, t, c.generation ?? '');
+			for (const t of c.setTimers ?? []) this.q.setTimer.run(t.run, t.timer, t.act, t.at, nullGen(t.generation));
+			for (const a of c.endLeases ?? []) this.q.endLease.run(id, a, c.generation ?? '');
+			for (const l of c.setLeases ?? []) this.q.setLease.run(l.run, l.act, l.attempt, l.owner, l.until, nullGen(l.generation));
 			if (c.sharedRates?.length) {
 				const now = this.storeNow();
 				for (const rate of [...c.sharedRates].sort((a, b) => a.destination.localeCompare(b.destination))) this.settleRate(rate, now);
@@ -649,7 +764,7 @@ export class SQLiteStore implements Store {
 	}
 
 	async dueTimers(now: number, limit: number): Promise<TimerRow[]> {
-		return this.q.due.all(now, limit).map((t: any) => ({ run: t.run, timer: Number(t.timer), act: Number(t.act), at: Number(t.at) }));
+		return this.q.due.all(now, limit).map(timerRow);
 	}
 
 	async expiredLeases(now: number, limit: number): Promise<LeaseRow[]> {
@@ -659,7 +774,7 @@ export class SQLiteStore implements Store {
 	async recoverable(run: string, now: number): Promise<{ leases: LeaseRow[]; timers: TimerRow[] }> {
 		return {
 			leases: this.q.recoverableLeases.all(run, now).map(lease),
-			timers: this.q.recoverableTimers.all(run, now).map((t: any) => ({ run: t.run, timer: Number(t.timer), act: Number(t.act), at: Number(t.at) })),
+			timers: this.q.recoverableTimers.all(run, now).map(timerRow),
 		};
 	}
 
@@ -672,7 +787,7 @@ export class SQLiteStore implements Store {
 	}
 
 	async handOver(l: LeaseRow): Promise<void> {
-		this.q.handOver.run(l.owner, l.until, l.run, l.act, l.attempt);
+		this.q.handOver.run(l.owner, l.until, l.run, l.act, l.attempt, l.generation ?? '');
 	}
 
 	async expireLeases(owner: string, now: number): Promise<void> {
@@ -688,12 +803,13 @@ export class SQLiteStore implements Store {
 	}
 
 	async claimDrive(l: LeaseRow, now: number): Promise<boolean> {
-		return Number(this.q.claim.run(l.run, l.attempt, l.owner, l.until, now).changes) > 0;
+		const gen = l.generation ?? '';
+		return Number(this.q.claim.run(l.run, l.attempt, l.owner, l.until, gen, l.run, gen, now).changes) > 0;
 	}
 
-	async endDrive(run: string, owner: string, token: number, now: number, resume: boolean): Promise<void> {
-		if (resume) this.q.resumeDrive.run(now - 1, run, owner, token);
-		else this.q.endDrive.run(run, owner, token);
+	async endDrive(l: LeaseRow, now: number, resume: boolean): Promise<void> {
+		if (resume) this.q.resumeDrive.run(now - 1, l.run, l.owner, l.attempt, l.generation ?? '');
+		else this.q.endDrive.run(l.run, l.owner, l.attempt, l.generation ?? '');
 	}
 
 	async list(f: ListFilter): Promise<RunRow[]> {
@@ -783,7 +899,7 @@ function earliest(a: unknown, b: unknown): number | null {
 }
 
 function lease(l: any): LeaseRow {
-	return { run: l.run, act: Number(l.act), attempt: Number(l.attempt), owner: l.owner, until: Number(l.until) };
+	return { run: l.run, act: Number(l.act), attempt: Number(l.attempt), owner: l.owner, until: Number(l.until), generation: l.generation ?? '' };
 }
 
 /** A client of the pool (node-postgres's pg.Client fits). */
@@ -825,8 +941,7 @@ export class PostgresStore implements Store {
 			await c.query(`SELECT pg_advisory_lock(${key})`, [this.p]);
 			try {
 				for (const q of DDL(this.p, 'BYTEA', 'BIGINT')) await c.query(q);
-				for (const col of ADDED) await c.query(`ALTER TABLE ${this.p}run ADD COLUMN IF NOT EXISTS ${col} TEXT`);
-				await c.query(`ALTER TABLE ${this.p}run ADD COLUMN IF NOT EXISTS created_order BIGINT NOT NULL DEFAULT 0`);
+				for (const [table, col, type] of ADDED('BIGINT')) await c.query(`ALTER TABLE ${this.p}${table} ADD COLUMN IF NOT EXISTS ${col} ${type}`);
 				await c.query(`INSERT INTO ${this.p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING`);
 				for (const q of DDL_REMOVAL(this.p)) await c.query(q);
 			} finally {
@@ -881,6 +996,15 @@ export class PostgresStore implements Store {
 			if (ch.guardParent) {
 				const parent = this.row((await c.query(`SELECT ${RUN_COLS} FROM ${p}run WHERE id = $1 FOR UPDATE`, [ch.guardParent])).rows[0]);
 				checkParent(parent, ch.guardParent, id);
+				if (!before && ch.row && parent) ch.row.parentGeneration = parent.generation;
+			}
+			if (ch.guardParentGeneration && ch.row) {
+				// The parent is not removed while the child is made: this
+				// transaction shares the parent row's lock (ADR 0097).
+				const parentId = ch.row.parent ?? '';
+				const gen: string = (await c.query(`SELECT generation FROM ${p}run WHERE id = $1 FOR SHARE`, [parentId])).rows[0]?.generation ?? '';
+				checkParentGeneration(gen, parentId, ch.guardParentGeneration);
+				if (!before) ch.row.parentGeneration = gen;
 			}
 			if (ch.guardTreeSettled) {
 				const unsettled = (await c.query(`WITH RECURSIVE tree(id) AS (
@@ -893,8 +1017,11 @@ export class PostgresStore implements Store {
 			for (const ev of ch.events) await c.query(`INSERT INTO ${p}event (run, seq, body) VALUES ($1, $2, $3)`, [id, seq++, JSON.stringify(ev)]);
 			if (ch.row) {
 				const r = ch.row;
-				if (before) r.createdOrder = before.createdOrder;
-				else if (r.parent || r.workflow) {
+				if (before) {
+					r.createdOrder = before.createdOrder;
+					r.parentGeneration = before.parentGeneration;
+					if (before.generation) r.generation = before.generation;
+				} else if (r.parent || r.workflow) {
 					const next = (await c.query(`UPDATE ${p}counter SET value = value + 1 WHERE name = 'run_order' AND value < $1 RETURNING value`, [MAX_CREATION_ORDER])).rows[0];
 					if (!next) throw new Error('kairo: creation order exhausted');
 					r.createdOrder = Number(next.value);
@@ -902,21 +1029,19 @@ export class PostgresStore implements Store {
 				// A new run's row: two submissions racing for one id insert it
 				// once; the loser's insert fails and its transaction rolls back.
 				await c.query(PUT(p, dollar),
-					[r.id, r.plan, r.hash, Buffer.from(r.state), r.input, r.status, r.output, r.error, seq, r.createdAt, r.updatedAt, r.parent, r.workflow, r.meta, r.createdOrder ?? 0]);
+					[r.id, r.plan, r.hash, Buffer.from(r.state), r.input, r.status, r.output, r.error, seq, r.createdAt, r.updatedAt, r.parent, r.workflow, r.meta, r.createdOrder ?? 0,
+						nullGen(r.generation), nullGen(r.parentGeneration)]);
+				if (ch.adoptGeneration && r.generation) for (const q of ADOPT(p, dollar)) await c.query(q, [r.generation, id]);
 			}
 			if (ch.clearTimers) {
 				await c.query(`DELETE FROM ${p}timer WHERE run = $1`, [id]);
 				await c.query(`DELETE FROM ${p}lease WHERE run = $1`, [id]);
 			}
-			for (const a of ch.endLeases ?? []) await c.query(`DELETE FROM ${p}lease WHERE run = $1 AND act = $2`, [id, a]);
-			for (const l of ch.setLeases ?? [])
-				await c.query(`INSERT INTO ${p}lease (run, act, attempt, owner, until) VALUES ($1, $2, $3, $4, $5)
-					ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until`,
-					[l.run, l.act, l.attempt, l.owner, l.until]);
-			for (const t of ch.deleteTimers ?? []) await c.query(`DELETE FROM ${p}timer WHERE run = $1 AND timer = $2`, [id, t]);
-			for (const t of ch.setTimers ?? [])
-				await c.query(`INSERT INTO ${p}timer (run, timer, act, at) VALUES ($1, $2, $3, $4) ON CONFLICT (run, timer) DO UPDATE SET at = excluded.at`,
-					[t.run, t.timer, t.act, t.at]);
+			for (const t of ch.deleteTimers ?? [])
+				await c.query(`DELETE FROM ${p}timer WHERE run = $1 AND timer = $2 AND COALESCE(generation, '') = $3`, [id, t, ch.generation ?? '']);
+			for (const t of ch.setTimers ?? []) await c.query(SET_TIMER(p, dollar), [t.run, t.timer, t.act, t.at, nullGen(t.generation)]);
+			for (const a of ch.endLeases ?? []) await c.query(`DELETE FROM ${p}lease WHERE run = $1 AND act = $2 AND COALESCE(generation, '') = $3`, [id, a, ch.generation ?? '']);
+			for (const l of ch.setLeases ?? []) await c.query(SET_LEASE(p, dollar), [l.run, l.act, l.attempt, l.owner, l.until, nullGen(l.generation)]);
 			if (ch.sharedRates?.length) {
 				const now = await this.storeNow(c);
 				for (const rate of [...ch.sharedRates].sort((a, b) => a.destination.localeCompare(b.destination))) await this.settleRate(c, rate, now);
@@ -1017,25 +1142,26 @@ export class PostgresStore implements Store {
 	}
 
 	async dueTimers(now: number, limit: number): Promise<TimerRow[]> {
-		const r = await this.pool.query(`SELECT run, timer, act, at FROM ${this.p}timer WHERE at <= $1 ORDER BY at LIMIT $2`, [now, limit]);
-		return r.rows.map((t: any) => ({ run: t.run, timer: Number(t.timer), act: Number(t.act), at: Number(t.at) }));
+		const r = await this.pool.query(`SELECT run, timer, act, at, COALESCE(generation, '') AS generation FROM ${this.p}timer WHERE at <= $1 ORDER BY at LIMIT $2`, [now, limit]);
+		return r.rows.map(timerRow);
 	}
 
 	async expiredLeases(now: number, limit: number): Promise<LeaseRow[]> {
-		const r = await this.pool.query(`SELECT run, act, attempt, owner, until FROM ${this.p}lease WHERE until < $1 ORDER BY until LIMIT $2`, [now, limit]);
+		const r = await this.pool.query(`SELECT run, act, attempt, owner, until, COALESCE(generation, '') AS generation FROM ${this.p}lease WHERE until < $1 ORDER BY until LIMIT $2`,
+			[now, limit]);
 		return r.rows.map(lease);
 	}
 
 	async recoverable(run: string, now: number): Promise<{ leases: LeaseRow[]; timers: TimerRow[] }> {
 		const leases = await this.pool.query(
-			`SELECT run, act, attempt, owner, until FROM ${this.p}lease WHERE run = $1 AND act <> 0 AND until < $2 ORDER BY until`,
+			`SELECT run, act, attempt, owner, until, COALESCE(generation, '') AS generation FROM ${this.p}lease WHERE run = $1 AND act <> 0 AND until < $2 ORDER BY until`,
 			[run, now],
 		);
-		const timers = await this.pool.query(`SELECT run, timer, act, at FROM ${this.p}timer WHERE run = $1 AND at <= $2 ORDER BY at`, [run, now]);
-		return {
-			leases: leases.rows.map(lease),
-			timers: timers.rows.map((t: any) => ({ run: t.run, timer: Number(t.timer), act: Number(t.act), at: Number(t.at) })),
-		};
+		const timers = await this.pool.query(
+			`SELECT run, timer, act, at, COALESCE(generation, '') AS generation FROM ${this.p}timer WHERE run = $1 AND at <= $2 ORDER BY at`,
+			[run, now],
+		);
+		return { leases: leases.rows.map(lease), timers: timers.rows.map(timerRow) };
 	}
 
 	async renewLeases(owner: string, until: number): Promise<void> {
@@ -1056,13 +1182,15 @@ export class PostgresStore implements Store {
 	}
 
 	async claimDrive(l: LeaseRow, now: number): Promise<boolean> {
-		const r = await this.pool.query(`${CLAIM(this.p, dollar)} RETURNING run`, [l.run, l.attempt, l.owner, l.until, now]);
+		const gen = l.generation ?? '';
+		const r = await this.pool.query(`${CLAIM(this.p, dollar)} RETURNING run`, [l.run, l.attempt, l.owner, l.until, gen, l.run, gen, now]);
 		return r.rows.length > 0;
 	}
 
-	async endDrive(run: string, owner: string, token: number, now: number, resume: boolean): Promise<void> {
-		if (resume) await this.pool.query(`UPDATE ${this.p}lease SET until = $1, owner = '' ${DRIVE_WHERE(dollar, 2)}`, [now - 1, run, owner, token]);
-		else await this.pool.query(`DELETE FROM ${this.p}lease ${DRIVE_WHERE(dollar, 1)}`, [run, owner, token]);
+	async endDrive(l: LeaseRow, now: number, resume: boolean): Promise<void> {
+		const gen = l.generation ?? '';
+		if (resume) await this.pool.query(`UPDATE ${this.p}lease SET until = $1, owner = '' ${DRIVE_WHERE(dollar, 2)}`, [now - 1, l.run, l.owner, l.attempt, gen]);
+		else await this.pool.query(`DELETE FROM ${this.p}lease ${DRIVE_WHERE(dollar, 1)}`, [l.run, l.owner, l.attempt, gen]);
 	}
 
 	async list(f: ListFilter): Promise<RunRow[]> {
@@ -1079,7 +1207,8 @@ export class PostgresStore implements Store {
 	}
 
 	async handOver(l: LeaseRow): Promise<void> {
-		await this.pool.query(`UPDATE ${this.p}lease SET owner = $1, until = $2 WHERE run = $3 AND act = $4 AND attempt = $5`, [l.owner, l.until, l.run, l.act, l.attempt]);
+		await this.pool.query(`UPDATE ${this.p}lease SET owner = $1, until = $2 WHERE run = $3 AND act = $4 AND attempt = $5 AND COALESCE(generation, '') = $6`,
+			[l.owner, l.until, l.run, l.act, l.attempt, l.generation ?? '']);
 	}
 
 	/** One connection of the pool, kept to LISTEN for settled runs. */

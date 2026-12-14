@@ -37,6 +37,13 @@ type RunRow struct {
 	// Meta is what the application gave it when it started (ADR 0059).
 	Workflow string
 	Meta     json.RawMessage // nil: NULL
+	// Generation tells this run apart from earlier runs of the same id
+	// (ADR 0097): random, set when the run is made. Empty: a run made
+	// before generations, given one before it goes on.
+	Generation string
+	// ParentGeneration is Parent's Generation when this run was made under
+	// it (empty: no parent, or made before generations).
+	ParentGeneration string
 }
 
 const maxCreationOrder int64 = 1<<53 - 1
@@ -59,6 +66,8 @@ type TimerRow struct {
 	Timer uint32
 	Act   uint32
 	At    int64
+	// Generation is the run's that armed it (ADR 0097).
+	Generation string
 }
 
 // LeaseRow is a step held by a process while it runs (ADR 0051). Act 0
@@ -70,6 +79,8 @@ type LeaseRow struct {
 	Attempt int32
 	Owner   string
 	Until   int64 // unix ms: past it, the owner is taken to have stopped
+	// Generation is the run's the lease is for (ADR 0097).
+	Generation string
 }
 
 // Changes is what a transaction on a run writes, computed from the row as
@@ -80,16 +91,29 @@ type Changes struct {
 	// GuardParent atomically requires this run to be an unfinished workflow
 	// before a new child row is written (ADR 0065).
 	GuardParent string
+	// GuardParentGeneration atomically requires the new child's parent
+	// (Row.Parent) to be the run of this generation (ADR 0097): a workflow
+	// driven for an earlier run of its id makes no child of the current one.
+	GuardParentGeneration string
 	// GuardTreeSettled requires every descendant to be finished before this
 	// workflow's terminal state is written (ADR 0062, 0065).
 	GuardTreeSettled bool
 	SetTimers        []TimerRow
-	DeleteTimers     []uint32
+	// DeleteTimers: timers of Generation that are removed.
+	DeleteTimers []uint32
 	// Clear drops every timer and lease of the run (it ended).
-	Clear     bool
-	SetLeases []LeaseRow
-	// EndLeases: steps (acts) whose leases end; their outcome is in.
+	Clear bool
+	// AdoptGeneration: Row gives a run made before generations its
+	// generation (ADR 0097). Its timers and leases, and its children's
+	// ParentGeneration, that have none take it in the same transaction:
+	// kept while the run is (removed with it), they are its.
+	AdoptGeneration bool
+	SetLeases       []LeaseRow
+	// EndLeases: steps (acts) whose leases end; their outcome is in. Only
+	// leases of Generation end (ADR 0097).
 	EndLeases []uint32
+	// Generation is the run's the changes are for.
+	Generation string
 	// Notify: the run settled; tell the listeners at commit.
 	Notify      bool
 	SharedRates []SharedRateSettlement
@@ -145,6 +169,19 @@ var ErrParentUnavailable = errors.New("kairo: parent workflow is unavailable")
 
 var errChildrenUnsettled = errors.New("kairo: children changed while settling the workflow")
 
+// errStaleRun: work for an earlier run of an id, the id since used again
+// by another run (ADR 0097). It changes nothing of the current run.
+var errStaleRun = errors.New("kairo: the work is for an earlier run of the same id")
+
+// checkParentGeneration: a child made for the parent run of generation gen
+// (ADR 0097).
+func checkParentGeneration(parent *RunRow, parentID, gen string) error {
+	if gen == "" || (parent != nil && parent.Generation == gen) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", errStaleRun, parentID)
+}
+
 func checkParent(parent *RunRow, parentID, childID string) error {
 	var reason string
 	switch {
@@ -184,7 +221,8 @@ type Store interface {
 	// earlier self stopped).
 	ExpireLeases(ctx context.Context, owner string, now int64) error
 	// HandOver gives a step's lease to l.Owner until l.Until (ADR 0052);
-	// nothing if the lease is gone.
+	// nothing if the lease is gone or is of another generation than
+	// l.Generation (ADR 0097).
 	HandOver(ctx context.Context, l LeaseRow) error
 	// NextWake is when something is next to do: the earliest timer or
 	// lease expiry (ADR 0053); ok false if neither.
@@ -193,12 +231,15 @@ type Store interface {
 	// limit; returns how many.
 	RemoveFinished(ctx context.Context, cutoff int64, limit int) (int, error)
 	// ClaimDrive sets the drive lease l (act 0) unless another owner holds
-	// it unexpired at now; ok says whether it did (ADR 0059).
+	// it unexpired at now; ok says whether it did (ADR 0059). Only for the
+	// run of l.Generation, checked in the same statement; a lease of
+	// another generation is an earlier run's, and does not hold it (ADR
+	// 0097).
 	ClaimDrive(ctx context.Context, l LeaseRow, now int64) (ok bool, err error)
-	// EndDrive ends the drive lease of run held by owner with token: it is
-	// removed, or (resume) left expired at now, owned by none (renewals do
-	// not touch it), for a tick to take up.
-	EndDrive(ctx context.Context, run, owner string, token int32, now int64, resume bool) error
+	// EndDrive ends the drive lease l (Run, Owner, Attempt: its token, and
+	// Generation, all as held): it is removed, or (resume) left expired at
+	// now, owned by none (renewals do not touch it), for a tick to take up.
+	EndDrive(ctx context.Context, l LeaseRow, now int64, resume bool) error
 	// List returns root runs (no parent) in creation order (ADR 0059).
 	List(ctx context.Context, f ListFilter) ([]RunRow, error)
 	Close() error
@@ -222,7 +263,7 @@ type retryStore struct{ Store }
 // would otherwise be handed over to nobody for a lease period, so that the
 // process of the same name, opened again, could not take it up (issue #178).
 func storeRetry(ctx context.Context, err error) error {
-	if err == nil || errors.Is(err, ErrParentUnavailable) || errors.Is(err, errChildrenUnsettled) || retryWorkflow(err) {
+	if err == nil || errors.Is(err, ErrParentUnavailable) || errors.Is(err, errChildrenUnsettled) || errors.Is(err, errStaleRun) || retryWorkflow(err) {
 		return err
 	}
 	if cerr := ctx.Err(); cerr != nil {
@@ -298,8 +339,8 @@ func (s retryStore) ClaimDrive(ctx context.Context, l LeaseRow, now int64) (bool
 	ok, err := s.Store.ClaimDrive(ctx, l, now)
 	return ok, storeRetry(ctx, err)
 }
-func (s retryStore) EndDrive(ctx context.Context, run, owner string, token int32, now int64, resume bool) error {
-	return storeRetry(ctx, s.Store.EndDrive(ctx, run, owner, token, now, resume))
+func (s retryStore) EndDrive(ctx context.Context, l LeaseRow, now int64, resume bool) error {
+	return storeRetry(ctx, s.Store.EndDrive(ctx, l, now, resume))
 }
 func (s retryStore) List(ctx context.Context, f ListFilter) ([]RunRow, error) {
 	r, err := s.Store.List(ctx, f)

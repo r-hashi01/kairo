@@ -15,8 +15,9 @@ export interface Backend {
 	registerPlan(definition: { name: string; [k: string]: unknown }): Promise<void>;
 	/** Starts a run, or finds it: the run id is an idempotency key. Runs are durable. */
 	/** parent: the unfinished workflow that owns this run (ADR 0054, 0067). */
-	/** workflow and meta identify root code workflows; drive and then are embedded-only. */
-	run(plan: string, input: unknown, opts: RunStart): Promise<{ run_id: string; existing: boolean }>;
+	/** workflow and meta identify root code workflows; drive, then and parentGen are embedded-only. */
+	/** generation: the embedded runtime's, of the run made or found (ADR 0097; "" for one made before generations). */
+	run(plan: string, input: unknown, opts: RunStart): Promise<{ run_id: string; existing: boolean; generation?: string }>;
 	/** Keeps a workflow's calls while it runs, however long (the embedded runtime, ADR 0054). */
 	readonly keepsCalls?: boolean;
 	/** Throws KairoError 404 for a run that does not exist. With input: the run's input too (ADR 0060). */
@@ -25,12 +26,19 @@ export interface Backend {
 	/** Like wait, but a run stopped for review (blocked) is waited past, until its review settles it (the embedded runtime; kairod's wait already does). */
 	waitDone?(runId: string, signal?: AbortSignal): Promise<RunInfo>;
 	waitQuiescent?(runId: string, signal?: AbortSignal): Promise<RunInfo>;
-	signal(runId: string, name: string, payload: unknown): Promise<void>;
+	/** gen (embedded): the generation of the run of runId it is for (ADR 0097; absent: whichever run has the id). */
+	signal(runId: string, name: string, payload: unknown, gen?: string): Promise<void>;
 	applySignal?(runId: string, name: string, payload: unknown, signalId: string, onlyIfWaiting: boolean): Promise<{ applied: boolean; duplicate?: boolean; early?: boolean }>;
 	children(runId: string): Promise<RunInfo[]>;
 	list(opts?: { workflow?: string; status?: string; since?: number; until?: number; after?: string; limit?: number }): Promise<RunInfo[]>;
-	finish?(runId: string, payload: unknown): Promise<void>;
-	cancel(runId: string): Promise<void>;
+	/** gen: as for signal. */
+	finish?(runId: string, payload: unknown, gen?: string): Promise<void>;
+	/**
+	 * Embedded (ADR 0097): with gen, cancels the run of runId of that
+	 * generation; with parentGen, runId only if it is a child of the parent
+	 * run of that generation. Absent: whichever run has the id.
+	 */
+	cancel(runId: string, of?: { gen?: string; parentGen?: string }): Promise<void>;
 	/** Settles a step stopped for review; an attempt out under weakened settings is embedded-only (ADR 0060, 0066). */
 	resolve?(runId: string, output: unknown, error?: string): Promise<void>;
 	drain?(signal?: AbortSignal): Promise<void>;
@@ -46,8 +54,8 @@ export interface Backend {
 	claimWorkflow?(workflows: Record<string, string[]>, runId?: string, timeoutMs?: number): Promise<DriveClaim | undefined>;
 	releaseWorkflow?(claim: DriveClaim, retry?: boolean): Promise<void>;
 	clearDue?(now: number): void;
-	/** Embedded only: the outcome of a step that ran elsewhere (ADR 0052). */
-	complete?(runId: string, act: number, attempt: number, result: Result): Promise<void>;
+	/** Embedded only: the outcome of a step that ran elsewhere (ADR 0052), for the run of generation gen (ADR 0097; "": none). */
+	complete?(runId: string, act: number, attempt: number, result: Result, gen?: string): Promise<void>;
 }
 
 export interface HttpBackendOptions {
@@ -399,8 +407,8 @@ export class EmbeddedBackend implements Backend {
 		return this.runtime.waitDone(runId, signal);
 	}
 
-	signal(runId: string, name: string, payload: unknown) {
-		return this.runtime.signal(runId, name, payload);
+	signal(runId: string, name: string, payload: unknown, gen?: string) {
+		return gen ? this.runtime.signalGen(runId, gen, name, payload) : this.runtime.signal(runId, name, payload);
 	}
 
 	children(runId: string) {
@@ -411,8 +419,9 @@ export class EmbeddedBackend implements Backend {
 		return this.runtime.list(opts);
 	}
 
-	cancel(runId: string) {
-		return this.runtime.cancel(runId);
+	cancel(runId: string, of?: { gen?: string; parentGen?: string }) {
+		if (of?.parentGen) return this.runtime.cancelChild(runId, of.parentGen);
+		return this.runtime.cancelGen(runId, of?.gen ?? '');
 	}
 
 	resolve(runId: string, output: unknown, error?: string) {
@@ -439,7 +448,7 @@ export class EmbeddedBackend implements Backend {
 		return this.runtime.nextWake();
 	}
 
-	complete(runId: string, act: number, attempt: number, result: Result): Promise<void> {
-		return this.runtime.complete(runId, act, attempt, result);
+	complete(runId: string, act: number, attempt: number, result: Result, gen = ''): Promise<void> {
+		return this.runtime.complete(runId, act, attempt, result, gen);
 	}
 }

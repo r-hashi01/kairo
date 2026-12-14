@@ -53,12 +53,12 @@ class CancelBeforeDone:
     def __getattr__(self, name):
         return getattr(self.backend, name)
 
-    async def finish(self, run_id: str, payload) -> None:
+    async def finish(self, run_id: str, payload, **kw) -> None:
         if not self.once:
             self.once = True
             await self.backend.cancel(run_id)
             await self.backend.wait(run_id)
-        await self.backend.finish(run_id, payload)
+        await self.backend.finish(run_id, payload, **kw)
 
 
 class CancelDuringLateReplay:
@@ -72,11 +72,11 @@ class CancelDuringLateReplay:
         self.child_entered = asyncio.Event()
         self.release_child = asyncio.Event()
 
-    async def cancel(self, run_id: str) -> None:
+    async def cancel(self, run_id: str, **kw) -> None:
         if run_id == self.child_id:
             self.child_entered.set()
             await self.release_child.wait()
-        await self._cancel(run_id)
+        await self._cancel(run_id, **kw)
 
 
 class TickSerializationTest(unittest.TestCase):

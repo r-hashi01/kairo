@@ -59,6 +59,8 @@ type RunInfo struct {
 	// trimmed: finished, its result no longer kept (kairod, ADR 0027).
 	trimmed bool
 	nextAt  int64 // kairod quiescent response (ADR 0069)
+	// generation and parentGeneration are the run's (ADR 0097), internal.
+	generation, parentGeneration string
 }
 
 // Finished reports whether the run is over (completed, failed or
@@ -75,7 +77,8 @@ func info(row *RunRow) RunInfo {
 		_, version, _, _ = workflowOf(row.Input)
 	}
 	return RunInfo{Version: version, RunID: row.ID, Plan: row.Plan, Status: row.Status, Input: row.Input, Output: row.Output, Error: row.Error, Parent: row.Parent,
-		Workflow: row.Workflow, Meta: row.Meta, Created: time.UnixMilli(row.CreatedAt), Updated: time.UnixMilli(row.UpdatedAt)}
+		Workflow: row.Workflow, Meta: row.Meta, Created: time.UnixMilli(row.CreatedAt), Updated: time.UnixMilli(row.UpdatedAt),
+		generation: row.Generation, parentGeneration: row.ParentGeneration}
 }
 
 // task is a dispatched step, as an action handler gets it.
@@ -85,6 +88,9 @@ type task struct {
 	Attempt                                     int32
 	Input                                       json.RawMessage
 	Callback                                    string
+	// Generation is the run's the step is of (ADR 0097): its outcome
+	// applies to that run only.
+	Generation string
 }
 
 // result is a step's outcome.
@@ -363,6 +369,16 @@ type runSpec struct {
 	// guardParent atomically requires parent to be an unfinished workflow
 	// when this run is first created (ADR 0065).
 	guardParent bool
+	// parentGen, for a run a workflow's drive makes: the generation of the
+	// parent run it drives. The run is made only under that run (ADR 0097).
+	parentGen string
+	// genOut, if set, is given the generation of the run made or found
+	// ("" for one made before generations).
+	genOut *string
+	// existingGen, if set: the run of this generation is found, and none is
+	// made (ADR 0097). Gone, or made again since: errStaleRun, checked in
+	// the transaction that would make it. For a drive of a run of the id.
+	existingGen string
 	workflow    string
 	meta        json.RawMessage
 	// drive, for a workflow run: its drive lease, set with its start
@@ -392,10 +408,13 @@ func (r *runtime) run(ctx context.Context, plan string, input any, runID string,
 			return false, err
 		}
 	}
-	existing, err = r.process(ctx, runID, append([]wasmcore.Event{ev}, spec.then...), &startInfo{plan: p, at: at, runSpec: spec})
-	if err != nil {
+	existing, err = r.process(ctx, runID, anyRun, append([]wasmcore.Event{ev}, spec.then...), &startInfo{plan: p, at: at, runSpec: spec})
+	if err != nil && !errors.Is(err, errStaleRun) {
 		// Two processes starting one id at once: the one that lost finds it.
 		if row, gerr := r.store.Get(ctx, runID); gerr == nil && row != nil {
+			if spec.genOut != nil {
+				*spec.genOut = row.Generation // not the attempt rolled back
+			}
 			return true, nil
 		}
 	}
@@ -514,13 +533,58 @@ func (r *runtime) signalApplied(ctx context.Context, runID, name string, payload
 	if err != nil {
 		return false, err
 	}
-	report, err := r.processReported(ctx, runID, []wasmcore.Event{{Kind: "signal", At: r.now(), Name: name, Data: data, Meta: meta}}, nil)
+	return r.signalData(ctx, runID, anyRun, name, data, meta)
+}
+
+// signalGen applies signal name to the run of runID of generation gen
+// (ADR 0097).
+func (r *runtime) signalGen(ctx context.Context, runID, gen, name string, payload any) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = r.signalData(ctx, runID, gen, name, data, nil)
+	return err
+}
+
+// signalData applies signal name (data: its payload, JSON) to the run of
+// runID of generation gen (ADR 0097).
+func (r *runtime) signalData(ctx context.Context, runID, gen, name string, data, meta json.RawMessage) (bool, error) {
+	report, err := r.processReported(ctx, runID, gen, []wasmcore.Event{{Kind: "signal", At: r.now(), Name: name, Data: data, Meta: meta}}, nil)
 	return report.applied, err
 }
 
 func (r *runtime) cancel(ctx context.Context, runID string) error {
-	_, err := r.process(ctx, runID, []wasmcore.Event{{Kind: "cancel", At: r.now(), Err: "cancelled"}}, nil)
+	return r.cancelGen(ctx, runID, anyRun)
+}
+
+// cancelGen cancels the run of runID of generation gen (ADR 0097; "":
+// whichever run has the id).
+func (r *runtime) cancelGen(ctx context.Context, runID, gen string) error {
+	_, err := r.process(ctx, runID, orAny(gen), []wasmcore.Event{{Kind: "cancel", At: r.now(), Err: "cancelled"}}, nil)
 	return err
+}
+
+// cancelChild cancels run runID if it is a child of the parent run of
+// generation parentGen (ADR 0097): one made for an earlier run of the
+// parent's id is not this parent's. parentGen "": any.
+func (r *runtime) cancelChild(ctx context.Context, runID, parentGen string) error {
+	if parentGen == "" {
+		return r.cancel(ctx, runID)
+	}
+	_, err := r.processIf(ctx, runID, anyRun, []wasmcore.Event{{Kind: "cancel", At: r.now(), Err: "cancelled"}}, nil, nil, func(row *RunRow) bool {
+		return row != nil && row.ParentGeneration == parentGen
+	})
+	return err
+}
+
+// orAny is gen, or anyRun for a run read without one (made before
+// generations: given one as the work applies).
+func orAny(gen string) string {
+	if gen == "" {
+		return anyRun
+	}
+	return gen
 }
 
 // resolve settles a step stopped for review (ADR 0058): it took effect
@@ -556,7 +620,7 @@ func (r *runtime) resolve(ctx context.Context, runID string, output any, errMsg 
 			return err
 		}
 	}
-	_, err = r.process(ctx, runID, []wasmcore.Event{ev}, nil)
+	_, err = r.process(ctx, runID, orAny(row.Generation), []wasmcore.Event{ev}, nil)
 	return err
 }
 
@@ -571,6 +635,19 @@ func (r *runtime) tick(ctx context.Context) error {
 	leases, err := r.store.ExpiredLeases(ctx, r.now(), 1000)
 	if err != nil {
 		return err
+	}
+	runs := make([]string, 0, len(leases))
+	for _, l := range leases {
+		if l.Generation == "" {
+			runs = append(runs, l.Run)
+		}
+	}
+	if again, err := r.adoptRuns(ctx, runs); err != nil {
+		return err
+	} else if again {
+		if leases, err = r.store.ExpiredLeases(ctx, r.now(), 1000); err != nil {
+			return err
+		}
 	}
 	// One run that cannot go on does not stop the others (ADR 0060): it is
 	// logged, and put off a lease period, so that it does not stay first of
@@ -594,7 +671,9 @@ func (r *runtime) tick(ctx context.Context) error {
 			continue
 		}
 		if err != nil && ctx.Err() == nil {
-			r.stuck(l.Run, err)
+			if !errors.Is(err, errStaleRun) {
+				r.stuck(l.Run, err)
+			}
 			l.Owner, l.Until = "", r.now()+r.leaseMs
 			if herr := r.store.HandOver(ctx, l); herr != nil {
 				r.logger.Warn("kairo: putting off a lease", "run", l.Run, "err", herr)
@@ -605,6 +684,19 @@ func (r *runtime) tick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	runs = runs[:0]
+	for _, t := range timers {
+		if t.Generation == "" {
+			runs = append(runs, t.Run)
+		}
+	}
+	if again, err := r.adoptRuns(ctx, runs); err != nil {
+		return err
+	} else if again {
+		if timers, err = r.store.DueTimers(ctx, r.now(), 1000); err != nil {
+			return err
+		}
+	}
 	for _, t := range timers {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -613,16 +705,10 @@ func (r *runtime) tick(ctx context.Context) error {
 			if errors.Is(err, errParentNotReached) {
 				continue
 			}
-			r.stuck(t.Run, err)
-			t.At = r.now() + r.leaseMs
-			if serr := r.store.WithRun(ctx, t.Run, func(row *RunRow) (*Changes, error) {
-				if row == nil {
-					return nil, nil
-				}
-				return &Changes{SetTimers: []TimerRow{t}}, nil
-			}); serr != nil {
-				r.logger.Warn("kairo: putting off a timer", "run", t.Run, "err", serr)
+			if !errors.Is(err, errStaleRun) {
+				r.stuck(t.Run, err)
 			}
+			r.putOff(ctx, t)
 		}
 	}
 	if r.keepMs >= 0 {
@@ -636,6 +722,42 @@ func (r *runtime) tick(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// adoptRuns gives runs made before generations theirs, with their leases
+// and timers (ADR 0097); again: some were, so what was read of them is to
+// be read again (it now carries the generation).
+func (r *runtime) adoptRuns(ctx context.Context, runs []string) (again bool, err error) {
+	seen := map[string]bool{}
+	for _, id := range runs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if _, err := r.ensureGeneration(ctx, id); err != nil {
+			return again, err
+		}
+		again = true
+	}
+	return again, nil
+}
+
+// putOff arms due timer t a lease period later: a run that cannot go on
+// does not stay first of what each tick takes up. A timer of an earlier run
+// of the id (ADR 0097) is removed instead.
+func (r *runtime) putOff(ctx context.Context, t TimerRow) {
+	t.At = r.now() + r.leaseMs
+	if err := r.store.WithRun(ctx, t.Run, func(row *RunRow) (*Changes, error) {
+		if row == nil {
+			return nil, nil
+		}
+		if row.Generation != t.Generation {
+			return &Changes{Generation: t.Generation, DeleteTimers: []uint32{t.Timer}}, nil
+		}
+		return &Changes{Generation: t.Generation, SetTimers: []TimerRow{t}}, nil
+	}); err != nil {
+		r.logger.Warn("kairo: putting off a timer", "run", t.Run, "err", err)
+	}
 }
 
 // recheck reads the runs waited for here. It is the fallback when a notifier
@@ -776,7 +898,7 @@ func (r *runtime) recover(ctx context.Context, l LeaseRow) error {
 			// Still never acted: another recovery (this process's replay, or
 			// another process) may have dispatched it again meanwhile, its
 			// intent recorded; that one is not recovered twice.
-			_, err = r.processIf(ctx, l.Run, []wasmcore.Event{{Kind: "recover", At: r.now()}}, nil, nil, func(row *RunRow) bool {
+			_, err = r.processIf(ctx, l.Run, l.Generation, []wasmcore.Event{{Kind: "recover", At: r.now()}}, nil, nil, func(row *RunRow) bool {
 				if row == nil {
 					return false
 				}
@@ -835,7 +957,7 @@ func endedLeases(acts []uint32, applied map[uint32]bool, state []byte) ([]uint32
 }
 
 func (r *runtime) unknownOutcome(ctx context.Context, l LeaseRow) error {
-	_, err := r.process(ctx, l.Run, []wasmcore.Event{{Kind: "step_err", At: r.now(), Act: l.Act, Attempt: l.Attempt, Unknown: true,
+	_, err := r.process(ctx, l.Run, l.Generation, []wasmcore.Event{{Kind: "step_err", At: r.now(), Act: l.Act, Attempt: l.Attempt, Unknown: true,
 		Retryable: true, Err: "the process running the step stopped", ErrType: "process_lost"}}, nil)
 	return err
 }
@@ -845,17 +967,45 @@ func (r *runtime) fire(ctx context.Context, t TimerRow) error {
 	if err != nil || !ok {
 		return err
 	}
-	_, err = r.process(ctx, t.Run, []wasmcore.Event{{Kind: "timer", At: r.now(), Act: t.Act, Timer: t.Timer}}, nil)
+	_, err = r.process(ctx, t.Run, t.Generation, []wasmcore.Event{{Kind: "timer", At: r.now(), Act: t.Act, Timer: t.Timer}}, nil)
 	return err
 }
 
 // resumeReached processes only the recovery work of run. The parent calls it
 // after its replay has opened the same child again (ADR 0062).
-func (r *runtime) resumeReached(ctx context.Context, runID string) error {
+// parentGen is the generation of the parent run whose replay reached it,
+// and gen the child run's (ADR 0097): a run of the id made under another
+// parent run is not resumed, and only what is of the child run checked is
+// (one made again after the check is another, which this replay did not
+// reach). gen "": read with the check.
+func (r *runtime) resumeReached(ctx context.Context, runID, parentGen, gen string) error {
+	if gen == "" || parentGen != "" {
+		row, err := r.store.Get(ctx, runID)
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			return nil
+		}
+		if parentGen != "" && row.ParentGeneration != parentGen {
+			return fmt.Errorf("%w: %s is not a child of this run of %s", errStaleRun, runID, row.Parent)
+		}
+		if gen != "" && row.Generation != gen {
+			return fmt.Errorf("%w: %s", errStaleRun, runID)
+		}
+		if gen = row.Generation; gen == "" {
+			// Made before generations: given one first.
+			if gen, err = r.ensureGeneration(ctx, runID); err != nil {
+				return err
+			}
+		}
+	}
 	leases, timers, err := r.store.Recoverable(ctx, runID, r.now())
 	if err != nil {
 		return err
 	}
+	leases = slices.DeleteFunc(leases, func(l LeaseRow) bool { return l.Generation != gen })
+	timers = slices.DeleteFunc(timers, func(t TimerRow) bool { return t.Generation != gen })
 	for _, l := range leases {
 		if err := skipUnknownPlan(r.recover(ctx, l)); err != nil {
 			r.stuck(runID, err)
@@ -869,15 +1019,7 @@ func (r *runtime) resumeReached(ctx context.Context, runID string) error {
 	for _, t := range timers {
 		if err := skipUnknownPlan(r.fire(ctx, t)); err != nil {
 			r.stuck(runID, err)
-			t.At = r.now() + r.leaseMs
-			if serr := r.store.WithRun(ctx, runID, func(row *RunRow) (*Changes, error) {
-				if row == nil {
-					return nil, nil
-				}
-				return &Changes{SetTimers: []TimerRow{t}}, nil
-			}); serr != nil {
-				r.logger.Warn("kairo: putting off a timer", "run", runID, "err", serr)
-			}
+			r.putOff(ctx, t)
 			return err
 		}
 	}
@@ -886,16 +1028,32 @@ func (r *runtime) resumeReached(ctx context.Context, runID string) error {
 
 var errParentNotReached = errors.New("kairo: the parent replay has not reached this child")
 
-func (r *runtime) reach(runID string, on bool) {
+// reachKey keys a replay's reach of child run runID made under the parent
+// run of generation parentGen (ADR 0097): a replay of an earlier run of the
+// parent's id does not reach the child made under the parent run now.
+func reachKey(runID, parentGen string) string { return runID + "\x00" + parentGen }
+
+// reach marks (on) or unmarks the reach of child run runID by a replay of
+// the parent run of generation parentGen.
+func (r *runtime) reach(runID, parentGen string, on bool) {
+	key := reachKey(runID, parentGen)
 	r.mu.Lock()
 	if on {
-		r.reached[runID]++
-	} else if r.reached[runID] <= 1 {
-		delete(r.reached, runID)
+		r.reached[key]++
+	} else if r.reached[key] <= 1 {
+		delete(r.reached, key)
 	} else {
-		r.reached[runID]--
+		r.reached[key]--
 	}
 	r.mu.Unlock()
+}
+
+// reachedBy: whether a replay of the parent run of generation parentGen
+// reached child run runID.
+func (r *runtime) reachedBy(runID, parentGen string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reached[reachKey(runID, parentGen)] > 0
 }
 
 // mayAdvance gates recovery of a child run on its parent's current replay.
@@ -905,20 +1063,22 @@ func (r *runtime) mayAdvance(ctx context.Context, runID string) (bool, error) {
 		return true, err
 	}
 	root := row.Parent
+	parentGen := row.ParentGeneration // of the parent run each one was made under
 	for parent := row.Parent; parent != ""; {
 		p, err := r.store.Get(ctx, parent)
 		if err != nil {
 			return false, err
 		}
-		if p == nil || doneStatus[p.Status] {
-			return false, r.cancel(ctx, runID)
+		// Gone, finished, or made again since (ADR 0097): the run each one
+		// was made under is gone.
+		if p == nil || doneStatus[p.Status] || parentGen != "" && p.Generation != "" && p.Generation != parentGen {
+			return false, r.cancelGen(ctx, runID, orAny(row.Generation))
 		}
-		root, parent = parent, p.Parent
+		root, parent, parentGen = parent, p.Parent, p.ParentGeneration
 	}
-	r.mu.Lock()
-	reached := r.reached[runID] > 0
-	r.mu.Unlock()
-	if !reached {
+	// Reached by a replay of the parent run it was made under, not of an
+	// earlier run of the parent's id (ADR 0097).
+	if !r.reachedBy(runID, row.ParentGeneration) {
 		if r.wakeTree != nil {
 			r.wakeTree(row.Parent, root)
 		}
@@ -1057,7 +1217,7 @@ func dispatches(commands []wasmcore.Command, k string) bool {
 func (r *runtime) takeAdmitted(t task) func(*result) {
 	r.atOnceMu.Lock()
 	defer r.atOnceMu.Unlock()
-	k := t.RunID + "\x00" + stepKey(t.Act, t.Attempt)
+	k := t.RunID + "\x00" + t.Generation + "\x00" + stepKey(t.Act, t.Attempt)
 	finish := r.atOnce[k]
 	delete(r.atOnce, k)
 	return finish
@@ -1067,7 +1227,7 @@ func (r *runtime) takeAdmitted(t task) func(*result) {
 // after it was dispatched (ADR 0085): whether it was (not if the step is no
 // longer that attempt's: cancelled, or taken up elsewhere).
 func (r *runtime) recordIntent(ctx context.Context, t task) (bool, error) {
-	report, err := r.processReported(ctx, t.RunID, []wasmcore.Event{{Kind: "intent", At: r.now(), Act: t.Act, Attempt: t.Attempt}}, nil)
+	report, err := r.processReported(ctx, t.RunID, t.Generation, []wasmcore.Event{{Kind: "intent", At: r.now(), Act: t.Act, Attempt: t.Attempt}}, nil)
 	return report.applied, err
 }
 
@@ -1079,38 +1239,79 @@ type processReport struct {
 	applied  bool
 }
 
-func (r *runtime) process(ctx context.Context, runID string, events []wasmcore.Event, start *startInfo) (bool, error) {
-	report, err := r.processReported(ctx, runID, events, start)
+// anyRun, as the generation work is for: work addressed to whichever run
+// has the id now (the application's signal, cancel, resolve), not work
+// begun for a run (ADR 0097).
+const anyRun = "\x00any"
+
+func (r *runtime) process(ctx context.Context, runID, gen string, events []wasmcore.Event, start *startInfo) (bool, error) {
+	report, err := r.processReported(ctx, runID, gen, events, start)
 	return report.existing, err
 }
 
-func (r *runtime) processReported(ctx context.Context, runID string, events []wasmcore.Event, start *startInfo) (processReport, error) {
-	return r.processReportedWithRates(ctx, runID, events, start, nil)
+func (r *runtime) processReported(ctx context.Context, runID, gen string, events []wasmcore.Event, start *startInfo) (processReport, error) {
+	return r.processReportedWithRates(ctx, runID, gen, events, start, nil)
 }
 
-func (r *runtime) processWithRates(ctx context.Context, runID string, events []wasmcore.Event, rates []SharedRateSettlement) (bool, error) {
-	report, err := r.processReportedWithRates(ctx, runID, events, nil, rates)
+func (r *runtime) processWithRates(ctx context.Context, runID, gen string, events []wasmcore.Event, rates []SharedRateSettlement) (bool, error) {
+	report, err := r.processReportedWithRates(ctx, runID, gen, events, nil, rates)
 	return report.existing, err
 }
 
-func (r *runtime) processReportedWithRates(ctx context.Context, runID string, events []wasmcore.Event, start *startInfo, rates []SharedRateSettlement) (processReport, error) {
-	return r.processIf(ctx, runID, events, start, rates, nil)
+func (r *runtime) processReportedWithRates(ctx context.Context, runID, gen string, events []wasmcore.Event, start *startInfo, rates []SharedRateSettlement) (processReport, error) {
+	return r.processIf(ctx, runID, gen, events, start, rates, nil)
+}
+
+// adopted is row given generation gen (ADR 0097): written as it is, with
+// Changes.AdoptGeneration.
+func adopted(row *RunRow, gen string) *RunRow {
+	a := copyRow(row)
+	a.Generation = gen
+	return a
+}
+
+// ensureGeneration returns the generation of run runID ("" if there is no
+// such run), giving one first to a run made before generations (ADR 0097).
+func (r *runtime) ensureGeneration(ctx context.Context, runID string) (string, error) {
+	var gen string
+	err := r.store.WithRun(ctx, runID, func(row *RunRow) (*Changes, error) {
+		gen = ""
+		if row == nil {
+			return nil, nil
+		}
+		if row.Generation != "" {
+			gen = row.Generation
+			return nil, nil
+		}
+		g, err := r.random.generation()
+		if err != nil {
+			return nil, err
+		}
+		gen = g
+		return &Changes{Row: adopted(row, g), AdoptGeneration: true, Generation: g}, nil
+	})
+	return gen, err
 }
 
 // processIf is processReportedWithRates, applying events only if when
 // (read in the same transaction) says the run is still as it was seen.
-func (r *runtime) processIf(ctx context.Context, runID string, events []wasmcore.Event, start *startInfo, rates []SharedRateSettlement, when func(*RunRow) bool) (processReport, error) {
+// gen is the generation of the run the events are for (ADR 0097): they
+// apply to that run only, checked in the same transaction; anyRun for
+// whichever run has the id; "" (work that carries none) for no run.
+// Work for another run changes nothing of it, and returns errStaleRun.
+func (r *runtime) processIf(ctx context.Context, runID, gen string, events []wasmcore.Event, start *startInfo, rates []SharedRateSettlement, when func(*RunRow) bool) (processReport, error) {
 	var (
-		existing, settled, applied bool
-		commands                   []wasmcore.Command
-		newRow                     *RunRow
-		withIntent                 map[string]bool
+		existing, settled, applied, stale bool
+		commands                          []wasmcore.Command
+		newRow                            *RunRow
+		withIntent                        map[string]bool
+		runGen                            string
 	)
 	// Steps admitted at once, in any try of the transaction below: given
 	// back unless carried out.
 	admitted := map[string]func(*result){}
 	err := r.store.WithRun(ctx, runID, func(row *RunRow) (*Changes, error) {
-		existing, settled, commands, newRow = false, false, nil, nil
+		existing, settled, stale, commands, newRow, runGen = false, false, false, nil, nil, ""
 		withIntent = map[string]bool{}
 		// A step's outcome ends its lease; a stale one only if no attempt
 		// of its step is out now, as the lease then is a newer attempt's
@@ -1121,15 +1322,59 @@ func (r *runtime) processIf(ctx context.Context, runID string, events []wasmcore
 				endLeases = append(endLeases, e.Act)
 			}
 		}
+		if start != nil && start.existingGen != "" && (row == nil || row.Generation != start.existingGen) {
+			stale = true // the run driven is gone: no other is made for it
+			return nil, nil
+		}
 		if row != nil && start != nil {
 			existing = true
+			if start.genOut != nil {
+				*start.genOut = row.Generation
+			}
 			return nil, nil
+		}
+		// The run's generation; a run made before them is given one now.
+		adopt := false
+		if row != nil {
+			runGen = row.Generation
+			if runGen == "" {
+				g, err := r.random.generation()
+				if err != nil {
+					return nil, err
+				}
+				runGen, adopt = g, true
+			}
+		} else if start != nil {
+			g, err := r.random.generation()
+			if err != nil {
+				return nil, err
+			}
+			runGen = g
+		}
+		if row == nil && start == nil && gen == anyRun {
+			return nil, nil // no run of the id
+		}
+		if gen != anyRun && (row == nil && start == nil || row != nil && gen != runGen) {
+			// For an earlier run of the id (or for none known): nothing of
+			// this run changes. The leases of its own generation, if any are
+			// left, are that earlier run's, and end.
+			stale = true
+			ch := &Changes{}
+			if gen != "" || row == nil {
+				// No run of the id: leases left without generation are of
+				// none, and end too (a run made since has its own).
+				ch.Generation, ch.EndLeases = gen, endLeases
+			}
+			if adopt {
+				ch.Row, ch.AdoptGeneration = adopted(row, runGen), true
+			}
+			return ch, nil
 		}
 		if when != nil && !when(row) {
+			if adopt {
+				return &Changes{Row: adopted(row, runGen), AdoptGeneration: true, Generation: runGen}, nil
+			}
 			return nil, nil
-		}
-		if row == nil && start == nil {
-			return &Changes{EndLeases: endLeases}, nil
 		}
 		var plan wasmcore.Compiled
 		if start != nil {
@@ -1210,45 +1455,54 @@ func (r *runtime) processIf(ctx context.Context, runID string, events []wasmcore
 			return nil, err
 		}
 		if len(recorded) == 0 {
-			return &Changes{EndLeases: endLeases}, nil
+			ch := &Changes{EndLeases: endLeases, Generation: runGen}
+			if adopt {
+				ch.Row, ch.AdoptGeneration = adopted(row, runGen), true
+			}
+			return ch, nil
 		}
 		applied = true
 		at := r.now()
 		if start != nil {
 			at = start.at
 		}
-		next := &RunRow{ID: runID, Plan: plan.Name, Hash: plan.Hash, State: state, Status: status, Output: output, Error: errMsg, UpdatedAt: at}
+		next := &RunRow{ID: runID, Plan: plan.Name, Hash: plan.Hash, State: state, Status: status, Output: output, Error: errMsg, UpdatedAt: at, Generation: runGen}
 		if row != nil {
 			next.Input, next.CreatedAt, next.Parent, next.Workflow, next.Meta = row.Input, row.CreatedAt, row.Parent, row.Workflow, row.Meta
+			next.ParentGeneration = row.ParentGeneration
 		} else {
 			next.Input, next.CreatedAt, next.Parent, next.Workflow, next.Meta = events[0].Data, at, start.parent, start.workflow, start.meta
+			next.ParentGeneration = start.parentGen
 			if next.Input == nil {
 				next.Input = json.RawMessage("null")
 			}
 		}
-		ch := &Changes{Events: recorded, Row: next, EndLeases: endLeases, Clear: doneStatus[status]}
+		ch := &Changes{Events: recorded, Row: next, EndLeases: endLeases, Clear: doneStatus[status], Generation: runGen, AdoptGeneration: adopt}
 		// Only a newly recorded outcome is settled. If COMMIT succeeded but its
 		// answer was lost, the retry sees an ignored event and must not settle twice.
 		ch.SharedRates = append(ch.SharedRates, rates...)
 		if row == nil && start.guardParent {
 			ch.GuardParent = start.parent
 		}
+		if row == nil && start.parentGen != "" {
+			ch.GuardParentGeneration = start.parentGen
+		}
 		if next.Workflow != "" && doneStatus[status] {
 			ch.GuardTreeSettled = true
 		}
 		if row == nil && start.drive != 0 && !ch.Clear {
 			// Driven by this process from its start (ADR 0059).
-			ch.SetLeases = append(ch.SetLeases, LeaseRow{Run: runID, Act: 0, Attempt: start.drive, Owner: r.owner, Until: at + r.leaseMs})
+			ch.SetLeases = append(ch.SetLeases, LeaseRow{Run: runID, Act: 0, Attempt: start.drive, Owner: r.owner, Until: at + r.leaseMs, Generation: runGen})
 		}
 		for _, c := range commands {
 			switch c.Kind {
 			case "timer":
-				ch.SetTimers = append(ch.SetTimers, TimerRow{Run: runID, Timer: c.Timer, Act: c.Act, At: c.At})
+				ch.SetTimers = append(ch.SetTimers, TimerRow{Run: runID, Timer: c.Timer, Act: c.Act, At: c.At, Generation: runGen})
 			case "cancel_timer":
 				ch.DeleteTimers = append(ch.DeleteTimers, c.Timer)
 			case "dispatch":
 				// Dispatched to this process: leased to it while it runs.
-				ch.SetLeases = append(ch.SetLeases, LeaseRow{Run: runID, Act: c.Act, Attempt: c.Attempt, Owner: r.owner, Until: at + r.leaseMs})
+				ch.SetLeases = append(ch.SetLeases, LeaseRow{Run: runID, Act: c.Act, Attempt: c.Attempt, Owner: r.owner, Until: at + r.leaseMs, Generation: runGen})
 			}
 		}
 		was := ""
@@ -1257,9 +1511,7 @@ func (r *runtime) processIf(ctx context.Context, runID string, events []wasmcore
 		}
 		settled = settledStatus(status) && status != was
 		ch.Notify = settled
-		r.mu.Lock()
-		parentIsDriving := r.reached[runID] > 0
-		r.mu.Unlock()
+		parentIsDriving := r.reachedBy(runID, next.ParentGeneration)
 		if settled && next.Parent != "" && r.leaseParents && !parentIsDriving {
 			// Its workflow is to be driven on: by this process, or, if it
 			// stops first, by whichever takes the lease up (ADR 0059).
@@ -1267,9 +1519,12 @@ func (r *runtime) processIf(ctx context.Context, runID string, events []wasmcore
 			if tokenErr != nil {
 				return nil, tokenErr
 			}
-			ch.SetLeases = append(ch.SetLeases, LeaseRow{Run: next.Parent, Act: 0, Attempt: token, Owner: r.owner, Until: at + r.leaseMs})
+			ch.SetLeases = append(ch.SetLeases, LeaseRow{Run: next.Parent, Act: 0, Attempt: token, Owner: r.owner, Until: at + r.leaseMs, Generation: next.ParentGeneration})
 		}
 		newRow = next
+		if start != nil && start.genOut != nil {
+			*start.genOut = runGen
+		}
 		return ch, nil
 	})
 	closed := r.isClosed()
@@ -1279,7 +1534,7 @@ func (r *runtime) processIf(ctx context.Context, runID string, events []wasmcore
 			if r.atOnce == nil {
 				r.atOnce = map[string]func(*result){}
 			}
-			r.atOnce[runID+"\x00"+k] = finish
+			r.atOnce[runID+"\x00"+runGen+"\x00"+k] = finish
 			r.atOnceMu.Unlock()
 			continue
 		}
@@ -1288,6 +1543,10 @@ func (r *runtime) processIf(ctx context.Context, runID string, events []wasmcore
 	if err != nil {
 		return processReport{}, err
 	}
+	if stale {
+		r.logger.Warn("kairo: work for an earlier run of the id changed nothing (ADR 0097)", "run", runID)
+		return processReport{}, fmt.Errorf("%w: %s", errStaleRun, runID)
+	}
 	if closed {
 		return processReport{existing: existing, applied: applied}, nil
 	}
@@ -1295,7 +1554,7 @@ func (r *runtime) processIf(ctx context.Context, runID string, events []wasmcore
 		r.observe(Observation{Kind: ObsRunStarted, RunID: runID, Parent: newRow.Parent, Plan: newRow.Plan, Workflow: newRow.Workflow})
 	}
 	for _, c := range commands {
-		r.carryOut(runID, c)
+		r.carryOut(runID, runGen, c)
 	}
 	// Settled by this transaction (not a run found settled already).
 	if settled && newRow != nil {
@@ -1315,16 +1574,19 @@ func (r *runtime) processIf(ctx context.Context, runID string, events []wasmcore
 	return processReport{existing: existing, applied: applied}, nil
 }
 
-func (r *runtime) carryOut(runID string, c wasmcore.Command) {
+// carryOut carries out command c of the run of runID of generation gen.
+// What this process keeps of it is keyed by both: a run of the id made
+// again is another (ADR 0097).
+func (r *runtime) carryOut(runID, gen string, c wasmcore.Command) {
 	switch c.Kind {
 	case "dispatch":
-		r.track(func() { r.dispatch(runID, c) })
+		r.track(func() { r.dispatch(runID, gen, c) })
 	case "timer":
 		if r.manualTimers || r.draining.Load() {
 			return // fired by Tick only, or by another process
 		}
-		key := fmt.Sprintf("%s\x00t%d", runID, c.Timer)
-		t := TimerRow{Run: runID, Timer: c.Timer, Act: c.Act, At: c.At}
+		key := fmt.Sprintf("%s\x00%s\x00t%d", runID, gen, c.Timer)
+		t := TimerRow{Run: runID, Timer: c.Timer, Act: c.Act, At: c.At, Generation: gen}
 		r.mu.Lock()
 		if old := r.timers[key]; old != nil {
 			old.Stop()
@@ -1344,7 +1606,7 @@ func (r *runtime) carryOut(runID string, c wasmcore.Command) {
 		})
 		r.mu.Unlock()
 	case "cancel_timer":
-		key := fmt.Sprintf("%s\x00t%d", runID, c.Timer)
+		key := fmt.Sprintf("%s\x00%s\x00t%d", runID, gen, c.Timer)
 		r.mu.Lock()
 		if t := r.timers[key]; t != nil {
 			t.Stop()
@@ -1353,7 +1615,7 @@ func (r *runtime) carryOut(runID string, c wasmcore.Command) {
 		r.mu.Unlock()
 	case "abort":
 		r.mu.Lock()
-		if cancel := r.running[fmt.Sprintf("%s\x00%d", runID, c.Act)]; cancel != nil {
+		if cancel := r.running[fmt.Sprintf("%s\x00%s\x00%d", runID, gen, c.Act)]; cancel != nil {
 			cancel()
 		}
 		r.mu.Unlock()
@@ -1361,20 +1623,20 @@ func (r *runtime) carryOut(runID string, c wasmcore.Command) {
 }
 
 // dispatch runs a dispatched step here and applies its outcome.
-func (r *runtime) dispatch(runID string, c wasmcore.Command) {
+func (r *runtime) dispatch(runID, gen string, c wasmcore.Command) {
 	r.mu.Lock()
 	h := r.handler
 	if h == nil || r.closed {
 		r.mu.Unlock()
 		return
 	}
-	key := fmt.Sprintf("%s\x00%d", runID, c.Act)
+	key := fmt.Sprintf("%s\x00%s\x00%d", runID, gen, c.Act)
 	ctx, cancel := context.WithCancel(context.Background())
 	r.running[key] = cancel
 	r.mu.Unlock()
 	r.renew()
 	t := task{RunID: runID, StepID: c.StepID, Act: c.Act, Attempt: c.Attempt, IdemKey: c.IdemKey,
-		Action: c.Action, Destination: c.Destination, Input: c.Input}
+		Action: c.Action, Destination: c.Destination, Input: c.Input, Generation: gen}
 	r.observe(Observation{Kind: ObsStepStarted, RunID: runID, Action: c.Action, StepID: c.StepID, Attempt: c.Attempt})
 	began := time.Now()
 	var res result
@@ -1403,7 +1665,7 @@ func (r *runtime) dispatch(runID string, c wasmcore.Command) {
 		// It runs elsewhere (ADR 0052): its lease goes there until its
 		// outcome comes (complete) or the lease expires.
 		if err := r.store.HandOver(context.Background(), LeaseRow{Run: runID, Act: c.Act, Attempt: c.Attempt,
-			Owner: res.Pending.Owner, Until: r.now() + res.Pending.LeaseMs}); err != nil {
+			Owner: res.Pending.Owner, Until: r.now() + res.Pending.LeaseMs, Generation: gen}); err != nil {
 			r.logger.Warn("kairo: handing over a lease", "run", runID, "err", err)
 		}
 		r.mu.Lock()
@@ -1419,7 +1681,7 @@ func (r *runtime) dispatch(runID string, c wasmcore.Command) {
 	}
 	ev := outcome(res, c.Act, c.Attempt, r.now())
 	for delay := 100 * time.Millisecond; !r.isClosed(); delay = min(delay*2, 5*time.Second) {
-		if _, err := r.processWithRates(context.Background(), runID, []wasmcore.Event{ev}, rates); err == nil {
+		if _, err := r.processWithRates(context.Background(), runID, gen, []wasmcore.Event{ev}, rates); err == nil || errors.Is(err, errStaleRun) {
 			break
 		} else if !retryWorkflow(err) {
 			r.logger.Warn("kairo: applying a step's outcome", "run", runID, "err", err)
@@ -1451,10 +1713,11 @@ func (r *runtime) call(ctx context.Context, h handlerFunc, t task) (res result) 
 	return h(ctx, t, func(data []byte) { r.publish(Chunk{RunID: t.RunID, StepID: t.StepID, Data: data}) })
 }
 
-// complete applies the outcome of a step that ran elsewhere (ADR 0052).
-func (r *runtime) complete(ctx context.Context, runID string, act uint32, attempt int32, res result) error {
+// complete applies the outcome of a step that ran elsewhere (ADR 0052),
+// to the run of generation gen only (ADR 0097; "": to none).
+func (r *runtime) complete(ctx context.Context, runID string, act uint32, attempt int32, gen string, res result) error {
 	r.observe(Observation{Kind: ObsStepFinished, RunID: runID, Attempt: attempt, Status: stepStatus(res), Error: res.Err})
-	_, err := r.process(ctx, runID, []wasmcore.Event{outcome(res, act, attempt, r.now())}, nil)
+	_, err := r.process(ctx, runID, gen, []wasmcore.Event{outcome(res, act, attempt, r.now())}, nil)
 	return err
 }
 

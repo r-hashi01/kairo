@@ -66,12 +66,17 @@ func (c hookConn) ResetSession(ctx context.Context) error {
 
 func runColumns(t *testing.T, path string) map[string]bool {
 	t.Helper()
+	return columns(t, path, "kairo_run")
+}
+
+func columns(t *testing.T, path, table string) map[string]bool {
+	t.Helper()
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT name FROM pragma_table_info('kairo_run')`)
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,6 +176,14 @@ func TestSQLiteInitUpgradesAnOlderTable(t *testing.T) {
 	if _, err := old.Exec(oldSchema); err != nil {
 		t.Fatal(err)
 	}
+	for _, q := range []string{
+		`CREATE TABLE kairo_timer (run TEXT NOT NULL, timer INTEGER NOT NULL, act INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (run, timer))`,
+		`CREATE TABLE kairo_lease (run TEXT NOT NULL, act INTEGER NOT NULL, attempt INTEGER NOT NULL, owner TEXT NOT NULL, until INTEGER NOT NULL, PRIMARY KEY (run, act))`,
+	} {
+		if _, err := old.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := old.Exec(`INSERT INTO kairo_run (id, plan, hash, state, status, seq, created_at, updated_at) VALUES ('old', 'p', 'h', x'00', 'running', 0, 1, 1)`); err != nil {
 		t.Fatal(err)
 	}
@@ -185,9 +198,18 @@ func TestSQLiteInitUpgradesAnOlderTable(t *testing.T) {
 		t.Fatalf("the older run: %+v, %v", r, err)
 	}
 	cols := runColumns(t, path)
-	for _, c := range []string{"parent", "workflow", "meta", "created_order"} {
+	for _, c := range []string{"parent", "workflow", "meta", "created_order", "generation", "parent_generation"} {
 		if !cols[c] {
 			t.Fatalf("column %s not added: %v", c, cols)
+		}
+	}
+	if r.Generation != "" || r.ParentGeneration != "" {
+		t.Fatalf("the older run has a generation: %+v", r)
+	}
+	// Timers and leases of tables made before generations (ADR 0097).
+	for _, table := range []string{"kairo_timer", "kairo_lease"} {
+		if cols := columns(t, path, table); !cols["generation"] {
+			t.Fatalf("%s: generation not added: %v", table, cols)
 		}
 	}
 }

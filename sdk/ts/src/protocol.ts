@@ -43,6 +43,8 @@ export interface Task {
 	seq: number;
 	depth?: number;
 	callback?: { url: string; until: number };
+	/** The embedded runtime: the generation of the step's run (ADR 0097); its outcome applies to that run only. */
+	generation?: string;
 	[key: string]: unknown;
 }
 
