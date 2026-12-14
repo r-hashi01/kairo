@@ -1,0 +1,7 @@
+[
+  ["cancel"],
+  ["remove"],
+  ["submit", "B"],
+  ["stop", "B"],
+  ["sweep", "A"]
+]
