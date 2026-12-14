@@ -10,3 +10,4 @@ store/.certs/
 __pycache__/
 *.egg-info/
 /dist/
+sdk/rust/target/

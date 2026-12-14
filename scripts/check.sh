@@ -86,6 +86,13 @@ if command -v node >/dev/null; then
   (cd sdk/ts && node --test --test-reporter=dot --test-timeout=120000 src/*.test.ts)
 fi
 
+# The Rust SDK (sdk/rust, ADR 0098): formatted, linted, and its tests
+# (they build kairo.wasm with go).
+if command -v cargo >/dev/null; then
+  step "rust sdk tests"
+  (cd sdk/rust && cargo fmt --check && cargo clippy --quiet --all-targets -- -D warnings && cargo test --quiet)
+fi
+
 # The invariants of the requirements (section 6), run by name so a rename or
 # deletion shows up here instead of silently dropping coverage.
 step "invariants"

@@ -1,0 +1,18 @@
+[package]
+name = "kairo-sdk"
+version = "0.6.1"
+edition = "2021"
+description = "The Rust SDK of kairo: code workflows on an embedded runtime (ADR 0098)"
+license = "MIT"
+repository = "https://github.com/r-hashi01/kairo"
+readme = "README.md"
+
+[lib]
+name = "kairo_sdk"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value", "float_roundtrip"] }
+sha2 = "0.11.3"
+wasmtime = "45.0.3"
+wasmtime-wasi = "45.0.3"
