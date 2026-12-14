@@ -207,8 +207,10 @@ scripts/qualification/sdk-models.sh go ts      # 一部の SDK だけ
 KAIRO_SDK_PG_DSN=... KAIRO_SDK_PG_MODULE=... KAIRO_PYTHON=... scripts/qualification/sdk-models.sh
 ```
 
-- **TLC：** 各モデル（`SdkRecovery`、`SdkGeneration`）を 1 回だけ検査し、軌跡を `sdk/testdata/models/` に書きます。
-- **軌跡の照合：** 書いた軌跡が、リポジトリに置いたものと違えば失敗します。モデルを変えたら、軌跡も書き直してコミットします。
+- **TLC：** 各モデル（`SdkRecovery`、`SdkGeneration`）を 1 回だけ検査し、軌跡を一時的な場所に書きます。検証は、リポジトリの中を何も書き換えません。
+- **軌跡の照合：** 一時的な場所の軌跡と、`sdk/testdata/models/` に置いた軌跡が違えば失敗します。
+- **軌跡の書き直し：** 検証とは別の操作です。モデルを変えたら、`tlc-sdk-recovery.sh` と `tlc-sdk-generation.sh` を引数なしで流して `sdk/testdata/models/` に書き直し、コミットします。
+- **再生が実行されなければ失敗：** 名前を挙げた（または既定のすべての）SDK が、再生を 1 つも実行しなければ失敗します。テストがすべて飛ばされた場合も、対象のテストが 0 件だった場合も同じです。`KAIRO_SDK_PG_DSN` を付けたときは、TypeScript と Python の PostgreSQL での再生も実行されなければ失敗します。
 - **各 SDK の再生：** 各 SDK が、自分の受け持つモデルの軌跡を再生します。
   - Go は、復旧と世代の 2 つのモデルを受け持ちます。
   - TypeScript と Python は、世代のモデルを受け持ちます。

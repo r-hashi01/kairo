@@ -1,19 +1,27 @@
 #!/usr/bin/env bash
-# The SDK domain models (scripts/qualification/tla/Sdk*.tla) on every SDK:
-# TLC checks each model once and writes its traces to sdk/testdata/models/
-# (language-common, ADR 0098); the traces kept there must be the ones it
-# writes. Then each SDK replays the traces of the models it covers, with
-# its fixed seeds, on its own implementation.
+# The SDK domain models (scripts/qualification/tla/Sdk*.tla) on every SDK.
+#
+# Verifying (this script) writes nothing in the repository: TLC checks each
+# model once and writes its traces to a temporary directory, which must be
+# the same as the traces kept in sdk/testdata/models/ (language-common, ADR
+# 0098). Then each SDK replays the kept traces of the models it covers,
+# with its fixed seeds, on its own implementation.
+#
+# Writing the traces again is another operation, done when a model changes:
+#   scripts/qualification/tlc-sdk-recovery.sh     (writes sdk/testdata/models/recovery)
+#   scripts/qualification/tlc-sdk-generation.sh   (writes sdk/testdata/models/generation)
 #
 #   scripts/qualification/sdk-models.sh [sdk...]   (default: every SDK below)
 #
-# KAIRO_MODEL_SEEDS sets the seeds per model (each SDK's default: 30).
-# KAIRO_SDK_PG_DSN (and, for TypeScript, KAIRO_SDK_PG_MODULE: a directory
-# with "pg" installed) runs the TypeScript and Python replays on PostgreSQL
-# too. KAIRO_PYTHON is a python3 with wasmtime (default: python3).
+# Each SDK named must run its replays: one that runs none (its tests all
+# skipped, or none matched) fails. KAIRO_SDK_PG_DSN (and, for TypeScript,
+# KAIRO_SDK_PG_MODULE: a directory with "pg" installed) makes the
+# TypeScript and Python replays on PostgreSQL required too. KAIRO_PYTHON is
+# a python3 with wasmtime (and psycopg_pool, for PostgreSQL; default:
+# python3). KAIRO_MODEL_SEEDS sets the seeds per model (default: 30).
 #
-# An SDK is added by one runner function, run_<sdk>, that replays the
-# models listed in models_<sdk>, and its name in sdks.
+# An SDK is added by one runner, run_<sdk>, that replays the models listed
+# in models_<sdk> and fails unless they ran, and its name in sdks.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 sdks=(go ts python)
@@ -23,59 +31,93 @@ models_go="recovery generation"
 models_ts="generation"
 models_python="generation"
 
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+	echo "$*" >&2
+	exit 1
+}
+
 run_go() {
-	local tests=()
+	local tests=() log=$work/go.log
 	for m in $models_go; do
 		case $m in
 		recovery) tests+=(TestSDKRecoveryQualificationModel) ;;
 		generation) tests+=(TestSDKGenerationQualificationModel) ;;
+		*) fail "go: no replay of model $m" ;;
 		esac
 	done
 	local pattern
 	pattern=$(IFS='|'; echo "${tests[*]}")
-	(cd "$root/sdk/go" && go test -race -tags qualification -count=1 -run "^($pattern)\$" -v . |
-		grep -E '^(--- |ok|FAIL|panic)|_test\.go:[0-9]+:')
+	(cd "$root/sdk/go" && go test -race -tags qualification -count=1 -run "^($pattern)\$" -v .) >"$log" 2>&1 ||
+		{ cat "$log" >&2; fail "go: the replays failed"; }
+	grep -E '^(--- |ok|FAIL|panic)|_test\.go:[0-9]+:' "$log" || true
+	for t in "${tests[@]}"; do
+		grep -q "^--- PASS: $t " "$log" || fail "go: $t did not run"
+	done
 }
 
 run_ts() {
 	for m in $models_ts; do
+		local log=$work/ts-$m.log
 		(cd "$root/sdk/ts" && KAIRO_QUALIFICATION=1 KAIRO_WASM="$wasm" node --test --test-reporter=spec \
-			"src/$m-model.test.ts" | grep -E '✔|✖|﹣|^ℹ (tests|pass|fail|skipped)')
+			"src/$m-model.test.ts") >"$log" 2>&1 || { cat "$log" >&2; fail "ts: the $m replays failed"; }
+		grep -E '✔|✖|﹣|^ℹ (tests|pass|fail|skipped)' "$log" || true
+		grep -q "✔ the SDK $m model (SQLite)" "$log" || fail "ts: the $m replays on SQLite did not run"
+		if [ -n "${KAIRO_SDK_PG_DSN:-}" ]; then
+			grep -q "✔ the SDK $m model (PostgreSQL)" "$log" ||
+				fail "ts: the $m replays on PostgreSQL did not run (KAIRO_SDK_PG_DSN is set; KAIRO_SDK_PG_MODULE?)"
+		fi
 	done
 }
 
 run_python() {
 	local py=${KAIRO_PYTHON:-python3}
 	for m in $models_python; do
+		local log=$work/python-$m.log
 		(cd "$root/sdk/python" && KAIRO_QUALIFICATION=1 KAIRO_WASM="$wasm" PYTHONDONTWRITEBYTECODE=1 \
-			"$py" -m unittest -v "tests.test_${m}_model" 2>&1 | grep -E ' \.\.\. |^(Ran|OK|FAILED)')
+			"$py" -m unittest -v "tests.test_${m}_model") >"$log" 2>&1 || { cat "$log" >&2; fail "python: the $m replays failed"; }
+		grep -E ' \.\.\. |^(Ran|OK|FAILED)' "$log" || true
+		grep -qE '^Ran [1-9]' "$log" || fail "python: no $m replay ran"
+		# A skipped test of a required class: its replays did not run.
+		local skipped
+		skipped=$(grep -E "\(tests\.test_${m}_model\.[A-Za-z]+\.[a-z0-9_]+\) \.\.\. skipped" "$log" || true)
+		if grep -v Postgres <<<"$skipped" | grep -q .; then
+			grep -v Postgres <<<"$skipped" >&2
+			fail "python: the $m replays on SQLite did not run (wasmtime? KAIRO_PYTHON?)"
+		fi
+		if [ -n "${KAIRO_SDK_PG_DSN:-}" ] && grep -q Postgres <<<"$skipped"; then
+			grep Postgres <<<"$skipped" >&2
+			fail "python: the $m replays on PostgreSQL did not run (KAIRO_SDK_PG_DSN is set; psycopg_pool?)"
+		fi
 	done
 }
 
 if [ $# -gt 0 ]; then
 	sdks=("$@")
 fi
+for sdk in "${sdks[@]}"; do
+	declare -F "run_$sdk" >/dev/null || fail "no runner for $sdk"
+done
 
 echo "== TLC"
-"$root/scripts/qualification/tlc-sdk-recovery.sh"
-"$root/scripts/qualification/tlc-sdk-generation.sh"
-if ! git -C "$root" diff --quiet -- sdk/testdata/models || [ -n "$(git -C "$root" ls-files --others --exclude-standard -- sdk/testdata/models)" ]; then
-	git -C "$root" status --short -- sdk/testdata/models >&2
-	echo "the traces in sdk/testdata/models are not the ones the models give: write them again with the model" >&2
-	exit 1
-fi
+for m in recovery generation; do
+	"$root/scripts/qualification/tlc-sdk-$m.sh" "$work/models/$m" >"$work/tlc-$m.log" 2>&1 ||
+		{ cat "$work/tlc-$m.log" >&2; fail "TLC: the $m model"; }
+	grep -E 'states found|breaks' "$work/tlc-$m.log"
+	if ! diff -r "$root/sdk/testdata/models/$m" "$work/models/$m" >"$work/diff-$m" 2>&1; then
+		cat "$work/diff-$m" >&2
+		fail "TLC: the traces of the $m model kept in sdk/testdata/models/$m are not the ones it gives (write them with scripts/qualification/tlc-sdk-$m.sh)"
+	fi
+done
 
 # kairo.wasm once, for the SDKs that load it.
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 wasm=$work/kairo.wasm
 (cd "$root" && GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o "$wasm" ./cmd/kairo-wasm)
 
 for sdk in "${sdks[@]}"; do
 	echo "== $sdk"
-	if ! declare -F "run_$sdk" >/dev/null; then
-		echo "no runner for $sdk" >&2
-		exit 1
-	fi
 	"run_$sdk"
 done
+echo "== every SDK named ran its replays"
