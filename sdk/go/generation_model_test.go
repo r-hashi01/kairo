@@ -64,6 +64,7 @@ type genWorld struct {
 	handlerB, cOut bool
 	driveA         bool // A's drive of run 1 waits
 	leaseB         bool // the call's step lease is B's
+	submittedB     bool // B has run the id again (once: two runs of the id)
 }
 
 func newGenWorld(t *testing.T) *genWorld {
@@ -147,8 +148,13 @@ func (w *genWorld) snapshot() map[string]rowState {
 }
 
 // generationsApart: an operation of A (what it holds of run 1) changed no
-// run but run 1's, and made none.
+// run but run 1's, removed none, and made none.
 func (w *genWorld) generationsApart(op string, before, after map[string]rowState) error {
+	for id, b := range before {
+		if _, ok := after[id]; !ok && !w.run1[b.gen] {
+			return fmt.Errorf("LateWorkChangesNoOtherRun/AdvanceOnlyReached: %s removed run %s (generation %s)", op, id, b.gen)
+		}
+	}
 	for id, a := range after {
 		b, ok := before[id]
 		if !ok {
@@ -193,11 +199,11 @@ func (w *genWorld) step(op []any) (ok bool, err error) {
 		}
 		w.wGen, w.wStatus, w.cOut, w.leaseB = "", "", false, false
 	case name == "submitB":
-		if w.wGen != "" || !w.upB || w.handlerB {
+		if w.wGen != "" || !w.upB || w.handlerB || w.submittedB {
 			return false, nil
 		}
 		go func() { _, _ = Run[string](w.ctx, w.b, "w", "x", WithID("w")) }()
-		w.wGen, w.wStatus, w.handlerB, w.cOut, w.leaseB = "2", "running", true, true, true
+		w.wGen, w.wStatus, w.handlerB, w.cOut, w.leaseB, w.submittedB = "2", "running", true, true, true, true
 	case name == "stopB":
 		if !w.upB {
 			return false, nil

@@ -42,13 +42,15 @@ VARIABLES
     w, c, lease,
     \* process-local
     handlerA, driveA, reachA, upB, handlerB,
+    \* environment: B has run the id again (once: two runs of the id here)
+    submittedB,
     \* history: a row of a run other than 1 changed, or a run of the id made,
     \* by what A holds of run 1; C of run 2 went on in A without a replay of
     \* run 2 reaching it
     crossed, made, unreached,
     op
 
-vars == <<w, c, lease, handlerA, driveA, reachA, upB, handlerB, crossed, made, unreached, op>>
+vars == <<w, c, lease, handlerA, driveA, reachA, upB, handlerB, submittedB, crossed, made, unreached, op>>
 
 \* c: the call's row; attempt and out its step's.
 CRow(g, s, a, o) == [gen |-> g, status |-> s, pgen |-> g, attempt |-> a, out |-> o]
@@ -59,7 +61,7 @@ Init ==
     /\ c = CRow(1, "running", 1, TRUE)
     /\ lease = [gen |-> 1, a |-> 1, by |-> "A"]
     /\ handlerA = 1 /\ driveA = "waiting" /\ reachA = {<<"c", 1>>}
-    /\ upB = TRUE /\ handlerB = 0
+    /\ upB = TRUE /\ handlerB = 0 /\ submittedB = FALSE
     /\ crossed = FALSE /\ made = FALSE /\ unreached = FALSE
     /\ op = <<"init">>
 
@@ -75,19 +77,20 @@ Cancel ==
     /\ c' = [c EXCEPT !.status = "cancelled", !.out = FALSE]
     /\ lease' = NoLease
     /\ op' = <<"cancel">>
-    /\ UNCHANGED <<handlerA, driveA, reachA, upB, handlerB, crossed, made, unreached>>
+    /\ UNCHANGED <<submittedB, handlerA, driveA, reachA, upB, handlerB, crossed, made, unreached>>
 
 \* Kept long enough, the finished tree is removed (ADR 0054).
 Remove ==
     /\ w.gen # None /\ w.status \in {"cancelled", "done"}
     /\ w' = NoRow /\ c' = NoC /\ lease' = NoLease
     /\ op' = <<"remove">>
-    /\ UNCHANGED <<handlerA, driveA, reachA, upB, handlerB, crossed, made, unreached>>
+    /\ UNCHANGED <<submittedB, handlerA, driveA, reachA, upB, handlerB, crossed, made, unreached>>
 
 \* B runs the id again: run 2, whose drive makes C and dispatches its step
-\* to B's handler.
+\* to B's handler. Once: the model has two runs of the id.
 Submit2 ==
-    /\ w.gen = None /\ upB /\ handlerB = 0
+    /\ w.gen = None /\ upB /\ handlerB = 0 /\ ~submittedB
+    /\ submittedB' = TRUE
     /\ w' = [gen |-> 2, status |-> "running"]
     /\ c' = CRow(2, "running", 1, TRUE)
     /\ lease' = [gen |-> 2, a |-> 1, by |-> "B"]
@@ -99,7 +102,7 @@ Submit2 ==
 StopB ==
     /\ upB /\ upB' = FALSE /\ handlerB' = 0
     /\ op' = <<"stop", "B">>
-    /\ UNCHANGED <<w, c, lease, handlerA, driveA, reachA, crossed, made, unreached>>
+    /\ UNCHANGED <<submittedB, w, c, lease, handlerA, driveA, reachA, crossed, made, unreached>>
 
 \* A's handler of run 1 returns, late: attempt 1's outcome. Applied to run
 \* 1's call, A's drive of run 1 goes on with it, and run 1 completes.
@@ -114,7 +117,7 @@ LateOutcome ==
           /\ driveA' = IF own THEN "done" ELSE driveA
           /\ reachA' = IF own THEN {} ELSE reachA
     /\ op' = <<"late-outcome", "A">>
-    /\ UNCHANGED <<handlerB, upB, made, unreached>>
+    /\ UNCHANGED <<submittedB, handlerB, upB, made, unreached>>
 
 \* A's sweep finds C's step lease expired (its process stopped) and
 \* recovers it (an unknown outcome, retried later) only if a replay reached
@@ -128,7 +131,7 @@ SweepA ==
           /\ lease' = NoLease
           /\ unreached' = (unreached \/ ~(<<"c", c.pgen>> \in reachA))
     /\ op' = <<"sweep", "A">>
-    /\ UNCHANGED <<w, handlerA, driveA, reachA, upB, handlerB, crossed, made>>
+    /\ UNCHANGED <<submittedB, w, handlerA, driveA, reachA, upB, handlerB, crossed, made>>
 
 \* A's drive of W, of run 1, goes on (its wait for A's handler over; in the
 \* Go replay, a drive of run 1 that begins again, with its token). It finds
@@ -142,7 +145,7 @@ ResumeDriveA ==
             /\ made' = TRUE
        ELSE UNCHANGED <<w, made>>
     /\ op' = <<"resume-drive", "A">>
-    /\ UNCHANGED <<c, lease, handlerA, upB, handlerB, crossed, unreached>>
+    /\ UNCHANGED <<submittedB, c, lease, handlerA, upB, handlerB, crossed, unreached>>
 
 \* B's handler completes C's attempt of run 2; W of run 2 completes.
 CompleteB ==
@@ -151,7 +154,7 @@ CompleteB ==
     /\ w' = [w EXCEPT !.status = "done"]
     /\ lease' = NoLease /\ handlerB' = 0
     /\ op' = <<"complete", "B">>
-    /\ UNCHANGED <<handlerA, driveA, reachA, upB, crossed, made, unreached>>
+    /\ UNCHANGED <<submittedB, handlerA, driveA, reachA, upB, crossed, made, unreached>>
 
 Next ==
     \/ Cancel \/ Remove \/ Submit2 \/ StopB \/ LateOutcome \/ SweepA \/ ResumeDriveA \/ CompleteB
@@ -161,6 +164,7 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ w.gen \in 0..3 /\ c.gen \in 0..2 /\ lease.gen \in 0..2
     /\ handlerA \in 0..1 /\ handlerB \in 0..1 /\ driveA \in {"waiting", "done"}
+    /\ submittedB \in BOOLEAN
 
 \* #204: what A holds of run 1 changes no row of another run of the id.
 LateWorkChangesNoOtherRun == ~crossed

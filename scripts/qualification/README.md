@@ -135,7 +135,7 @@ go test -race -tags qualification ./sdk/go -run '^TestSDKGenerationQualification
 ワークフロー w が、アクション c を呼びます。
 
 - **旧実行（世代 1）：** プロセス A が動かします。c のハンドラーは実行の終わりの後も動き続けます。A の w の駆動は c のところで止まり、c への到達の印を持ったままです。
-- **新しい実行（世代 2）：** 旧実行は取り消され、保持期間の後に木ごと消されます（ADR 0054）。その後、プロセス B が、A にない版の w で同じ ID の実行を作ります。A は世代 2 をリプレイできません。
+- **新しい実行（世代 2）：** 旧実行は取り消され、保持期間の後に木ごと消されます（ADR 0054）。その後、プロセス B が、A にない版の w で同じ ID の実行を作ります。A は世代 2 をリプレイできません。B の再投入は 1 回だけです（モデルは、同じ ID の実行を 2 つに限っています）。
 - **A に残るもの：** 遅れた結果（`late-outcome`）、掃除（`sweep`）、旧実行の駆動の再開（`resume-drive`）。B は止まる（`stop`）ことも、ハンドラーを完了させる（`complete`）こともあります。
 
 ### 不変条件
@@ -148,7 +148,7 @@ go test -race -tags qualification ./sdk/go -run '^TestSDKGenerationQualification
 
 | 設定 | 規則 | 結果 |
 |---|---|---|
-| `SdkGeneration.cfg` | 修正後の規則 | `TypeOK`・`GenerationsApart`（上の 3 つ）が 47 状態すべてで成り立つ |
+| `SdkGeneration.cfg` | 修正後の規則 | `TypeOK`・`GenerationsApart`（上の 3 つ）が 60 状態すべてで成り立つ |
 | `SdkGenerationOld204.cfg` | 結果を (ID, 活性化, 試行) だけで適用する | 4 手で `LateWorkChangesNoOtherRun` を破る（`sdk-generation-old204.json`）。取り消し、削除、B の再投入の後、A の遅れた結果が世代 2 の c を完了させる |
 | `SdkGenerationOldReach.cfg` | 到達の印を子の ID だけで持つ | 5 手で `AdvanceOnlyReached` を破る（`sdk-generation-oldreach.json`）。B が止まった後、A の掃除が旧世代の印で世代 2 の c を復旧する |
 | `SdkGenerationOldMake.cfg` | 駆動が作成のトランザクションで存在と世代を確かめない | 4 手で `NoRunMadeByAnEarlierDrive` を破る（`sdk-generation-oldmake.json`）。削除の後、旧実行の駆動が w を作り直す |
@@ -157,19 +157,21 @@ go test -race -tags qualification ./sdk/go -run '^TestSDKGenerationQualification
 ### Go での再生
 
 - **何を当てるか：** 4 つの軌跡と、同じ環境の操作から作る固定シードの列（30 列、`KAIRO_MODEL_SEEDS` で変更）。4 つの軌跡は名前で指定していて、どれかが欠けると失敗します。
-- **確かめ方：** A の操作のたびに保存先の行を前後で比べ、次の 2 点を確かめます。
+- **確かめ方：** A の操作のたびに保存先の行を前後で比べ、次の 3 点を確かめます。
   - 旧実行の木の世代でない行（状態、イベントの数、借用、timer）が変わらない。
+  - 旧実行の木の世代でない行が消えない。
   - 行が増えない。
 - **`resume-drive` の扱い：** 旧実行の世代と駆動の借用のトークンを持たせて、駆動を始め直します。
-- **シードの扱い：** モデルが許さない操作は飛ばします。
+- **シードの扱い：** モデルが許さない操作は飛ばします。B の再投入も、モデルと同じく 1 回だけです。
 
 | 版 | old204 | oldreach | oldmake | 正の軌跡 | シード |
 |---|---|---|---|---|---|
-| main（f75d848、修正後） | 通る | 通る | 通る | 通る | 通る（30 列、140 手） |
+| main（f75d848、修正後） | 通る | 通る | 通る | 通る | 通る（30 列、138 手。`KAIRO_MODEL_SEEDS=1000` で 4422 手、`-race` 付き） |
 | main + 世代の比較を外す | **4 手目 `late-outcome` で失敗**（世代 2 の c が完了する） | 通る | 通る | 通る | 通る |
 | main + 到達の印を子の ID だけで持つ | 通る | **5 手目 `sweep` で失敗**（世代 2 の c のイベントが増える） | 通る | 通る | 通る |
 | main + 駆動の作成で既存の世代を渡さない | 通る | 通る | **4 手目 `resume-drive` で失敗**（w が作られる） | 通る | 失敗 |
 
+- **行の削除の検出：** 遅れた結果が届いたときに今の実行の行を消す故障を一時的に入れると、old204 の軌跡が 4 手目 `late-outcome` で「行が消えた」として失敗します。シードの一部も失敗します。
 - **シードが見つけたもの：** 30 列が見つけたのは、駆動による作り直しだけでした。ほかの 2 つは、取り消し・削除・再投入の決まった順が要ります。これらは TLC の反例が検出します。
 
 ## 複数 process の qualification
