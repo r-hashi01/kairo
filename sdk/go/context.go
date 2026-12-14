@@ -20,8 +20,10 @@ import (
 // calls at once only through Parallel (not with goroutines of its own).
 type Context struct {
 	context.Context
-	k      *Kairo
-	id     string
+	k  *Kairo
+	id string
+	// gen is the generation of the run of id driven (ADR 0097; embedded).
+	gen    string
 	replay *replayDrive
 	// lane names a branch of Parallel: its calls' ids carry it, so that
 	// branches running at once number their calls without racing.
@@ -204,7 +206,7 @@ func Child[O any](ctx *Context, name string, in any) (O, error) {
 	if ctx.replay != nil {
 		out, err = ctx.replay.call(ctx, id, "workflow", name, raw)
 	} else if err = ctx.keepsToRecord(id, true); err == nil {
-		out, err = ctx.k.runChildAs(ctx, name, raw, id, ctx.id, ctx.cancelled)
+		out, err = ctx.k.runChildAs(ctx, name, raw, id, ctx.id, ctx.gen, ctx.cancelled)
 	}
 	if err != nil {
 		return zero, err
@@ -236,7 +238,7 @@ func Parallel(ctx *Context, fns ...func(ctx *Context) error) error {
 		if ctx.lane != "" {
 			lane = ctx.lane + "." + lane
 		}
-		branch := &Context{Context: ctx.Context, k: ctx.k, id: ctx.id, replay: ctx.replay, lane: lane, seen: map[string]int{}, cancelled: ctx.cancelled, root: root, div: ctx.div}
+		branch := &Context{Context: ctx.Context, k: ctx.k, id: ctx.id, gen: ctx.gen, replay: ctx.replay, lane: lane, seen: map[string]int{}, cancelled: ctx.cancelled, root: root, div: ctx.div}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

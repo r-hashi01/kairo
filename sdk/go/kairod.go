@@ -54,6 +54,14 @@ type runs interface {
 	waitQuiescent(ctx context.Context, runID string) (RunInfo, error)
 	signal(ctx context.Context, runID, name string, payload any) error
 	cancel(ctx context.Context, runID string) error
+	// signalGen, cancelGen and cancelChild are signal and cancel of work a
+	// workflow's drive does: embedded, for the run of runID of generation
+	// gen, or for runID only if it is a child of the parent run of
+	// generation parentGen (ADR 0097). kairod tells runs apart itself (ADR
+	// 0092).
+	signalGen(ctx context.Context, runID, gen, name string, payload any) error
+	cancelGen(ctx context.Context, runID, gen string) error
+	cancelChild(ctx context.Context, runID, parentGen string) error
 }
 
 func (r *runtime) getInput(ctx context.Context, runID string) (RunInfo, error) {
@@ -608,6 +616,16 @@ func (m *remote) releaseAll() {
 	}
 }
 
+func (m *remote) signalGen(ctx context.Context, runID, _, name string, payload any) error {
+	return m.signal(ctx, runID, name, payload)
+}
+
+func (m *remote) cancelGen(ctx context.Context, runID, _ string) error { return m.cancel(ctx, runID) }
+
+func (m *remote) cancelChild(ctx context.Context, runID, _ string) error {
+	return m.cancel(ctx, runID)
+}
+
 func (m *remote) signal(ctx context.Context, runID, name string, payload any) error {
 	_, err := m.call(ctx, http.MethodPost, runPath(runID)+"/signals/"+url.PathEscape(name), payload, nil)
 	return err
@@ -806,7 +824,7 @@ func (k *Kairo) driveRemoteClaim(ctx context.Context, claim remoteDriveClaim) {
 		return
 	}
 	k.remote.hold(claim)
-	_, err := k.runAs(ctx, name, input, claim.Run.RunID, claim.Run.Parent, nil)
+	_, err := k.runAs(ctx, name, input, claim.Run.RunID, claim.Run.Parent, nil, "", "")
 	if ctx.Err() != nil || errors.Is(err, ErrStopped) {
 		_ = k.remote.release(context.Background(), claim, true)
 		return

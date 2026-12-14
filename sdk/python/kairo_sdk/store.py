@@ -39,6 +39,11 @@ class ChildrenUnsettledError(Exception):
     """A child appeared or remained unfinished while its workflow was settling."""
 
 
+class StaleRunError(Exception):
+    """Work for an earlier run of an id, the id since used again by another
+    run (ADR 0097). It changes nothing of the current run."""
+
+
 def is_workflow_retry(error: BaseException) -> bool:
     """Whether error or one of its causes asks for workflow replay."""
     seen: set[int] = set()
@@ -68,6 +73,13 @@ class RunRow:
     workflow: str | None = None  # a workflow run's workflow (None for a call; ADR 0059)
     meta: str | None = None  # JSON: what the application started it with (ADR 0059)
     created_order: int = 0  # store-local ordinal; zero identifies a legacy row (ADR 0083)
+    # Tells this run apart from earlier runs of the same id (ADR 0097):
+    # random, set when the run is made. "": made before generations, given
+    # one before it goes on.
+    generation: str = ""
+    # parent's generation when this run was made under it ("": no parent, or
+    # made before generations).
+    parent_generation: str = ""
 
 
 @dataclass
@@ -84,6 +96,7 @@ class TimerRow:
     timer: int
     act: int
     at: int
+    generation: str = ""  # the run's that armed it (ADR 0097)
 
 
 @dataclass
@@ -97,6 +110,7 @@ class LeaseRow:
     attempt: int
     owner: str
     until: int
+    generation: str = ""  # the run's the lease is for (ADR 0097)
 
 
 @dataclass
@@ -107,12 +121,21 @@ class Changes(Generic[T]):
     events: list[dict[str, Any]] = field(default_factory=list)
     row: RunRow | None = None
     guard_parent: str | None = None  # atomically require this unfinished workflow
+    # Atomically require the new run's parent (row.parent) to be the run of
+    # this generation (ADR 0097): a workflow driven for an earlier run of its
+    # id makes no child of the current one.
+    guard_parent_generation: str = ""
     guard_tree_settled: bool = False
     set_timers: list[TimerRow] = field(default_factory=list)
-    delete_timers: list[int] = field(default_factory=list)
+    delete_timers: list[int] = field(default_factory=list)  # timers of generation removed
     clear: bool = False  # the run ended: drop its timers and leases
+    # row gives a run made before generations its generation (ADR 0097): its
+    # timers and leases, and its children's parent_generation, that have none
+    # take it in the same transaction (kept while the run is, they are its).
+    adopt_generation: bool = False
     set_leases: list[LeaseRow] = field(default_factory=list)
-    end_leases: list[int] = field(default_factory=list)
+    end_leases: list[int] = field(default_factory=list)  # only leases of generation end
+    generation: str = ""  # the run's the changes are for
     notify: bool = False  # the run settled: tell the listeners at commit
     shared_rates: list[SharedRateSettlement] = field(default_factory=list)
 
@@ -156,15 +179,19 @@ class Store(Protocol):
         ...
     async def hand_over(self, lease: LeaseRow) -> None:
         """Hands a step's lease to lease.owner until lease.until (ADR 0052: the
-        step runs elsewhere). Nothing if the lease is gone: its outcome is in."""
+        step runs elsewhere). Nothing if the lease is gone (its outcome is in)
+        or is of another generation than lease.generation (ADR 0097)."""
         ...
     async def claim_drive(self, lease: LeaseRow, now: int) -> bool:
         """Sets the drive lease (act 0) unless another owner holds it
-        unexpired at now; whether it did (ADR 0059)."""
+        unexpired at now; whether it did (ADR 0059). Only for the run of
+        lease.generation, checked in the same statement; a lease of another
+        generation is an earlier run's, and does not hold it (ADR 0097)."""
         ...
-    async def end_drive(self, run: str, owner: str, token: int, now: int, resume: bool) -> None:
-        """Ends run's drive lease held by owner with token: removed, or
-        (resume) left expired and ownerless at now, for a tick to take up."""
+    async def end_drive(self, lease: LeaseRow, now: int, resume: bool) -> None:
+        """Ends the drive lease (run, owner, attempt: its token, and
+        generation, all as held): removed, or (resume) left expired and
+        ownerless at now, for a tick to take up."""
         ...
     async def list(self, *, workflow: str | None = None, status: str | None = None, since: int | None = None,
                    until: int | None = None, after: str | None = None, limit: int | None = None) -> list[RunRow]:
@@ -212,7 +239,7 @@ class _RetryingStore:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                if e is callback_error or isinstance(e, (ParentUnavailableError, ChildrenUnsettledError)) or is_workflow_retry(e):
+                if e is callback_error or isinstance(e, (ParentUnavailableError, ChildrenUnsettledError, StaleRunError)) or is_workflow_retry(e):
                     raise
                 raise WorkflowRetryError(f"kairo store: {e}") from e
 
@@ -312,8 +339,11 @@ def _rate_expiry(r: _RateRow, now: int) -> int:
 _DONE_SQL = "('completed', 'failed', 'cancelled')"
 
 
-#: Columns added to tables made before them: parent (ADR 0054), workflow and meta (ADR 0059).
-_ADDED = ("parent", "workflow", "meta")
+#: Columns added to tables made before them (table, column): parent (ADR
+#: 0054), workflow and meta (ADR 0059); created_order (ADR 0083), added after
+#: these; then the generations (ADR 0097; NULL: made before them).
+_ADDED = (("run", "parent"), ("run", "workflow"), ("run", "meta"))
+_ADDED_GENERATIONS = (("run", "generation"), ("run", "parent_generation"), ("timer", "generation"), ("lease", "generation"))
 
 
 def _ddl_removal(p: str) -> list[str]:
@@ -351,32 +381,89 @@ def _removals(p: str, ph: str) -> list[str]:
     ]
 
 
-_RUN_COLS = "id, plan, hash, state, input, status, output, error, seq, created_at, updated_at, parent, workflow, meta, created_order"
+_RUN_COLS = "id, plan, hash, state, input, status, output, error, seq, created_at, updated_at, parent, workflow, meta, created_order, generation, parent_generation"
 _RUN_ORDER = "created_order, created_at, id"
 _MAX_CREATION_ORDER = (1 << 53) - 1
 
 
 def _put(p: str, ph: str) -> str:
-    """A new run's row, or the changes to it: workflow and meta are set once (ADR 0059)."""
-    return (f"INSERT INTO {p}run ({_RUN_COLS}) VALUES ({', '.join([ph] * 15)}) ON CONFLICT (id) DO UPDATE SET "
+    """A new run's row, or the changes to it: workflow and meta are set once
+    (ADR 0059); the generation is the row's (with_run keeps a stored one)."""
+    return (f"INSERT INTO {p}run ({_RUN_COLS}) VALUES ({', '.join([ph] * 17)}) ON CONFLICT (id) DO UPDATE SET "
             "state = excluded.state, status = excluded.status, output = excluded.output, error = excluded.error, "
-            "seq = excluded.seq, updated_at = excluded.updated_at")
+            "seq = excluded.seq, updated_at = excluded.updated_at, generation = excluded.generation")
 
 
 def _put_args(r: RunRow, seq: int) -> tuple[Any, ...]:
-    return (r.id, r.plan, r.hash, r.state, r.input, r.status, r.output, r.error, seq, r.created_at, r.updated_at, r.parent, r.workflow, r.meta, r.created_order)
+    return (r.id, r.plan, r.hash, r.state, r.input, r.status, r.output, r.error, seq, r.created_at, r.updated_at, r.parent, r.workflow, r.meta,
+            r.created_order, r.generation or None, r.parent_generation or None)
+
+
+def _kept(r: RunRow, before: RunRow) -> None:
+    """What a row written over before keeps of it: its creation order, its
+    parent's generation, and its generation unless it had none (ADR 0097:
+    then r gives it one)."""
+    r.created_order, r.parent_generation = before.created_order, before.parent_generation
+    if before.generation:
+        r.generation = before.generation
+
+
+def _adoptions(p: str, ph: str) -> list[str]:
+    """What a run made before generations keeps with it, given its generation
+    (first parameter; the run, second; ADR 0097)."""
+    return [
+        f"UPDATE {p}timer SET generation = {ph} WHERE run = {ph} AND generation IS NULL",
+        f"UPDATE {p}lease SET generation = {ph} WHERE run = {ph} AND generation IS NULL",
+        f"UPDATE {p}run SET parent_generation = {ph} WHERE parent = {ph} AND parent_generation IS NULL",
+    ]
+
+
+def _set_timer(p: str, ph: str) -> str:
+    return (f"INSERT INTO {p}timer (run, timer, act, at, generation) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}) "
+            "ON CONFLICT (run, timer) DO UPDATE SET act = excluded.act, at = excluded.at, generation = excluded.generation")
+
+
+def _set_lease(p: str, ph: str) -> str:
+    """A lease of another generation is not replaced (ADR 0097)."""
+    return (f"INSERT INTO {p}lease (run, act, attempt, owner, until, generation) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}) "
+            "ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until "
+            f"WHERE COALESCE({p}lease.generation, '') = COALESCE(excluded.generation, '')")
 
 
 def _claim(p: str, ph: str) -> str:
-    """One statement: of two processes claiming at once, one wins (ADR 0059)."""
-    return (f"INSERT INTO {p}lease (run, act, attempt, owner, until) VALUES ({ph}, 0, {ph}, {ph}, {ph}) "
-            "ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until "
-            f"WHERE {p}lease.owner = excluded.owner OR {p}lease.until < {ph}")
+    """One statement: of two processes claiming at once, one wins (ADR 0059).
+    Only for the run of the lease's generation; a lease of another generation
+    is an earlier run's (ADR 0097). The selected parameters are typed:
+    PostgreSQL takes an untyped one there as text."""
+    return (f"INSERT INTO {p}lease (run, act, attempt, owner, until, generation) "
+            f"SELECT CAST({ph} AS TEXT), 0, CAST({ph} AS BIGINT), CAST({ph} AS TEXT), CAST({ph} AS BIGINT), CAST({ph} AS TEXT) WHERE EXISTS (SELECT 1 FROM {p}run WHERE id = {ph} AND generation = {ph}) "
+            "ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until, generation = excluded.generation "
+            f"WHERE {p}lease.owner = excluded.owner OR {p}lease.until < {ph} OR COALESCE({p}lease.generation, '') <> excluded.generation")
+
+
+def _claim_args(lease: LeaseRow, now: int) -> tuple[Any, ...]:
+    return (lease.run, lease.attempt, lease.owner, lease.until, lease.generation, lease.run, lease.generation, now)
 
 
 def _end_drive(p: str, ph: str, resume: bool) -> str:
-    where = f"WHERE run = {ph} AND act = 0 AND owner = {ph} AND attempt = {ph}"
+    where = f"WHERE run = {ph} AND act = 0 AND owner = {ph} AND attempt = {ph} AND COALESCE(generation, '') = {ph}"
     return f"UPDATE {p}lease SET until = {ph}, owner = '' {where}" if resume else f"DELETE FROM {p}lease {where}"
+
+
+def _end_drive_args(lease: LeaseRow, now: int, resume: bool) -> tuple[Any, ...]:
+    return ((now - 1,) if resume else ()) + (lease.run, lease.owner, lease.attempt, lease.generation)
+
+
+_TIMER_COLS = "run, timer, act, at, COALESCE(generation, '')"
+_LEASE_COLS = "run, act, attempt, owner, until, COALESCE(generation, '')"
+
+
+def _timer(r: Any) -> TimerRow:
+    return TimerRow(r[0], int(r[1]), int(r[2]), int(r[3]), r[4])
+
+
+def _lease(r: Any) -> LeaseRow:
+    return LeaseRow(r[0], int(r[1]), int(r[2]), r[3], int(r[4]), r[5])
 
 
 def _list_query(p: str, ph: str, workflow: str | None, status: str | None, since: int | None, until: int | None,
@@ -427,7 +514,8 @@ def _tree_result(id: str, runs: list[Any], events: list[Any]) -> list[TreeRun] |
 def _row(r: Any) -> RunRow | None:
     if r is None:
         return None
-    return RunRow(r[0], r[1], r[2], bytes(r[3]), r[4], r[5], r[6], r[7], int(r[8]), int(r[9]), int(r[10]), r[11], r[12], r[13], int(r[14]))
+    return RunRow(r[0], r[1], r[2], bytes(r[3]), r[4], r[5], r[6], r[7], int(r[8]), int(r[9]), int(r[10]), r[11], r[12], r[13], int(r[14]),
+                  r[15] or "", r[16] or "")
 
 
 def _check_parent(parent: RunRow | None, parent_id: str, child_id: str) -> None:
@@ -442,6 +530,13 @@ def _check_parent(parent: RunRow | None, parent_id: str, child_id: str) -> None:
         reason = "it has finished"
     if reason is not None:
         raise ParentUnavailableError(f"parent {parent_id}: {reason}")
+
+
+def _check_parent_generation(gen: str | None, parent_id: str, want: str) -> None:
+    """A child made for the parent run of generation want (ADR 0097); gen is
+    the parent's as read (None: no such run)."""
+    if gen != want:
+        raise StaleRunError(f"{parent_id}: the work is for an earlier run of the same id")
 
 
 def _check_tree_settled(db: Any, p: str, ph: str, id: str) -> None:
@@ -484,12 +579,15 @@ class SQLiteStore:
         try:
             for q in _ddl(self.p, "BLOB", "INTEGER"):
                 self.db.execute(q)
-            cols = [c[1] for c in self.db.execute(f"PRAGMA table_info({self.p}run)").fetchall()]
-            for col in _ADDED:
-                if col not in cols:
-                    self.db.execute(f"ALTER TABLE {self.p}run ADD COLUMN {col} TEXT")
-            if "created_order" not in cols:
+            cols = {t: [c[1] for c in self.db.execute(f"PRAGMA table_info({self.p}{t})").fetchall()] for t in ("run", "timer", "lease")}
+            for t, col in _ADDED:
+                if col not in cols[t]:
+                    self.db.execute(f"ALTER TABLE {self.p}{t} ADD COLUMN {col} TEXT")
+            if "created_order" not in cols["run"]:
                 self.db.execute(f"ALTER TABLE {self.p}run ADD COLUMN created_order INTEGER NOT NULL DEFAULT 0")
+            for t, col in _ADDED_GENERATIONS:
+                if col not in cols[t]:
+                    self.db.execute(f"ALTER TABLE {self.p}{t} ADD COLUMN {col} TEXT")
             self.db.execute(f"INSERT INTO {self.p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING")
             for q in _ddl_removal(self.p):
                 self.db.execute(q)
@@ -526,6 +624,15 @@ class SQLiteStore:
             if c.guard_parent is not None:
                 parent = _row(db.execute(f"SELECT {_RUN_COLS} FROM {p}run WHERE id = ?", (c.guard_parent,)).fetchone())
                 _check_parent(parent, c.guard_parent, id)
+                if before is None and c.row is not None and parent is not None:
+                    c.row.parent_generation = parent.generation
+            if c.guard_parent_generation and c.row is not None:
+                # The parent is not removed while the child is made: the
+                # transaction holds the write lock.
+                got = db.execute(f"SELECT generation FROM {p}run WHERE id = ?", (c.row.parent,)).fetchone()
+                _check_parent_generation(got[0] if got is not None else None, c.row.parent or "", c.guard_parent_generation)
+                if before is None:
+                    c.row.parent_generation = got[0]
             if c.guard_tree_settled:
                 _check_tree_settled(db, p, "?", id)
             seq = before.seq if before else 0
@@ -535,7 +642,7 @@ class SQLiteStore:
             if c.row is not None:
                 r = c.row
                 if before is not None:
-                    r.created_order = before.created_order
+                    _kept(r, before)
                 elif r.parent is not None or r.workflow is not None:
                     cur = db.execute(
                         f"UPDATE {p}counter SET value = value + 1 WHERE name = 'run_order' AND value < ? RETURNING value",
@@ -546,24 +653,20 @@ class SQLiteStore:
                         raise RuntimeError("kairo: creation order exhausted")
                     r.created_order = int(value[0])
                 db.execute(_put(p, "?"), _put_args(r, seq))
+                if c.adopt_generation and r.generation:
+                    for q in _adoptions(p, "?"):
+                        db.execute(q, (r.generation, id))
             if c.clear:
                 db.execute(f"DELETE FROM {p}timer WHERE run = ?", (id,))
                 db.execute(f"DELETE FROM {p}lease WHERE run = ?", (id,))
             for t in c.delete_timers:
-                db.execute(f"DELETE FROM {p}timer WHERE run = ? AND timer = ?", (id, t))
+                db.execute(f"DELETE FROM {p}timer WHERE run = ? AND timer = ? AND COALESCE(generation, '') = ?", (id, t, c.generation))
             for t in c.set_timers:
-                db.execute(
-                    f"INSERT INTO {p}timer (run, timer, act, at) VALUES (?, ?, ?, ?) ON CONFLICT (run, timer) DO UPDATE SET at = excluded.at",
-                    (t.run, t.timer, t.act, t.at),
-                )
+                db.execute(_set_timer(p, "?"), (t.run, t.timer, t.act, t.at, t.generation or None))
             for a in c.end_leases:
-                db.execute(f"DELETE FROM {p}lease WHERE run = ? AND act = ?", (id, a))
+                db.execute(f"DELETE FROM {p}lease WHERE run = ? AND act = ? AND COALESCE(generation, '') = ?", (id, a, c.generation))
             for lease in c.set_leases:
-                db.execute(
-                    f"""INSERT INTO {p}lease (run, act, attempt, owner, until) VALUES (?, ?, ?, ?, ?) ON CONFLICT (run, act) DO UPDATE SET
-                    attempt = excluded.attempt, owner = excluded.owner, until = excluded.until""",
-                    (lease.run, lease.act, lease.attempt, lease.owner, lease.until),
-                )
+                db.execute(_set_lease(p, "?"), (lease.run, lease.act, lease.attempt, lease.owner, lease.until, lease.generation or None))
             if c.shared_rates:
                 now = self._store_now()
                 for rate in sorted(c.shared_rates, key=lambda x: x.destination):
@@ -667,29 +770,26 @@ class SQLiteStore:
 
     async def due_timers(self, now: int, limit: int) -> list[TimerRow]:
         assert self.db is not None
-        rows = self.db.execute(f"SELECT run, timer, act, at FROM {self.p}timer WHERE at <= ? ORDER BY at LIMIT ?", (now, limit)).fetchall()
-        return [TimerRow(r[0], int(r[1]), int(r[2]), int(r[3])) for r in rows]
+        rows = self.db.execute(f"SELECT {_TIMER_COLS} FROM {self.p}timer WHERE at <= ? ORDER BY at LIMIT ?", (now, limit)).fetchall()
+        return [_timer(r) for r in rows]
 
     async def expired_leases(self, now: int, limit: int) -> list[LeaseRow]:
         assert self.db is not None
         rows = self.db.execute(
-            f"SELECT run, act, attempt, owner, until FROM {self.p}lease WHERE until < ? ORDER BY until LIMIT ?", (now, limit)
+            f"SELECT {_LEASE_COLS} FROM {self.p}lease WHERE until < ? ORDER BY until LIMIT ?", (now, limit)
         ).fetchall()
-        return [LeaseRow(r[0], int(r[1]), int(r[2]), r[3], int(r[4])) for r in rows]
+        return [_lease(r) for r in rows]
 
     async def recoverable(self, run: str, now: int) -> tuple[list[LeaseRow], list[TimerRow]]:
         assert self.db is not None
         leases = self.db.execute(
-            f"SELECT run, act, attempt, owner, until FROM {self.p}lease WHERE run = ? AND act <> 0 AND until < ? ORDER BY until",
+            f"SELECT {_LEASE_COLS} FROM {self.p}lease WHERE run = ? AND act <> 0 AND until < ? ORDER BY until",
             (run, now),
         ).fetchall()
         timers = self.db.execute(
-            f"SELECT run, timer, act, at FROM {self.p}timer WHERE run = ? AND at <= ? ORDER BY at", (run, now)
+            f"SELECT {_TIMER_COLS} FROM {self.p}timer WHERE run = ? AND at <= ? ORDER BY at", (run, now)
         ).fetchall()
-        return (
-            [LeaseRow(r[0], int(r[1]), int(r[2]), r[3], int(r[4])) for r in leases],
-            [TimerRow(r[0], int(r[1]), int(r[2]), int(r[3])) for r in timers],
-        )
+        return [_lease(r) for r in leases], [_timer(r) for r in timers]
 
     async def renew_leases(self, owner: str, until: int) -> None:
         assert self.db is not None
@@ -717,18 +817,18 @@ class SQLiteStore:
     async def hand_over(self, lease: LeaseRow) -> None:
         assert self.db is not None
         self.db.execute(
-            f"UPDATE {self.p}lease SET owner = ?, until = ? WHERE run = ? AND act = ? AND attempt = ?",
-            (lease.owner, lease.until, lease.run, lease.act, lease.attempt),
+            f"UPDATE {self.p}lease SET owner = ?, until = ? WHERE run = ? AND act = ? AND attempt = ? AND COALESCE(generation, '') = ?",
+            (lease.owner, lease.until, lease.run, lease.act, lease.attempt, lease.generation),
         )
 
     async def claim_drive(self, lease: LeaseRow, now: int) -> bool:
         assert self.db is not None
-        cur = self.db.execute(_claim(self.p, "?"), (lease.run, lease.attempt, lease.owner, lease.until, now))
+        cur = self.db.execute(_claim(self.p, "?"), _claim_args(lease, now))
         return cur.rowcount > 0
 
-    async def end_drive(self, run: str, owner: str, token: int, now: int, resume: bool) -> None:
+    async def end_drive(self, lease: LeaseRow, now: int, resume: bool) -> None:
         assert self.db is not None
-        self.db.execute(_end_drive(self.p, "?", resume), ((now - 1,) if resume else ()) + (run, owner, token))
+        self.db.execute(_end_drive(self.p, "?", resume), _end_drive_args(lease, now, resume))
 
     async def list(self, *, workflow: str | None = None, status: str | None = None, since: int | None = None,
                    until: int | None = None, after: str | None = None, limit: int | None = None) -> list[RunRow]:
@@ -854,9 +954,11 @@ class PostgresStore:
                 try:
                     for q in _ddl(p, "BYTEA", "BIGINT"):
                         await conn.execute(q)
-                    for col in _ADDED:
-                        await conn.execute(f"ALTER TABLE {p}run ADD COLUMN IF NOT EXISTS {col} TEXT")
+                    for t, col in _ADDED:
+                        await conn.execute(f"ALTER TABLE {p}{t} ADD COLUMN IF NOT EXISTS {col} TEXT")
                     await conn.execute(f"ALTER TABLE {p}run ADD COLUMN IF NOT EXISTS created_order BIGINT NOT NULL DEFAULT 0")
+                    for t, col in _ADDED_GENERATIONS:
+                        await conn.execute(f"ALTER TABLE {p}{t} ADD COLUMN IF NOT EXISTS {col} TEXT")
                     await conn.execute(f"INSERT INTO {p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING")
                     for q in _ddl_removal(p):
                         await conn.execute(q)
@@ -899,7 +1001,18 @@ class PostgresStore:
                 c = fn(before)
                 if c.guard_parent is not None:
                     cur = await conn.execute(f"SELECT {_RUN_COLS} FROM {p}run WHERE id = %s FOR UPDATE", (c.guard_parent,))
-                    _check_parent(_row(await cur.fetchone()), c.guard_parent, id)
+                    parent = _row(await cur.fetchone())
+                    _check_parent(parent, c.guard_parent, id)
+                    if before is None and c.row is not None and parent is not None:
+                        c.row.parent_generation = parent.generation
+                if c.guard_parent_generation and c.row is not None:
+                    # The parent is not removed while the child is made: its
+                    # row's lock is shared.
+                    cur = await conn.execute(f"SELECT generation FROM {p}run WHERE id = %s FOR SHARE", (c.row.parent,))
+                    got = await cur.fetchone()
+                    _check_parent_generation(got[0] if got is not None else None, c.row.parent or "", c.guard_parent_generation)
+                    if before is None:
+                        c.row.parent_generation = got[0]
                 if c.guard_tree_settled:
                     q = f"""WITH RECURSIVE tree(id) AS (
                         SELECT id FROM {p}run WHERE parent = %s
@@ -916,7 +1029,7 @@ class PostgresStore:
                 if c.row is not None:
                     r = c.row
                     if before is not None:
-                        r.created_order = before.created_order
+                        _kept(r, before)
                     elif r.parent is not None or r.workflow is not None:
                         cur = await conn.execute(
                             f"UPDATE {p}counter SET value = value + 1 WHERE name = 'run_order' AND value < %s RETURNING value",
@@ -927,24 +1040,20 @@ class PostgresStore:
                             raise RuntimeError("kairo: creation order exhausted")
                         r.created_order = int(value[0])
                     await conn.execute(_put(p, "%s"), _put_args(r, seq))
+                    if c.adopt_generation and r.generation:
+                        for q in _adoptions(p, "%s"):
+                            await conn.execute(q, (r.generation, id))
                 if c.clear:
                     await conn.execute(f"DELETE FROM {p}timer WHERE run = %s", (id,))
                     await conn.execute(f"DELETE FROM {p}lease WHERE run = %s", (id,))
                 for t in c.delete_timers:
-                    await conn.execute(f"DELETE FROM {p}timer WHERE run = %s AND timer = %s", (id, t))
+                    await conn.execute(f"DELETE FROM {p}timer WHERE run = %s AND timer = %s AND COALESCE(generation, '') = %s", (id, t, c.generation))
                 for t in c.set_timers:
-                    await conn.execute(
-                        f"INSERT INTO {p}timer (run, timer, act, at) VALUES (%s, %s, %s, %s) ON CONFLICT (run, timer) DO UPDATE SET at = excluded.at",
-                        (t.run, t.timer, t.act, t.at),
-                    )
+                    await conn.execute(_set_timer(p, "%s"), (t.run, t.timer, t.act, t.at, t.generation or None))
                 for a in c.end_leases:
-                    await conn.execute(f"DELETE FROM {p}lease WHERE run = %s AND act = %s", (id, a))
+                    await conn.execute(f"DELETE FROM {p}lease WHERE run = %s AND act = %s AND COALESCE(generation, '') = %s", (id, a, c.generation))
                 for lease in c.set_leases:
-                    await conn.execute(
-                        f"""INSERT INTO {p}lease (run, act, attempt, owner, until) VALUES (%s, %s, %s, %s, %s) ON CONFLICT (run, act) DO UPDATE SET
-                        attempt = excluded.attempt, owner = excluded.owner, until = excluded.until""",
-                        (lease.run, lease.act, lease.attempt, lease.owner, lease.until),
-                    )
+                    await conn.execute(_set_lease(p, "%s"), (lease.run, lease.act, lease.attempt, lease.owner, lease.until, lease.generation or None))
                 if c.shared_rates:
                     now = await self._store_now(conn)
                     for rate in sorted(c.shared_rates, key=lambda x: x.destination):
@@ -1035,25 +1144,22 @@ class PostgresStore:
         return _tree_result(id, runs, events)
 
     async def due_timers(self, now: int, limit: int) -> list[TimerRow]:
-        rows = await self._exec(f"SELECT run, timer, act, at FROM {self.p}timer WHERE at <= %s ORDER BY at LIMIT %s", (now, limit))
-        return [TimerRow(r[0], int(r[1]), int(r[2]), int(r[3])) for r in rows]
+        rows = await self._exec(f"SELECT {_TIMER_COLS} FROM {self.p}timer WHERE at <= %s ORDER BY at LIMIT %s", (now, limit))
+        return [_timer(r) for r in rows]
 
     async def expired_leases(self, now: int, limit: int) -> list[LeaseRow]:
-        rows = await self._exec(f"SELECT run, act, attempt, owner, until FROM {self.p}lease WHERE until < %s ORDER BY until LIMIT %s", (now, limit))
-        return [LeaseRow(r[0], int(r[1]), int(r[2]), r[3], int(r[4])) for r in rows]
+        rows = await self._exec(f"SELECT {_LEASE_COLS} FROM {self.p}lease WHERE until < %s ORDER BY until LIMIT %s", (now, limit))
+        return [_lease(r) for r in rows]
 
     async def recoverable(self, run: str, now: int) -> tuple[list[LeaseRow], list[TimerRow]]:
         leases = await self._exec(
-            f"SELECT run, act, attempt, owner, until FROM {self.p}lease WHERE run = %s AND act <> 0 AND until < %s ORDER BY until",
+            f"SELECT {_LEASE_COLS} FROM {self.p}lease WHERE run = %s AND act <> 0 AND until < %s ORDER BY until",
             (run, now),
         )
         timers = await self._exec(
-            f"SELECT run, timer, act, at FROM {self.p}timer WHERE run = %s AND at <= %s ORDER BY at", (run, now)
+            f"SELECT {_TIMER_COLS} FROM {self.p}timer WHERE run = %s AND at <= %s ORDER BY at", (run, now)
         )
-        return (
-            [LeaseRow(r[0], int(r[1]), int(r[2]), r[3], int(r[4])) for r in leases],
-            [TimerRow(r[0], int(r[1]), int(r[2]), int(r[3])) for r in timers],
-        )
+        return [_lease(r) for r in leases], [_timer(r) for r in timers]
 
     async def renew_leases(self, owner: str, until: int) -> None:
         await self._exec(f"UPDATE {self.p}lease SET until = %s WHERE owner = %s", (until, owner))
@@ -1076,16 +1182,16 @@ class PostgresStore:
 
     async def hand_over(self, lease: LeaseRow) -> None:
         await self._exec(
-            f"UPDATE {self.p}lease SET owner = %s, until = %s WHERE run = %s AND act = %s AND attempt = %s",
-            (lease.owner, lease.until, lease.run, lease.act, lease.attempt),
+            f"UPDATE {self.p}lease SET owner = %s, until = %s WHERE run = %s AND act = %s AND attempt = %s AND COALESCE(generation, '') = %s",
+            (lease.owner, lease.until, lease.run, lease.act, lease.attempt, lease.generation),
         )
 
     async def claim_drive(self, lease: LeaseRow, now: int) -> bool:
-        rows = await self._exec(_claim(self.p, "%s") + " RETURNING run", (lease.run, lease.attempt, lease.owner, lease.until, now))
+        rows = await self._exec(_claim(self.p, "%s") + " RETURNING run", _claim_args(lease, now))
         return len(rows) > 0
 
-    async def end_drive(self, run: str, owner: str, token: int, now: int, resume: bool) -> None:
-        await self._exec(_end_drive(self.p, "%s", resume), ((now - 1,) if resume else ()) + (run, owner, token))
+    async def end_drive(self, lease: LeaseRow, now: int, resume: bool) -> None:
+        await self._exec(_end_drive(self.p, "%s", resume), _end_drive_args(lease, now, resume))
 
     async def list(self, *, workflow: str | None = None, status: str | None = None, since: int | None = None,
                    until: int | None = None, after: str | None = None, limit: int | None = None) -> list[RunRow]:

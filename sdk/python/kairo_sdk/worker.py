@@ -48,10 +48,13 @@ class Task:
     depth: int = 0
     callback: dict[str, Any] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    # The embedded runtime's, not kairod's: the generation of the run the
+    # step is of (ADR 0097); its outcome applies to that run only.
+    generation: str = ""
 
     @classmethod
     def from_body(cls, b: dict[str, Any]) -> Task:
-        known = {f for f in cls.__dataclass_fields__ if f != "extra"}
+        known = {f for f in cls.__dataclass_fields__ if f not in ("extra", "generation")}
         t = cls(**{k: v for k, v in b.items() if k in known})
         t.extra = {k: v for k, v in b.items() if k not in known}
         return t

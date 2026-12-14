@@ -17,7 +17,7 @@ from unittest import mock
 from kairo_sdk import store as store_module
 from kairo_sdk.store import SQLiteStore
 
-ADDED = ["parent", "workflow", "meta", "created_order"]
+ADDED = ["parent", "workflow", "meta", "created_order", "generation", "parent_generation"]
 
 
 def old_schema(p: str, blob: str) -> str:
@@ -27,9 +27,13 @@ def old_schema(p: str, blob: str) -> str:
 
 
 def run_columns(path: str) -> list[str]:
+    return columns(path, "kairo_run")
+
+
+def columns(path: str, table: str) -> list[str]:
     db = sqlite3.connect(path)
     try:
-        return [c[1] for c in db.execute("PRAGMA table_info(kairo_run)").fetchall()]
+        return [c[0] for c in db.execute("SELECT name FROM pragma_table_info(?)", (table,)).fetchall()]
     finally:
         db.close()
 
@@ -93,9 +97,16 @@ class SQLiteInitTest(unittest.TestCase):
         path = os.path.join(self.dir, "old.db")
         old = sqlite3.connect(path)
         old.execute(old_schema("kairo_", "BLOB"))
+        # Timers and leases of tables made before generations (ADR 0097).
+        old.execute("CREATE TABLE kairo_timer (run TEXT NOT NULL, timer INTEGER NOT NULL, act INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (run, timer))")
+        old.execute(
+            """CREATE TABLE kairo_lease (run TEXT NOT NULL, act INTEGER NOT NULL, attempt INTEGER NOT NULL, owner TEXT NOT NULL,
+            until INTEGER NOT NULL, PRIMARY KEY (run, act))"""
+        )
         old.execute(
             "INSERT INTO kairo_run (id, plan, hash, state, status, seq, created_at, updated_at) VALUES ('old', 'p', 'h', x'00', 'running', 0, 1, 1)"
         )
+        old.execute("INSERT INTO kairo_lease (run, act, attempt, owner, until) VALUES ('old', 1, 1, 'o', 1)")
         old.commit()
         old.close()
 
@@ -107,9 +118,13 @@ class SQLiteInitTest(unittest.TestCase):
             self.assertEqual(r.status, "running")
             self.assertIsNone(r.parent)
             self.assertEqual(r.created_order, 0)
+            self.assertEqual((r.generation, r.parent_generation), ("", ""), "made before generations")
             cols = run_columns(path)
             for c in ADDED:
                 self.assertIn(c, cols)
+            for table in ("kairo_timer", "kairo_lease"):
+                self.assertIn("generation", columns(path, table), table)
+            self.assertEqual([x.generation for x in await s.expired_leases(2, 10)], [""])
             await s.close()
 
         asyncio.run(main())

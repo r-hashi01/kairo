@@ -71,7 +71,9 @@ async def serve(app: Any, tls: ssl.SSLContext | None = None) -> tuple[str, async
             async def send(m: dict[str, Any]) -> None:
                 out.update(m) if m["type"] == "http.response.start" else out.setdefault("body", m.get("body", b""))
 
-            await app({"type": "http", "method": line[0], "path": line[1], "headers": headers}, receive, send)
+            # As ASGI gives them: the path, and the query apart.
+            path, _, query = line[1].partition("?")
+            await app({"type": "http", "method": line[0], "path": path, "query_string": query.encode(), "headers": headers}, receive, send)
             data = out.get("body", b"")
             w.write(f"HTTP/1.1 {out['status']} X\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode() + data)
             try:

@@ -65,7 +65,7 @@ func TestStaleRecoveryKeepsTheNextAttemptsLease(t *testing.T) {
 		t.Fatalf("leases %+v", held)
 	}
 	// The first attempt's recovery, late.
-	if err := k.rt.unknownOutcome(ctx, LeaseRow{Run: held[0].Run, Act: held[0].Act, Attempt: 1}); err != nil {
+	if err := k.rt.unknownOutcome(ctx, LeaseRow{Run: held[0].Run, Act: held[0].Act, Attempt: 1, Generation: held[0].Generation}); err != nil {
 		t.Fatal(err)
 	}
 	if after := steps(); len(after) != 1 || after[0].Attempt != 2 {

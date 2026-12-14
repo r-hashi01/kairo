@@ -177,13 +177,13 @@ function cancelBeforeDone(inner: Backend): Backend {
 	return new Proxy(inner, {
 		get(target, prop) {
 			if (prop === 'finish') {
-				return async (runId: string, payload: unknown) => {
+				return async (runId: string, payload: unknown, gen?: string) => {
 					if (!once) {
 						once = true;
 						await target.cancel(runId);
 						await target.wait(runId);
 					}
-					return target.finish ? target.finish(runId, payload) : target.signal(runId, 'done', payload);
+					return target.finish ? target.finish(runId, payload, gen) : target.signal(runId, 'done', payload, gen);
 				};
 			}
 			const value = Reflect.get(target, prop, target);
@@ -201,12 +201,12 @@ function cancelDuringLateReplay(inner: Backend) {
 	const wrapped = new Proxy(inner, {
 		get(target, prop) {
 			if (prop === 'cancel') {
-				return async (runId: string) => {
+				return async (runId: string, of?: { gen?: string; parentGen?: string }) => {
 					if (runId === childId) {
 						childEntered();
 						await releaseChildPromise;
 					}
-					return target.cancel(runId);
+					return target.cancel(runId, of);
 				};
 			}
 			const value = Reflect.get(target, prop, target);

@@ -50,11 +50,14 @@ func TestGeneratedWorkflowIDRetriesCollision(t *testing.T) {
 	collisionToken := []byte{0, 0, 0, 2}
 	uniqueBytes := bytes.Repeat([]byte{0x22}, 16)
 	uniqueToken := []byte{0, 0, 0, 3}
+	// Each run made takes 16 bytes more, its generation (ADR 0097).
 	stream := append([]byte{}, firstToken...)
+	stream = append(stream, bytes.Repeat([]byte{0x33}, 16)...)
 	stream = append(stream, collisionBytes...)
 	stream = append(stream, collisionToken...)
 	stream = append(stream, uniqueBytes...)
 	stream = append(stream, uniqueToken...)
+	stream = append(stream, bytes.Repeat([]byte{0x44}, 16)...)
 	k, err := Open(context.Background(), Options{Store: NewMemStore(), Owner: "test", Mode: Suspend, Random: bytes.NewReader(stream)})
 	if err != nil {
 		t.Fatal(err)
@@ -247,7 +250,7 @@ type cancelBeforeDone struct {
 	err  error
 }
 
-func (r *cancelBeforeDone) signal(ctx context.Context, runID, name string, payload any) error {
+func (r *cancelBeforeDone) signalGen(ctx context.Context, runID, gen, name string, payload any) error {
 	if name == "done" {
 		r.once.Do(func() {
 			r.err = r.runs.cancel(ctx, runID)
@@ -259,7 +262,7 @@ func (r *cancelBeforeDone) signal(ctx context.Context, runID, name string, paylo
 			return r.err
 		}
 	}
-	return r.runs.signal(ctx, runID, name, payload)
+	return r.runs.signalGen(ctx, runID, gen, name, payload)
 }
 
 func TestCancellationRecordedBeforeDoneWins(t *testing.T) {
@@ -322,12 +325,12 @@ type cancelReplayRuns struct {
 	childCalls      atomic.Int32
 }
 
-func (r *cancelReplayRuns) cancel(ctx context.Context, runID string) error {
+func (r *cancelReplayRuns) cancelChild(ctx context.Context, runID, parentGen string) error {
 	if runID == r.childID && r.childCalls.Add(1) == 1 {
 		r.childEnteredOne.Do(func() { close(r.childEntered) })
 		<-r.releaseChild
 	}
-	return r.runs.cancel(ctx, runID)
+	return r.runs.cancelChild(ctx, runID, parentGen)
 }
 
 func waitTestChannel(t *testing.T, ch <-chan struct{}, what string) {

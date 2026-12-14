@@ -17,18 +17,24 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 /** A run table from before the columns added later (parent, workflow, meta, created_order). */
 const OLD_SCHEMA = (p: string, blob: string) => `CREATE TABLE ${p}run (id TEXT PRIMARY KEY, plan TEXT NOT NULL, hash TEXT NOT NULL, state ${blob} NOT NULL,
 	input TEXT, status TEXT NOT NULL, output TEXT, error TEXT, seq INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`;
-const ADDED = ['parent', 'workflow', 'meta', 'created_order'];
+const ADDED = ['parent', 'workflow', 'meta', 'created_order', 'generation', 'parent_generation'];
+
+/** Timer and lease tables from before generations (ADR 0097). */
+const OLD_TIMER_LEASE = (p: string) => [
+	`CREATE TABLE ${p}timer (run TEXT NOT NULL, timer BIGINT NOT NULL, act BIGINT NOT NULL, at BIGINT NOT NULL, PRIMARY KEY (run, timer))`,
+	`CREATE TABLE ${p}lease (run TEXT NOT NULL, act BIGINT NOT NULL, attempt BIGINT NOT NULL, owner TEXT NOT NULL, until BIGINT NOT NULL, PRIMARY KEY (run, act))`,
+];
 
 async function sqlite(): Promise<any> {
 	const name = 'node:sqlite';
 	return ((await import(name)) as any).DatabaseSync;
 }
 
-async function runColumns(path: string): Promise<string[]> {
+async function runColumns(path: string, table = 'run'): Promise<string[]> {
 	const DatabaseSync = await sqlite();
 	const db = new DatabaseSync(path);
 	try {
-		return (db.prepare(`PRAGMA table_info(kairo_run)`).all() as { name: string }[]).map((c) => c.name);
+		return (db.prepare(`PRAGMA table_info(kairo_${table})`).all() as { name: string }[]).map((c) => c.name);
 	} finally {
 		db.close();
 	}
@@ -102,6 +108,34 @@ describe('initializing a SQLite store', () => {
 		for (const c of ADDED) assert.ok(cols.includes(c), `column ${c}`);
 		await s.close();
 	});
+
+	// ADR 0097: the generations are added to the run, timer and lease tables
+	// of an older version; what is in them reads as made before generations.
+	test('tables from before generations get them, and their rows read as made before them', async () => {
+		const path = join(dir, 'generations.db');
+		const DatabaseSync = await sqlite();
+		const old = new DatabaseSync(path);
+		old.exec(OLD_SCHEMA('kairo_', 'BLOB'));
+		for (const q of OLD_TIMER_LEASE('kairo_')) old.exec(q);
+		old.exec(`INSERT INTO kairo_run (id, plan, hash, state, status, seq, created_at, updated_at) VALUES ('old', 'p', 'h', x'00', 'running', 0, 1, 1)`);
+		old.exec(`INSERT INTO kairo_timer (run, timer, act, at) VALUES ('old', 1, 1, 5)`);
+		old.exec(`INSERT INTO kairo_lease (run, act, attempt, owner, until) VALUES ('old', 1, 1, 'gone', 5)`);
+		old.close();
+		const s = new SQLiteStore(path);
+		await s.init();
+		for (const [table, col] of [['run', 'generation'], ['run', 'parent_generation'], ['timer', 'generation'], ['lease', 'generation']] as const)
+			assert.ok((await runColumns(path, table)).includes(col), `column ${table}.${col}`);
+		const r = await s.get('old');
+		assert.equal(r?.generation, '');
+		assert.equal(r?.parentGeneration, '');
+		assert.deepEqual((await s.dueTimers(10, 10)).map((t) => t.generation), ['']);
+		assert.deepEqual((await s.expiredLeases(10, 10)).map((l) => l.generation), ['']);
+		await s.close();
+		// Initialized again: nothing left to add.
+		const again = new SQLiteStore(path);
+		await again.init();
+		await again.close();
+	});
 });
 
 // PostgreSQL (KAIRO_SDK_PG_DSN, and KAIRO_SDK_PG_MODULE where "pg" is
@@ -124,6 +158,7 @@ describe('initializing a PostgreSQL store', { skip: !dsn || !pgDir }, () => {
 		try {
 			await drop();
 			await pool.query(OLD_SCHEMA(prefix, 'BYTEA'));
+			for (const q of OLD_TIMER_LEASE(prefix)) await pool.query(q);
 			const holder = await pool.connect();
 			await holder.query(`SELECT pg_advisory_lock(${key})`, [prefix]);
 			let settled = false;
@@ -151,6 +186,14 @@ describe('initializing a PostgreSQL store', { skip: !dsn || !pgDir }, () => {
 				[`${prefix}run`, ADDED],
 			);
 			assert.equal(rows[0].n, ADDED.length);
+			// The generations of timers and leases too (ADR 0097).
+			for (const t of ['timer', 'lease']) {
+				const { rows } = await pool.query(
+					`SELECT count(*)::int AS n FROM information_schema.columns WHERE table_name = $1 AND column_name = 'generation'`,
+					[`${prefix}${t}`],
+				);
+				assert.equal(rows[0].n, 1, `column ${t}.generation`);
+			}
 		} finally {
 			await drop();
 			await pool.end();

@@ -21,7 +21,7 @@ from typing import Any
 
 from kairo_sdk.backend import EmbeddedBackend
 from kairo_sdk.embedded import EFFECT_WEAKENED
-from kairo_sdk.client import finished
+from kairo_sdk.client import KairoError, finished
 from kairo_sdk.observe import RUN_SETTLED, RUN_STARTED, RUN_STUCK, STEP_FINISHED, STEP_STARTED, Observation
 from kairo_sdk.store import LeaseRow, SQLiteStore, WorkflowRetryError
 from kairo_sdk.workflow import CallError, Cancelled, DestinationLimits, Kairo, NotWaitingError, RetryAfterError, RetryableError, SignalReceipt, StoppedError, Suspended, TimedOutError, WorkflowError
@@ -114,6 +114,69 @@ class FailingOnce:
         return once
 
 
+async def earlier_runs_late_outcome(test: unittest.TestCase, store: Any, wasm: str) -> None:
+    """An id used again after its earlier run's tree was removed (ADR 0054)
+    is another run: the earlier run's handler, returning late, does not
+    settle the new run's call; it is reported, and the new run goes on (ADR
+    0097). Through the public API, on the process's own sweep."""
+    hour = 3600 * 1000
+    skew = {"ms": 0}
+    logger = logging.getLogger(f"kairo_sdk.test_earlier_run.{id(store)}")
+    logger.propagate = False
+    seen: list[str] = []
+
+    class Seen(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            seen.append(record.getMessage())
+
+    logger.handlers = [Seen()]
+    b = await EmbeddedBackend.open(store, wasm=wasm, lease_ms=200, keep_finished=hour, now=lambda: int(time.time() * 1000) + skew["ms"])
+    k = Kairo(backend=b, logger=logger)
+    calls = {"n": 0}
+    old, next_ = threading.Event(), threading.Event()
+
+    @k.action("held", effect="unprotected")
+    def held(x, ctx):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            old.wait(30)  # ignores the cancellation of its run
+            return "old"
+        next_.wait(30)
+        return "new"
+
+    @k.workflow("w")
+    async def w(ctx, x):
+        return await ctx.call("held", x)
+
+    await k.start()
+    id_ = "reused-id"
+    try:
+        await k.submit("w", "x", id=id_)
+        await wait_until(lambda: calls["n"] == 1)
+        await k.cancel(id_)
+        skew["ms"] = 2 * hour
+        for _ in range(400):  # the sweep removes the tree
+            try:
+                await k.backend.get(id_)
+            except KairoError:
+                break
+            await asyncio.sleep(0.025)
+        else:
+            test.fail("the earlier run is still there")
+        await k.submit("w", "x", id=id_)
+        await wait_until(lambda: calls["n"] == 2)
+        old.set()
+        await wait_until(lambda: any("earlier run" in m for m in seen))
+        kids = await k.children(id_)
+        test.assertEqual([c["status"] for c in kids], ["running"], "the new run's call after the earlier run's outcome")
+        next_.set()
+        test.assertEqual(await asyncio.wait_for(k.result(id_), 10), "new")
+    finally:
+        old.set()
+        next_.set()
+        await k.close()
+
+
 class Slow:
     """A store whose reads and writes each take a turn of the event loop, as
     over a network (SQLite here answers at once)."""
@@ -160,6 +223,9 @@ class DrivingTest(unittest.TestCase):
 
     def status(self, path: str, id: str) -> str:
         return query(path, "SELECT status FROM kairo_run WHERE id = ?", id)[0][0]
+
+    def test_an_earlier_runs_late_outcome_changes_nothing(self) -> None:
+        asyncio.run(earlier_runs_late_outcome(self, SQLiteStore(self.path("earlier-run.db")), self.wasm))
 
     def test_stopping_waiting_is_not_cancelling(self) -> None:
         """A caller that stops waiting does not cancel the workflow: its calls
@@ -2033,6 +2099,12 @@ class DrivingPostgresTest(unittest.TestCase):
             self.assertEqual(writes["n"], 1)
             await k2.close()
             await k1.close()
+
+        self.run_pg(body)
+
+    def test_an_earlier_runs_late_outcome_changes_nothing(self) -> None:
+        async def body(open_, pg_store) -> None:
+            await earlier_runs_late_outcome(self, pg_store(), self.wasm)
 
         self.run_pg(body)
 

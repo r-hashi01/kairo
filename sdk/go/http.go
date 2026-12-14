@@ -94,8 +94,18 @@ func actionTimeout(a *actionDef) time.Duration {
 // callRemote calls an action over HTTP(S).
 func (k *Kairo) callRemote(ctx context.Context, t task, a *actionDef, in json.RawMessage) result {
 	callback := t.Callback
-	if callback == "" && k.remote == nil {
-		callback = k.http.CallbackURL
+	if callback == "" && k.remote == nil && k.http.CallbackURL != "" {
+		// The generation of the step's run goes in the URL, which the
+		// action posts to as given (ADR 0097): an outcome applies to that run
+		// only.
+		u, err := url.Parse(k.http.CallbackURL)
+		if err != nil {
+			return result{Err: fmt.Sprintf("callback url: %v", err), ErrType: "config"}
+		}
+		q := u.Query()
+		q.Set(callbackGenerationParam, t.Generation)
+		u.RawQuery = q.Encode()
+		callback = u.String()
 	}
 	body, err := json.Marshal(httpaction.Request{RunID: t.RunID, StepID: t.StepID, Act: t.Act, Attempt: t.Attempt, Action: t.Action, Destination: t.Destination,
 		Input: orNull(in), IdempotencyKey: t.IdemKey, Callback: callback})
@@ -188,6 +198,10 @@ func toWire(r result) (w httpaction.Result, unknown bool) {
 	}
 }
 
+// callbackGenerationParam names the callback URL's query parameter that
+// carries the generation of the step's run (ADR 0097).
+const callbackGenerationParam = "kairo_generation"
+
 // Handler serves, as an http.Handler (mount it at any base path):
 //
 //	POST <base>/action    runs an action's handler here (signed, ADR 0052)
@@ -242,7 +256,14 @@ func (k *Kairo) Handler() http.Handler {
 				answer(http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
-			if err := k.rt.complete(r.Context(), cb.RunID, cb.Act, cb.Attempt, fromWire(cb.Result)); err != nil && !errors.Is(err, errUnknownPlan) {
+			// A callback without the generation (made before them) applies to
+			// no run: its step's lease expires, and it is taken up (ADR 0097).
+			err := k.rt.complete(r.Context(), cb.RunID, cb.Act, cb.Attempt, r.URL.Query().Get(callbackGenerationParam), fromWire(cb.Result))
+			if errors.Is(err, errStaleRun) {
+				answer(http.StatusNotFound, map[string]string{"error": "no such run: the outcome is for an earlier run of the id, or for none known"})
+				return
+			}
+			if err != nil && !errors.Is(err, errUnknownPlan) {
 				answer(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
 			}

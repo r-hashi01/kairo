@@ -1,0 +1,536 @@
+"""ADR 0097: an id used again, after its earlier run's tree was removed (ADR
+0054), is another run. What was begun for the earlier run and comes late (a
+handler's outcome, a callback, a timer, a recovery read before, the earlier
+run's workflow drive) changes nothing of the new run. The same cases as
+sdk/go/generation_internal_test.go. SQLite; needs go and wasmtime."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import logging
+import os
+import shutil
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from typing import Any
+
+from kairo_sdk.backend import EmbeddedBackend
+from kairo_sdk.client import KairoError
+from kairo_sdk.embedded import Embedded
+from kairo_sdk.http import sign
+from kairo_sdk.protocol import Result
+from kairo_sdk.store import Changes, LeaseRow, ParentUnavailableError, SQLiteStore, StaleRunError, TimerRow
+from kairo_sdk.workflow import CALLBACK_GENERATION_PARAM, PLAN_CALL, Kairo, RetryableError
+
+try:
+    from .test_workflow import HAS_GO, HAS_WASMTIME, build_wasm
+except ImportError:  # discovered from tests/ as a top-level module
+    from test_workflow import HAS_GO, HAS_WASMTIME, build_wasm
+
+HOUR = 3600 * 1000
+REUSED = "reused"
+SECRET = "s3cret"
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.skew = 0
+
+    def __call__(self) -> int:
+        return int(time.time() * 1000) + self.skew
+
+
+class Gate:
+    """An action's handler: the first attempt (the earlier run's) returns
+    what old is given, and ignores its run's cancellation; the later ones
+    what next is given."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self._lock = threading.Lock()
+        self.old, self.next = threading.Event(), threading.Event()
+        self.old_value: Any = None
+        self.next_value: Any = None
+
+    def __call__(self, x: Any, ctx: Any) -> Any:
+        with self._lock:
+            self.calls += 1
+            first = self.calls == 1
+        if first:
+            self.old.wait(30)
+            return self.old_value
+        self.next.wait(30)
+        return self.next_value
+
+    def release(self) -> None:
+        self.old.set()
+        self.next.set()
+
+
+class Logged(logging.Handler):
+    """The messages logged, for a test to see what the runtime reported."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.seen.append(record.getMessage())
+
+    def has(self, part: str) -> bool:
+        return any(part in m for m in self.seen)
+
+
+def logged(name: str) -> tuple[logging.Logger, Logged]:
+    log = logging.getLogger(f"kairo_sdk.test_generation.{name}")
+    log.propagate = False
+    h = Logged()
+    log.handlers = [h]
+    return log, h
+
+
+async def until(cond: Any) -> None:
+    for _ in range(400):
+        got = cond()
+        if asyncio.iscoroutine(got):
+            got = await got
+        if got:
+            return
+        await asyncio.sleep(0.025)
+    raise AssertionError("condition not reached")
+
+
+async def step_lease(store: SQLiteStore, run: str) -> LeaseRow:
+    leases = [x for x in await store.expired_leases(2**62, 100) if x.run == run and x.act != 0]
+    assert len(leases) == 1, leases
+    return leases[0]
+
+
+async def callback(k: Kairo, run_id: str, act: int, attempt: int, gen: str, output: Any) -> tuple[int, Any]:
+    """Posts an action's outcome to k's /callback, signed, as the action posts
+    it to the URL it was given (with the generation, if any)."""
+    body = json.dumps({"run_id": run_id, "act": act, "attempt": attempt, "result": {"output": output}}).encode()
+    query = f"{CALLBACK_GENERATION_PARAM}={gen}".encode() if gen else b""
+    sent: dict[str, Any] = {}
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(m: dict[str, Any]) -> None:
+        if m["type"] == "http.response.start":
+            sent["status"] = m["status"]
+        else:
+            sent["body"] = json.loads(m.get("body", b"null"))
+
+    scope = {"type": "http", "method": "POST", "path": "/kairo/callback", "query_string": query,
+             "headers": [(b"kairo-signature", sign(SECRET, body).encode())]}
+    await k.asgi_app()(scope, receive, send)
+    return sent["status"], sent.get("body")
+
+
+@unittest.skipUnless(HAS_GO and HAS_WASMTIME, "go or wasmtime not found")
+class GenerationTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.dir = tempfile.mkdtemp(prefix="kairo-sdk-py-generation-")
+        cls.wasm = build_wasm(cls.dir)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    async def reuse(self, name: str, clock: Clock, **kw: Any) -> tuple[Kairo, Embedded, SQLiteStore]:
+        """A process whose finished trees are removed an hour after they
+        finish, with leases that do not expire in a test."""
+        store = SQLiteStore(os.path.join(self.dir, name))
+        b = await EmbeddedBackend.open(store, wasm=self.wasm, now=clock, keep_finished=HOUR, lease_ms=HOUR)
+        return Kairo(backend=b, **kw), b.runtime, store
+
+    async def again(self, k: Kairo, rt: Embedded, clock: Clock) -> None:
+        """Cancels workflow REUSED's run, lets its tree be removed, and starts
+        workflow w again with the same id and input."""
+        await k.cancel(REUSED)
+        clock.skew += 2 * HOUR
+        await rt.tick()
+        with self.assertRaises(KairoError, msg="the earlier run was not removed"):
+            await rt.get(REUSED)
+        await k.submit("w", "x", id=REUSED)
+
+    async def only_call(self, k: Kairo) -> dict[str, Any]:
+        kids = await k.children(REUSED)
+        self.assertEqual(len(kids), 1, kids)
+        return kids[0]
+
+    def test_a_late_outcome_of_an_earlier_run_changes_nothing(self) -> None:
+        async def main() -> None:
+            clock = Clock()
+            log, seen = logged("outcome")
+            k, rt, store = await self.reuse("outcome.db", clock, logger=log)
+            gate = Gate()
+            k.action("held", effect="unprotected")(gate)
+
+            @k.workflow("w")
+            async def w(ctx, x):
+                return await ctx.call("held", x)
+
+            await k.start()
+            try:
+                await k.submit("w", "x", id=REUSED)
+                await until(lambda: gate.calls == 1)
+                await self.again(k, rt, clock)
+                await until(lambda: gate.calls == 2)
+                call = (await self.only_call(k))["run_id"]
+                held = await step_lease(store, call)
+                gate.old_value = "old"
+                gate.old.set()  # the earlier run's handler returns now
+                await until(lambda: seen.has("earlier run"))
+                self.assertEqual((await self.only_call(k))["status"], "running", "the new run's call after the earlier outcome")
+                self.assertEqual(await step_lease(store, call), held, "the new attempt's lease changed")
+                gate.next_value = "new"
+                gate.next.set()
+                self.assertEqual(await asyncio.wait_for(k.result(REUSED), 10), "new")
+                self.assertEqual(gate.calls, 2)
+            finally:
+                gate.release()
+                await k.close()
+
+        asyncio.run(main())
+
+    def test_a_callback_of_an_earlier_run_changes_nothing(self) -> None:
+        async def main() -> None:
+            clock = Clock()
+            k, rt, store = await self.reuse("callback.db", clock, secret=SECRET)
+            gate = Gate()
+            k.action("held", effect="unprotected")(gate)
+
+            @k.workflow("w")
+            async def w(ctx, x):
+                return await ctx.call("held", x)
+
+            await k.start()
+            try:
+                await k.submit("w", "x", id=REUSED)
+                await until(lambda: gate.calls == 1)
+                call = (await self.only_call(k))["run_id"]
+                old_gen = (await rt.row(call)).generation
+                await self.again(k, rt, clock)
+                await until(lambda: gate.calls == 2)
+                new_gen = (await rt.row(call)).generation
+                self.assertTrue(new_gen and old_gen and new_gen != old_gen, (old_gen, new_gen))
+                lease = await step_lease(store, call)
+                # The earlier run's (a callback URL made for it), and one made
+                # before generations (no generation): neither applies.
+                for gen in (old_gen, ""):
+                    status, body = await callback(k, call, lease.act, lease.attempt, gen, "old")
+                    self.assertEqual(status, 404, f"callback of generation {gen!r}: {body}")
+                    self.assertIn("no such run", body["error"])
+                    self.assertEqual((await self.only_call(k))["status"], "running", f"after a callback of generation {gen!r}")
+                    self.assertEqual(await step_lease(store, call), lease)
+                # The new run's own applies.
+                status, body = await callback(k, call, lease.act, lease.attempt, new_gen, "cb")
+                self.assertEqual(status, 200, body)
+                self.assertEqual(await asyncio.wait_for(k.result(REUSED), 10), "cb")
+            finally:
+                gate.release()
+                await k.close()
+
+        asyncio.run(main())
+
+    def test_a_timer_of_an_earlier_run_changes_nothing(self) -> None:
+        async def main() -> None:
+            clock = Clock()
+            k, rt, store = await self.reuse("timer.db", clock)
+            calls = {"n": 0}
+
+            @k.action("flaky", effect="unprotected", max_attempts=3, backoff="1h")
+            def flaky(x, ctx):
+                calls["n"] += 1
+                raise RetryableError("not yet")
+
+            @k.workflow("w")
+            async def w(ctx, x):
+                return await ctx.call("flaky", x)
+
+            async def timers() -> list[TimerRow]:
+                return await store.due_timers(2**62, 100)
+
+            await k.start()
+            try:
+                await k.submit("w", "x", id=REUSED)
+                await until(lambda: calls["n"] == 1)
+                await until(lambda: timers())
+                earlier = await timers()
+                self.assertEqual(len(earlier), 1, "the earlier run's backoff timer")
+                await self.again(k, rt, clock)
+                await until(lambda: calls["n"] == 2)
+                await until(lambda: timers())
+                armed = await timers()
+                self.assertEqual(len(armed), 1, armed)
+                self.assertEqual(armed[0].timer, earlier[0].timer, "the same timer, numbered anew")
+                self.assertNotEqual(armed[0].generation, earlier[0].generation)
+                # The earlier run's timer, fired late (as its process held it).
+                with self.assertRaises(StaleRunError):
+                    await rt._fire(earlier[0])
+                await rt.idle()
+                self.assertEqual(calls["n"], 2, "the new run's second attempt started early")
+                self.assertEqual(await timers(), armed, "the new run's timer")
+            finally:
+                await k.close()
+
+        asyncio.run(main())
+
+    def test_a_recovery_read_for_an_earlier_run_changes_nothing(self) -> None:
+        async def main() -> None:
+            clock = Clock()
+            k, rt, store = await self.reuse("recovery.db", clock)
+            gate = Gate()
+            k.action("held", effect="unprotected")(gate)
+
+            @k.workflow("w")
+            async def w(ctx, x):
+                return await ctx.call("held", x)
+
+            await k.start()
+            try:
+                await k.submit("w", "x", id=REUSED)
+                await until(lambda: gate.calls == 1)
+                # A sweep read the earlier run's step lease (as expired) ...
+                read = await step_lease(store, (await self.only_call(k))["run_id"])
+                await self.again(k, rt, clock)
+                await until(lambda: gate.calls == 2)
+                held = await step_lease(store, read.run)
+                self.assertNotEqual(held.generation, read.generation)
+                # ... and takes it up only now, or puts it off.
+                with self.assertRaises(StaleRunError):
+                    await rt._recover(read)
+                await store.hand_over(dataclasses.replace(read, owner="", until=1))
+                self.assertEqual(await step_lease(store, read.run), held, "the new attempt's lease")
+                self.assertEqual((await self.only_call(k))["status"], "running")
+                self.assertEqual(gate.calls, 2)
+                gate.next_value = "new"
+                gate.next.set()
+                self.assertEqual(await asyncio.wait_for(k.result(REUSED), 10), "new")
+            finally:
+                gate.release()
+                await k.close()
+
+        asyncio.run(main())
+
+    def test_a_drive_of_an_earlier_run_changes_nothing(self) -> None:
+        async def main() -> None:
+            clock = Clock()
+            k, rt, store = await self.reuse("drive.db", clock)
+            drives = {"n": 0}
+            old_drive, new_drive = asyncio.Event(), asyncio.Event()
+            old_err: list[BaseException] = []
+            calls: list[str] = []
+            answer = threading.Event()
+
+            @k.action("a", effect="unprotected")
+            def a(x, ctx):
+                calls.append(x)
+                answer.wait(30)
+                return "from " + x
+
+            @k.workflow("w")
+            async def w(ctx, x):
+                drives["n"] += 1
+                if drives["n"] == 1:
+                    await old_drive.wait()  # the earlier run's drive, past its run's end
+                    try:
+                        return await ctx.call("a", "earlier")
+                    except BaseException as e:
+                        old_err.append(e)
+                        raise
+                await new_drive.wait()
+                return await ctx.call("a", "new")
+
+            await k.start()
+            try:
+                await k.submit("w", "x", id=REUSED)
+                await until(lambda: drives["n"] == 1)
+                old_gen = (await rt.row(REUSED)).generation
+                # The earlier run ends while its drive here goes on (as when
+                # another process drove it to its end), and its tree goes.
+                await rt.signal_gen(REUSED, old_gen, "done", {"ok": True, "value": "earlier"})
+                clock.skew += 2 * HOUR
+                await rt.tick()
+                with self.assertRaises(KairoError):
+                    await rt.get(REUSED)
+                await k.submit("w", "x", id=REUSED)
+                await until(lambda: drives["n"] == 2)  # not kept from it by the earlier run's drive
+                old_drive.set()
+                await until(lambda: old_err)
+                self.assertIsInstance(old_err[0], StaleRunError)
+                self.assertEqual(await k.children(REUSED), [], "children of the new run made by the earlier run's drive")
+                self.assertEqual((await rt.get(REUSED))["status"], "running")
+                self.assertEqual(calls, [])
+                # What that drive does when it ends: it finishes, cancels,
+                # makes children of the run it drove, not of the new one.
+                with self.assertRaises(StaleRunError):
+                    await rt.signal_gen(REUSED, old_gen, "done", {"ok": True, "value": "earlier"})
+                with self.assertRaises(StaleRunError):
+                    await rt.cancel_gen(REUSED, old_gen)
+                with self.assertRaises(StaleRunError):
+                    await rt.run(PLAN_CALL + "a", {"in": "earlier"}, run_id=REUSED + "/made-by-earlier", parent=REUSED, parent_gen=old_gen)
+                new_drive.set()
+                await until(lambda: calls == ["new"])
+                call = await self.only_call(k)
+                await k._settle_descendants(REUSED, old_gen)
+                self.assertEqual((await self.only_call(k))["status"], call["status"], "the new run's call after settling the earlier run's tree")
+                answer.set()
+                self.assertEqual(await asyncio.wait_for(k.result(REUSED), 10), "from new")
+            finally:
+                old_drive.set()
+                new_drive.set()
+                answer.set()
+                await k.close()
+
+        asyncio.run(main())
+
+    def test_a_run_made_before_generations_takes_one_with_what_it_holds(self) -> None:
+        path = os.path.join(self.dir, "legacy.db")
+
+        async def open_(owner: str, clock: Clock) -> tuple[Kairo, Embedded, SQLiteStore]:
+            store = SQLiteStore(path)
+            b = await EmbeddedBackend.open(store, wasm=self.wasm, owner=owner, now=clock, lease_ms=60_000)
+            return Kairo(backend=b), b.runtime, store
+
+        async def main() -> None:
+            clock = Clock()
+            # A process of a version before generations made the run, and
+            # stopped with its call's step out.
+            k1, _, _ = await open_("k1", clock)
+            entered = threading.Event()
+
+            @k1.action("held", effect="unprotected")
+            def held1(x, ctx):
+                entered.set()
+                ctx.cancelled.wait(30)
+                raise RuntimeError("stopped")
+
+            @k1.workflow("w")
+            async def w1(ctx, x):
+                return await ctx.call("held", x)
+
+            await k1.start()
+            await k1.submit("w", "x", id=REUSED)
+            await until(entered.is_set)
+            call = (await self.only_call(k1))["run_id"]
+            await k1.close()
+            db = sqlite3.connect(path)
+            db.execute("UPDATE kairo_run SET generation = NULL, parent_generation = NULL WHERE id IN (?, ?)", (REUSED, call))
+            for t in ("timer", "lease"):
+                db.execute(f"UPDATE kairo_{t} SET generation = NULL WHERE run IN (?, ?)", (REUSED, call))
+            db.commit()
+            db.close()
+
+            k2, rt2, store2 = await open_("k2", clock)
+            calls = {"n": 0}
+
+            @k2.action("held", effect="unprotected")
+            def held2(x, ctx):
+                calls["n"] += 1
+                return "done"
+
+            @k2.workflow("w")
+            async def w2(ctx, x):
+                return await ctx.call("held", x)
+
+            await k2.start()
+            try:
+                # A callback the earlier version made carries no generation:
+                # it applies to no run. The call is given its generation,
+                # with its lease.
+                lease = await step_lease(store2, call)
+                with self.assertRaises(StaleRunError):
+                    await rt2.complete(call, lease.act, lease.attempt, Result(output="old"))
+                row = await rt2.row(call)
+                self.assertTrue(row.generation, row)
+                self.assertEqual(row.status, "running")
+                self.assertEqual((await step_lease(store2, call)).generation, row.generation, "its lease")
+                # The leases of the stopped process expire. The sweep gives the
+                # workflow its generation (and its call its parent's), drives
+                # it, and its replay takes the call's step up.
+                clock.skew += 2 * 60_000
+                await rt2.tick()
+                self.assertEqual(await asyncio.wait_for(k2.result(REUSED), 10), "done")
+                wf = await rt2.row(REUSED)
+                self.assertTrue(wf.generation, wf)
+                done = await rt2.row(call)
+                self.assertEqual(done.parent_generation, wf.generation, "its call's parent generation")
+                self.assertEqual(done.output, '"done"')
+                self.assertEqual(calls["n"], 1, "attempts here")
+            finally:
+                await k2.close()
+
+        asyncio.run(main())
+
+    def test_a_lease_of_no_run_ends(self) -> None:
+        """A lease whose run is gone, with no generation (left by a version
+        before generations) or with one, is no run's: a sweep ends it."""
+
+        async def main() -> None:
+            store = SQLiteStore(os.path.join(self.dir, "orphan.db"))
+            rt = await Embedded(store, wasm=self.wasm, lease_ms=HOUR).open()
+            try:
+                for run, gen in (("ghost-1", ""), ("ghost-2", "f" * 32)):
+                    await store.with_run(run, lambda _, run=run, gen=gen: Changes(None, set_leases=[LeaseRow(run, 1, 1, "gone", 1, gen)]))
+                self.assertEqual(len(await store.expired_leases(2**62, 100)), 2)
+                await rt.tick()
+                self.assertEqual(await store.expired_leases(2**62, 100), [], "leases of no run")
+            finally:
+                await rt.close()
+
+        asyncio.run(main())
+
+    def test_a_run_started_under_a_parent_is_made_under_its_run_now(self) -> None:
+        """A run started with a parent (not by the parent's drive) is made
+        under the parent's run now: one made before generations is given its
+        generation first (a drive lease set on it as the child settles is
+        that run's). Made for another run of the parent's id, it is not made:
+        the parent is unavailable (ADR 0097)."""
+
+        async def main() -> None:
+            clock = Clock()
+            k, rt, store = await self.reuse("parent.db", clock, mode="suspend")
+
+            @k.workflow("hold")
+            async def hold(ctx, _):
+                return await ctx.wait_for("go")
+
+            await k.start()
+            try:
+                await k.submit("hold", None, id="parent")
+                db = sqlite3.connect(os.path.join(self.dir, "parent.db"))
+                db.execute("UPDATE kairo_run SET generation = NULL WHERE id = 'parent'")
+                db.commit()
+                db.close()
+                await k.submit("hold", None, id="child", parent="parent")
+                parent_gen = (await rt.row("parent")).generation
+                self.assertTrue(parent_gen, "the parent made before generations was given one")
+                self.assertEqual((await rt.row("child")).parent_generation, parent_gen)
+
+                current = k._current_gen
+
+                async def earlier(id: str) -> str:
+                    return "0" * 32 if id == "parent" else await current(id)
+
+                k._current_gen = earlier  # type: ignore[method-assign]
+                with self.assertRaises(ParentUnavailableError):
+                    await k.submit("hold", None, id="child-2", parent="parent")
+                with self.assertRaises(KairoError):
+                    await rt.get("child-2")
+            finally:
+                await k.close()
+
+        asyncio.run(main())
+
+
+if __name__ == "__main__":
+    unittest.main()
