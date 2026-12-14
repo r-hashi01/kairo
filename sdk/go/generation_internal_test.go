@@ -561,3 +561,57 @@ func TestReachOfAnEarlierRunDoesNotAdvanceTheNewRun(t *testing.T) {
 		}
 	})
 }
+
+// A drive begun for a run of an id (its generation given) that goes on
+// after that run's tree was removed makes no run of the id (ADR 0097):
+// what it would make is a new run, which the drive is not of. Its run's
+// existence and generation are checked in the transaction that would
+// make one. The id is then free for a new run as usual.
+func TestDriveOfARemovedRunMakesNoRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		k, _ := reuse(t, Options{})
+		var drives atomic.Int32
+		Workflow(k, "w", func(ctx *Context, in string) (string, error) {
+			drives.Add(1)
+			return "done " + in, nil
+		})
+		if err := k.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := Run[string](ctx, k, "w", "x", WithID(reusedID)); err != nil || out != "done x" {
+			t.Fatalf("the earlier run: %q, %v", out, err)
+		}
+		ri, err := k.Get(ctx, reusedID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		earlierGen := ri.generation
+		time.Sleep(2 * time.Minute)
+		if err := k.rt.tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := k.Get(ctx, reusedID); !errors.Is(err, ErrUnknownRun) {
+			t.Fatalf("the earlier run was not removed: %v", err)
+		}
+		// The earlier run's drive goes on now (as one begun with its start,
+		// holding the drive lease's token).
+		raw, _ := json.Marshal("x")
+		if _, err := k.drive(ctx, reusedID, earlierGen, "w", raw, "", 1); !errors.Is(err, errStaleRun) {
+			t.Fatalf("the earlier run's drive: %v", err)
+		}
+		if _, err := k.Get(ctx, reusedID); !errors.Is(err, ErrUnknownRun) {
+			t.Fatalf("the earlier run's drive made a run of the id: %v", err)
+		}
+		if n := drives.Load(); n != 1 {
+			t.Fatalf("the workflow ran %d times", n)
+		}
+		// A new run of the id is made and goes on as usual.
+		if out, err := Run[string](ctx, k, "w", "y", WithID(reusedID)); err != nil || out != "done y" {
+			t.Fatalf("the new run: %q, %v", out, err)
+		}
+		if ri, err := k.Get(ctx, reusedID); err != nil || ri.generation == "" || ri.generation == earlierGen {
+			t.Fatalf("the new run: %+v, %v", ri, err)
+		}
+	})
+}

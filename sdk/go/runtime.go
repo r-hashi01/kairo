@@ -374,9 +374,13 @@ type runSpec struct {
 	parentGen string
 	// genOut, if set, is given the generation of the run made or found
 	// ("" for one made before generations).
-	genOut   *string
-	workflow string
-	meta     json.RawMessage
+	genOut *string
+	// existingGen, if set: the run of this generation is found, and none is
+	// made (ADR 0097). Gone, or made again since: errStaleRun, checked in
+	// the transaction that would make it. For a drive of a run of the id.
+	existingGen string
+	workflow    string
+	meta        json.RawMessage
 	// drive, for a workflow run: its drive lease, set with its start
 	// (token; 0: none).
 	drive int32
@@ -405,7 +409,7 @@ func (r *runtime) run(ctx context.Context, plan string, input any, runID string,
 		}
 	}
 	existing, err = r.process(ctx, runID, anyRun, append([]wasmcore.Event{ev}, spec.then...), &startInfo{plan: p, at: at, runSpec: spec})
-	if err != nil {
+	if err != nil && !errors.Is(err, errStaleRun) {
 		// Two processes starting one id at once: the one that lost finds it.
 		if row, gerr := r.store.Get(ctx, runID); gerr == nil && row != nil {
 			if spec.genOut != nil {
@@ -1317,6 +1321,10 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 			if isOutcome(e) {
 				endLeases = append(endLeases, e.Act)
 			}
+		}
+		if start != nil && start.existingGen != "" && (row == nil || row.Generation != start.existingGen) {
+			stale = true // the run driven is gone: no other is made for it
+			return nil, nil
 		}
 		if row != nil && start != nil {
 			existing = true

@@ -304,6 +304,8 @@ export class Embedded {
 			return { run_id: opts.runId, existing: r.existing, generation: r.generation };
 		} catch (e) {
 			// Two processes starting one id at once: the one that lost finds it.
+			// Not for an earlier run of the id: the row found is another's.
+			if (e instanceof StaleRunError) throw e;
 			const row = await this.store.get(opts.runId).catch(() => undefined);
 			if (row) return { run_id: opts.runId, existing: true, generation: row.generation ?? '' };
 			throw e;
@@ -890,6 +892,8 @@ export class Embedded {
 			// #192 review).
 			const endLeases = events.filter((e) => OUTCOMES.has(e.kind) && e.act !== undefined).map((e) => e.act!);
 			const nothing = { existing: false, applied: false, started: false, settled: false, stale: false, commands: [] as CoreCommand[], row, generation: '' };
+			// The run driven is gone, or made again since: no other is made for it.
+			if (start?.existingGen && (!row || (row.generation ?? '') !== start.existingGen)) return { events: [], result: { ...nothing, stale: true } };
 			if (row && start) return { events: [], result: { ...nothing, existing: true, generation: row.generation ?? '' } };
 			// The run's generation; a run made before them is given one now.
 			let runGen = '';
@@ -1212,6 +1216,12 @@ export interface RunStart {
 	 * drives. The run is made only under that run (ADR 0097; embedded).
 	 */
 	parentGen?: string;
+	/**
+	 * For a drive of a run of the id: the run of this generation is found,
+	 * and none is made (ADR 0097). Gone, or made again since: StaleRunError,
+	 * checked in the transaction that would make it. Embedded.
+	 */
+	existingGen?: string;
 	/** A workflow run's workflow, and what the application gave it (ADR 0059). Set once. */
 	workflow?: string;
 	meta?: Record<string, unknown>;

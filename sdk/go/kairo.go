@@ -1417,8 +1417,10 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 	}
 	// A new run starts with the current version; one that exists goes on
 	// with the version it started with (ADR 0060).
+	// Of a run of the id (gen given): found only if it is still there, as
+	// that run; none is made for it (ADR 0097).
 	var made string
-	if _, err := k.runs.run(ctx, planWorkflow, workflowInput(name, current, in), id, runSpec{vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: parent, workflow: name, parentGen: parentGen, genOut: &made}); err != nil {
+	if _, err := k.runs.run(ctx, planWorkflow, workflowInput(name, current, in), id, runSpec{vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: parent, workflow: name, parentGen: parentGen, genOut: &made, existingGen: gen}); err != nil {
 		return nil, err
 	}
 	if k.remote == nil && gen == "" {
@@ -2038,6 +2040,9 @@ func (k *Kairo) signalAhead(ctx context.Context, id, name, runID string, payload
 		// Made under the run of id now, and only under it (ADR 0097).
 		if spec.parentGen, err = k.rt.ensureGeneration(ctx, id); err != nil {
 			return false, err
+		}
+		if spec.parentGen == "" {
+			return false, fmt.Errorf("kairo: no workflow %s", id) // removed meanwhile
 		}
 	}
 	if k.remote != nil {

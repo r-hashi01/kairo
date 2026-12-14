@@ -1748,6 +1748,7 @@ export class Kairo {
 		if (finished(wf)) throw new Error(`workflow ${id} has finished`);
 		// Made under the run of id now, and only under it (ADR 0097).
 		const parentGen = await this.generationOf(id, wf);
+		if (this.rt && !parentGen) throw new Error(`no workflow ${id}`); // removed meanwhile
 		const r = await this.backend.run(PLAN_WAIT + name, { in: null }, {
 			runId,
 			parent: id,
@@ -1852,7 +1853,9 @@ export class Kairo {
 		if (current === undefined) throw new Error(`no workflow ${name}`);
 		await this.plan(WORKFLOW_PLAN.name, WORKFLOW_PLAN.root, WORKFLOW_PLAN.vars);
 		// A new run starts with the current version; one that exists goes on
-		// with the version it started with (ADR 0060).
+		// with the version it started with (ADR 0060). Of a run of the id (gen
+		// given): found only if it is still there, as that run; none is made
+		// for it (ADR 0097).
 		const started = await this.backend.run(
 			PLAN_WORKFLOW,
 			workflowInput(name, current, input),
@@ -1862,6 +1865,7 @@ export class Kairo {
 				workflow: name,
 				...(parent ? { parent: parent.id } : {}),
 				...(parent?.gen ? { parentGen: parent.gen } : {}),
+				...(this.rt && gen ? { existingGen: gen } : {}),
 				...(parent?.signal ? { signal: parent.signal } : {}),
 			},
 		);

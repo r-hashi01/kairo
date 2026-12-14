@@ -345,6 +345,7 @@ class Embedded:
         drive: int = 0,
         then: list[dict[str, Any]] | None = None,
         parent_gen: str = "",
+        existing_gen: str = "",
     ) -> dict[str, Any]:
         """Starts a run of plan, or finds it: a run id is an idempotency key.
         parent: the run that makes this one, which it is kept and removed with
@@ -354,7 +355,10 @@ class Embedded:
         the start's transaction (a signal received before its wait).
         parent_gen, for a run a workflow's drive makes: the generation of the
         parent run it drives; the run is made only under that run (ADR 0097).
-        The answer's "generation" is the run's ("" for one made before
+        existing_gen, for a drive of a run of the id: the run of this
+        generation is found, and none is made; gone, or made again since:
+        StaleRunError, checked in the transaction that would make it. The
+        answer's "generation" is the run's ("" for one made before
         generations)."""
         p = self._plan(plan)
         if p is None:
@@ -371,10 +375,13 @@ class Embedded:
             "meta": None if meta is None else json.dumps(meta),
             "drive": drive,
             "parent_gen": parent_gen,
+            "existing_gen": existing_gen,
         }
         try:
             out = await self._process_report(run_id, ANY_RUN, [ev] + [dict(e, at=at) for e in then or ()], begin=begin)
             existing, gen = out["existing"], out["generation"]
+        except StaleRunError:
+            raise  # not a race lost: a run found now would be another's
         except Exception:
             # Two processes starting one id at once: the one that lost finds it.
             try:
@@ -984,6 +991,8 @@ class Embedded:
             end_leases = [e["act"] for e in events if e["kind"] in OUTCOMES and e.get("act") is not None]
             none: dict[str, Any] = {"existing": False, "applied": False, "started": False, "settled": False, "commands": [], "row": row,
                                     "stale": False, "generation": ""}
+            if start is not None and begin["existing_gen"] and (row is None or row.generation != begin["existing_gen"]):  # type: ignore[index]
+                return Changes(dict(none, stale=True))  # the run driven is gone: no other is made for it
             if row is not None and start is not None:
                 return Changes(dict(none, existing=True, generation=row.generation))
             # The run's generation; a run made before them is given one now.

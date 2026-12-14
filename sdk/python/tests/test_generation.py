@@ -619,6 +619,47 @@ class GenerationCases:
 
         self.run_async(main)
 
+    def test_a_drive_of_a_removed_run_makes_no_run(self) -> None:
+        """A drive begun for a run of an id (its generation given) that goes
+        on after that run's tree was removed makes no run of the id (ADR
+        0097): what it would make is a new run, which the drive is not of.
+        Its run's existence and generation are checked in the transaction
+        that would make one. The id is then free for a new run as usual."""
+
+        async def main() -> None:
+            clock = Clock()
+            k, rt, _ = await self.reuse("removed.db", clock)
+            drives = {"n": 0}
+
+            @k.workflow("w")
+            async def w(ctx, x):
+                drives["n"] += 1
+                return "done " + x
+
+            await k.start()
+            try:
+                self.assertEqual(await k.run("w", "x", id=REUSED), "done x")
+                earlier_gen = (await rt.row(REUSED)).generation
+                clock.skew += 2 * HOUR
+                await rt.tick()
+                with self.assertRaises(KairoError, msg="the earlier run was not removed"):
+                    await rt.get(REUSED)
+                # The earlier run's drive goes on now (as one begun with its
+                # start, holding the drive lease's token).
+                with self.assertRaises(StaleRunError):
+                    await k._drive(REUSED, "w", "x", None, 1, earlier_gen)
+                with self.assertRaises(KairoError, msg="the earlier run's drive made a run of the id"):
+                    await rt.get(REUSED)
+                self.assertEqual(drives["n"], 1, "the workflow ran again")
+                # A new run of the id is made and goes on as usual.
+                self.assertEqual(await k.run("w", "y", id=REUSED), "done y")
+                new_gen = (await rt.row(REUSED)).generation
+                self.assertTrue(new_gen and new_gen != earlier_gen, (earlier_gen, new_gen))
+            finally:
+                await k.close()
+
+        self.run_async(main)
+
 
 @unittest.skipUnless(HAS_GO and HAS_WASMTIME, "go or wasmtime not found")
 class GenerationTest(GenerationCases, unittest.TestCase):

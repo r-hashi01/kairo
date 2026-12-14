@@ -1997,6 +1997,8 @@ class Kairo:
             raise LookupError(f"workflow {id} has finished")
         # Made under the run of id now, and only under it (ADR 0097).
         parent_gen = await self._rt.ensure_generation(id) if self._rt is not None else ""
+        if self._rt is not None and not parent_gen:
+            raise LookupError(f"no workflow {id}")  # removed meanwhile
         kw = (
             {"then": [{"kind": "signal", "name": name, "data": payload, "meta": _signal_meta(signal_id, True, False)}]}
             if self._rt is not None
@@ -2133,7 +2135,9 @@ class Kairo:
             vars={"started_at": self._now()},
             parent=parent,
             workflow=name,
-            **_gen_kw(parent_gen=parent_gen),
+            # Of a run of the id (gen given): found only if it is still there,
+            # as that run; none is made for it (ADR 0097).
+            **_gen_kw(parent_gen=parent_gen, existing_gen=gen),
         )
         if self._rt is not None and not gen:
             # Made before generations: given one first.

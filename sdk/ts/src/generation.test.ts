@@ -515,6 +515,37 @@ describe('late work of an earlier run of an id (ADR 0097)', { skip: !hasGo }, ()
 			await a.close();
 		}
 	});
+
+	// A drive begun for a run of an id (its generation given) that goes on
+	// after that run's tree was removed makes no run of the id: what it
+	// would make is a new run, which the drive is not of. Its run's existence
+	// and generation are checked in the transaction that would make one. The
+	// id is then free for a new run as usual.
+	test('the drive of a removed run makes no run of its id', async () => {
+		const p = await reuse(new SQLiteStore(join(dir, 'removed-drive.db')));
+		let drives = 0;
+		p.k.workflow('w', async (_ctx, x: string) => (drives++, `done ${x}`));
+		await p.k.start();
+		try {
+			assert.equal(await p.k.run('w', 'x', { id: ID }), 'done x');
+			const earlierGen = generationsOf(await p.k.backend.get(ID)).generation;
+			assert.ok(earlierGen);
+			p.clock.skew += 2 * HOUR;
+			await p.k.backend.tick!();
+			await assert.rejects(p.k.backend.get(ID), /no run/, 'the earlier run was not removed');
+			// The earlier run's drive goes on now (as one begun with its start,
+			// holding the drive lease's token).
+			await assert.rejects((p.k as any).drive(ID, earlierGen, 'w', 'x', undefined, 1), StaleRunError);
+			await assert.rejects(p.k.backend.get(ID), /no run/, "the earlier run's drive made a run of the id");
+			assert.equal(drives, 1, 'the workflow ran again');
+			// A new run of the id is made and goes on as usual.
+			assert.equal(await p.k.run('w', 'y', { id: ID }), 'done y');
+			const gen = generationsOf(await p.k.backend.get(ID)).generation;
+			assert.ok(gen && gen !== earlierGen, `the new run's generation: ${gen}`);
+		} finally {
+			await p.k.close();
+		}
+	});
 });
 
 // PostgreSQL (KAIRO_SDK_PG_DSN, and KAIRO_SDK_PG_MODULE where "pg" is
