@@ -287,7 +287,7 @@ func TestSDKGenerationQualificationModel(t *testing.T) {
 	// required: #204, the two defects found in its review, and run 2
 	// completing.
 	for _, name := range []string{"sdk-generation-old204.json", "sdk-generation-oldreach.json", "sdk-generation-oldmake.json", "sdk-generation-completes.json"} {
-		file := filepath.Join("testdata", "generation", name)
+		file := filepath.Join("..", "testdata", "models", "generation", name)
 		t.Run(name, func(t *testing.T) {
 			b, err := os.ReadFile(file)
 			if err != nil {

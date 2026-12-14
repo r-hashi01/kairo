@@ -6,7 +6,7 @@
 # (TestSDKGenerationQualificationModel).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-out=${1:-$root/sdk/go/testdata/generation}
+out=${1:-$root/sdk/testdata/models/generation}
 t="$root/scripts/qualification/tlc-trace.sh"
 "$t" holds SdkGeneration SdkGeneration
 "$t" breaks SdkGeneration SdkGenerationOld204 LateWorkChangesNoOtherRun "$out/sdk-generation-old204.json" drop-init

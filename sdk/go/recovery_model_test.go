@@ -473,7 +473,7 @@ func TestSDKRecoveryQualificationModel(t *testing.T) {
 	// The three traces of scripts/qualification/tlc-sdk-recovery.sh: each is
 	// required (the fixed seeds do not find #192's old rule; its trace does).
 	for _, name := range []string{"sdk-recovery-old192.json", "sdk-recovery-old193.json", "sdk-recovery-completes.json"} {
-		file := filepath.Join("testdata", "recovery", name)
+		file := filepath.Join("..", "testdata", "models", "recovery", name)
 		t.Run(filepath.Base(file), func(t *testing.T) {
 			b, err := os.ReadFile(file)
 			if err != nil {
