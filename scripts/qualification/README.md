@@ -45,7 +45,7 @@ cp sdk/go/recovery_synctest_test.go /tmp/kairo-45694c3/sdk/go/
 `tla/SdkRecovery.tla` は、待ちモードの非保護のアクションの復旧のモデルです（ADR 0059・0062・0085）。#192 と #193 の両方を、1 つのモデルで説明します。Go の runtime には、#199 の同期と観測を使って当てます。
 
 ```sh
-scripts/qualification/tlc-sdk-recovery.sh   # 検査し、3 つの軌跡を sdk/go/testdata/recovery/ に書く
+scripts/qualification/tlc-sdk-recovery.sh   # 検査し、3 つの軌跡を sdk/testdata/models/recovery/ に書く
 go test -race -tags qualification ./sdk/go -run '^TestSDKRecoveryQualificationModel$' -v
 ```
 
@@ -126,7 +126,7 @@ Go の検証は、3 つの軌跡と、同じ環境の操作から作る固定シ
 `tla/SdkGeneration.tla` は、同じ ID の実行を世代で分けるモデルです（ADR 0054・0062・0097）。サスペンドモードの非保護のアクションに絞っています。#204 と、その修正のレビューで見つかった 2 つの不具合を、1 つのモデルで説明します。
 
 ```sh
-scripts/qualification/tlc-sdk-generation.sh   # 検査し、4 つの軌跡を sdk/go/testdata/generation/ に書く
+scripts/qualification/tlc-sdk-generation.sh   # 検査し、4 つの軌跡を sdk/testdata/models/generation/ に書く
 go test -race -tags qualification ./sdk/go -run '^TestSDKGenerationQualificationModel$' -v
 ```
 
@@ -173,6 +173,47 @@ go test -race -tags qualification ./sdk/go -run '^TestSDKGenerationQualification
 
 - **行の削除の検出：** 遅れた結果が届いたときに今の実行の行を消す故障を一時的に入れると、old204 の軌跡が 4 手目 `late-outcome` で「行が消えた」として失敗します。シードの一部も失敗します。
 - **シードが見つけたもの：** 30 列が見つけたのは、駆動による作り直しだけでした。ほかの 2 つは、取り消し・削除・再投入の決まった順が要ります。これらは TLC の反例が検出します。
+
+### TypeScript と Python での再生
+
+同じ 4 つの軌跡とシードを、TypeScript（`sdk/ts/src/generation-model.test.ts`）と Python（`sdk/python/tests/test_generation_model.py`）の実装でも再生します。
+
+- **作り：** 世界、8 つの操作、有効の条件（B の再投入は 1 回）、3 つの確かめ方は Go と同じです。
+- **流す条件：** `KAIRO_QUALIFICATION=1` のときだけ流れます（Go の `qualification` タグに当たります）。
+- **PostgreSQL：** `KAIRO_SDK_PG_DSN` を付けると、PostgreSQL でも流れます（TypeScript は `KAIRO_SDK_PG_MODULE` も要ります）。
+- **Go との違い：**
+  - 待ち方は、`synctest.Wait` の代わりに、条件がそろうまで待ちます。
+  - 取り消しは、ワークフローを動かさない 3 つ目のプロセスから出します。閉じたプロセスは、保存先も閉じているためです。
+  - 保存先から生存の印（ADR 0086）と決着の通知を外します。Go の MemStore にはどちらもないので、借用が切れるのは時刻だけになります。
+  - シードの乱数は言語ごとに違うので、シードが作る操作の列は Go と同じではありません。
+
+旧い規則を 1 つずつ戻すと、どちらの言語でも、Go と同じ軌跡が同じ手で落ちます。
+
+| 戻したもの | TypeScript | Python |
+|---|---|---|
+| 世代の比較を外す | old204 が 4 手目 `late-outcome` で失敗 | 同じ |
+| 到達の印を子の ID だけで持つ | oldreach が 5 手目 `sweep` で失敗 | 同じ |
+| 駆動の作成で既存の世代を渡さない | oldmake が 4 手目 `resume-drive` で失敗。シードも失敗 | 同じ |
+| 故障の注入：遅れた結果が今の実行の行を消す | old204 が 4 手目 `late-outcome` で、行が消えたとして失敗 | 同じ |
+
+- シード 1000 列も、TypeScript（4354 手）と Python（4455 手）の両方で、SQLite で通りました。
+- 行を消す故障では、Go と違い、シード 30 列は落ちませんでした。シードの乱数が言語ごとに違うためです。この故障は、old204 の軌跡が検出します。
+
+## 3 つの SDK に共通の検証（`sdk-models.sh`）
+
+```sh
+scripts/qualification/sdk-models.sh            # TLC と、すべての SDK の再生
+scripts/qualification/sdk-models.sh go ts      # 一部の SDK だけ
+KAIRO_SDK_PG_DSN=... KAIRO_SDK_PG_MODULE=... KAIRO_PYTHON=... scripts/qualification/sdk-models.sh
+```
+
+- **TLC：** 各モデル（`SdkRecovery`、`SdkGeneration`）を 1 回だけ検査し、軌跡を `sdk/testdata/models/` に書きます。
+- **軌跡の照合：** 書いた軌跡が、リポジトリに置いたものと違えば失敗します。モデルを変えたら、軌跡も書き直してコミットします。
+- **各 SDK の再生：** 各 SDK が、自分の受け持つモデルの軌跡を再生します。
+  - Go は、復旧と世代の 2 つのモデルを受け持ちます。
+  - TypeScript と Python は、世代のモデルを受け持ちます。
+- **SDK の足し方：** `run_<sdk>` の関数と、受け持つモデルの一覧を 1 つずつ足すだけです（ADR 0098 の Rust の SDK も、この形で足します）。
+- **軌跡の置き場所：** 軌跡は言語に依らないので、`sdk/testdata/models/` に置きます。呼び出しの ID の正解（`sdk/testdata/callids.jsonl`）と同じ扱いです。
 
 ## 複数 process の qualification
 

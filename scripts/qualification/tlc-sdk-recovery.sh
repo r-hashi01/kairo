@@ -5,7 +5,7 @@
 # written for the Go replay (TestSDKRecoveryQualificationModel).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-out=${1:-$root/sdk/go/testdata/recovery}
+out=${1:-$root/sdk/testdata/models/recovery}
 t="$root/scripts/qualification/tlc-trace.sh"
 "$t" holds SdkRecovery SdkRecovery
 "$t" breaks SdkRecovery SdkRecoveryOld192 LeaseOfAttemptOut "$out/sdk-recovery-old192.json" drop-init

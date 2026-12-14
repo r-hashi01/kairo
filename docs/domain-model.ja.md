@@ -257,11 +257,12 @@ SQL の保存先で動かせば、途中で落ちても、どの結果を再利�
     - A に残る旧実行の処理が、ほかの実行の行を変えない（#204）。
     - 新しい実行の子は、新しい実行のリプレイが到達したときだけ進む。
     - 旧実行の駆動が、削除された ID に実行を作らない。
-  - 後の 2 つは、#204 の修正のレビューで見つかった不具合です。旧い規則（世代を見ない適用、RunID だけの到達の印、作成のトランザクションで存在と世代を確かめない駆動）を 1 つずつ戻すと、それぞれの不変条件が破れます。反例は `scripts/qualification/tlc-sdk-generation.sh` が書き出し、Go の `TestSDKGenerationQualificationModel` が実装の上で再生して確かめます。
+  - 後の 2 つは、#204 の修正のレビューで見つかった不具合です。旧い規則（世代を見ない適用、RunID だけの到達の印、作成のトランザクションで存在と世代を確かめない駆動）を 1 つずつ戻すと、それぞれの不変条件が破れます。反例は `scripts/qualification/tlc-sdk-generation.sh` が `sdk/testdata/models/generation/` に書き出し、Go・TypeScript・Python の実装の上で再生して確かめます（`scripts/qualification/sdk-models.sh`）。
 - 足りないものは次のとおりです。
   - ADR 0085 の意図と枠の待ち
   - #192 の元の規則（すぐ送り直す）と、「バックオフの前に次の試行を始めない」「次の試行は 1 つだけ」という不変条件
   - 進行性
   - サスペンドモードでの #192・#193 の復旧
-  - 待ちモードでの「結果を適用できる実行」、非同期のコールバックと timer の経路、TypeScript と Python での再生
+  - 待ちモードでの「結果を適用できる実行」、非同期のコールバックと timer の経路
+  - TypeScript と Python での、復旧のモデル（`SdkRecovery`）の再生（世代のモデルは、3 つの SDK で再生している。`scripts/qualification/sdk-models.sh`）
 - TLC と性質テストに掛ける契約は、「共通の約束」から選びます。
