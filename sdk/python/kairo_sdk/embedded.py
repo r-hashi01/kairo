@@ -157,6 +157,13 @@ def or_any(gen: str) -> str:
     return gen or ANY_RUN
 
 
+def _reach_key(run_id: str, parent_gen: str) -> str:
+    """Keys a replay's reach of child run run_id made under the parent run of
+    generation parent_gen (ADR 0097): a replay of an earlier run of the
+    parent's id does not reach the child made under the parent run now."""
+    return run_id + "\0" + parent_gen
+
+
 def _adopted(row: RunRow, gen: str) -> RunRow:
     """row given generation gen (ADR 0097): written as it is, with
     Changes.adopt_generation."""
@@ -448,29 +455,43 @@ class Embedded:
         tree = await read(run_id)
         return None if tree is None else [(info(t.run), t.events) for t in tree]
 
-    def reach(self, run_id: str, on: bool) -> None:
-        n = self._reached.get(run_id, 0)
+    def reach(self, run_id: str, parent_gen: str, on: bool) -> None:
+        """Marks (on) or unmarks the reach of child run run_id by a replay of
+        the parent run of generation parent_gen (ADR 0062, 0097)."""
+        key = _reach_key(run_id, parent_gen)
+        n = self._reached.get(key, 0)
         if on:
-            self._reached[run_id] = n + 1
+            self._reached[key] = n + 1
         elif n <= 1:
-            self._reached.pop(run_id, None)
+            self._reached.pop(key, None)
         else:
-            self._reached[run_id] = n - 1
+            self._reached[key] = n - 1
 
-    async def resume_reached(self, run_id: str, parent_gen: str = "") -> None:
+    def reached_by(self, run_id: str, parent_gen: str) -> bool:
+        """Whether a replay of the parent run of generation parent_gen reached
+        child run run_id."""
+        return _reach_key(run_id, parent_gen) in self._reached
+
+    async def resume_reached(self, run_id: str, parent_gen: str = "", gen: str = "") -> None:
         """Processes this child's recovery work after its parent replay reaches
         it. parent_gen is the generation of the parent run whose replay
-        reached it (ADR 0097): a run of the id made under another is not
-        resumed. "": not checked (the run was made just now, under that run)."""
-        if parent_gen:
+        reached it, and gen the child run's (ADR 0097): a run of the id made
+        under another parent run is not resumed, and only what is of the
+        child run checked is (one made again after the check is another,
+        which this replay did not reach). gen "": read with the check."""
+        if not gen or parent_gen:
             row = await self.store.get(run_id)
-            if row is not None and row.parent_generation != parent_gen:
+            if row is None:
+                return
+            if parent_gen and row.parent_generation != parent_gen:
                 raise StaleRunError(f"{run_id} is not a child of this run of {row.parent}")
+            if gen and row.generation != gen:
+                raise StaleRunError(f"{run_id}: the work is for an earlier run of the same id")
+            # Made before generations: given one first.
+            gen = row.generation or await self.ensure_generation(run_id)
         leases, timers = await self.store.recoverable(run_id, self.now())
-        if any(not x.generation for x in leases) or any(not t.generation for t in timers):
-            # Made before generations: given one first, and read again.
-            await self.ensure_generation(run_id)
-            leases, timers = await self.store.recoverable(run_id, self.now())
+        leases = [x for x in leases if x.generation == gen]
+        timers = [t for t in timers if t.generation == gen]
         for lease in leases:
             try:
                 await self._recover(lease)
@@ -916,13 +937,18 @@ class Embedded:
         if row is None or not row.parent:
             return await apply()
         parent = root = row.parent
+        parent_gen = row.parent_generation  # of the parent run each one was made under
         while parent:
             p = await self.store.get(parent)
-            if p is None or p.status in DONE:
+            # Gone, finished, or made again since (ADR 0097): the run each one
+            # was made under is gone.
+            if p is None or p.status in DONE or (parent_gen and p.generation and p.generation != parent_gen):
                 await self.cancel_gen(run_id, row.generation)
                 return False
-            root, parent = parent, p.parent
-        if run_id not in self._reached:
+            root, parent, parent_gen = parent, p.parent, p.parent_generation
+        # Reached by a replay of the parent run it was made under, not of an
+        # earlier run of the parent's id (ADR 0097).
+        if not self.reached_by(run_id, row.parent_generation):
             if self.wake_tree is not None:
                 self.wake_tree(row.parent, root)
             raise _ParentNotReached("the parent replay has not reached this child")
@@ -1089,7 +1115,7 @@ class Embedded:
                 ch.set_leases.append(LeaseRow(run_id, 0, begin["drive"], self.owner, at + self.lease_ms, run_gen))
             # Its workflow is to be driven on: by this process, or, if it
             # stops first, by whichever takes the lease up (ADR 0059).
-            if settled and nxt.parent and self.lease_parents and run_id not in self._reached:
+            if settled and nxt.parent and self.lease_parents and not self.reached_by(run_id, nxt.parent_generation):
                 ch.set_leases.append(LeaseRow(nxt.parent, 0, new_token(), self.owner, at + self.lease_ms, nxt.parent_generation))
             return ch
 

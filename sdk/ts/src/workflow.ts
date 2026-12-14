@@ -1831,11 +1831,12 @@ export class Kairo {
 		parent?: { id: string; gen?: string; signal?: AbortSignal; cancelled?: () => boolean },
 		gen = '',
 	): Promise<unknown> {
-		if (this.rt && parent) this.rt.reach(id, true);
+		// The generation of the parent run it was reached for, once marked.
+		const reached: { parentGen?: string } = {};
 		try {
-			return await this.runAsReached(name, input, id, parent, gen);
+			return await this.runAsReached(name, input, id, parent, gen, reached);
 		} finally {
-			if (this.rt && parent) this.rt.reach(id, false);
+			if (this.rt && reached.parentGen !== undefined) this.rt.reach(id, reached.parentGen, false);
 		}
 	}
 
@@ -1845,6 +1846,7 @@ export class Kairo {
 		id: string,
 		parent: { id: string; gen?: string; signal?: AbortSignal; cancelled?: () => boolean } | undefined,
 		gen: string,
+		reached: { parentGen?: string },
 	): Promise<unknown> {
 		const current = this.currentVersion(name);
 		if (current === undefined) throw new Error(`no workflow ${name}`);
@@ -1870,6 +1872,12 @@ export class Kairo {
 			const g = generationsOf(info);
 			if (g.generation !== gen || (parent?.gen && g.parentGeneration !== parent.gen))
 				throw new StaleRunError(`kairo: the work is for an earlier run of the same id: workflow ${id}`);
+			if (parent) {
+				// Reached, as a child of the parent run it was made under (ADR
+				// 0062, 0097); unmarked by runAs.
+				this.rt.reach(id, g.parentGeneration, true);
+				reached.parentGen = g.parentGeneration;
+			}
 		}
 		if (finished(info)) return done(id, info);
 		// A kairod before ADR 0060's GetInput reports no input: there, the current version.
@@ -2089,11 +2097,12 @@ export class Kairo {
 		}
 		const kind = plan.startsWith(PLAN_WAIT) ? 'wait' : plan.startsWith(PLAN_CALL) && this.actionHasEffect(calledAction(plan)) ? 'effect' : 'call';
 		await ctx.div?.enter(runId, kind);
-		this.rt?.reach(runId, true);
+		// Reached by a replay of the run driven (ADR 0062, 0097).
+		this.rt?.reach(runId, ctx.gen, true);
 		try {
 			return await this.callRunReached(plan, root, input, runId, ctx, destination);
 		} finally {
-			this.rt?.reach(runId, false);
+			this.rt?.reach(runId, ctx.gen, false);
 			ctx.div?.leave(runId);
 		}
 	}
@@ -2140,8 +2149,9 @@ export class Kairo {
 		// only under the run driven (ADR 0097).
 		const made = await this.backend.run(plan, { in: input, ...(destination ? { destination } : {}) },
 			{ runId, parent: ctx.id, signal: ctx.signal, ...(ctx.gen ? { parentGen: ctx.gen } : {}) });
-		// One made before is resumed only if made under this run (ADR 0097).
-		await this.rt?.resumeReached(runId, made.existing ? ctx.gen : '');
+		// One made before is resumed only if made under this run; and only
+		// what is of the run checked (ADR 0097).
+		await this.rt?.resumeReached(runId, made.existing ? ctx.gen : '', made.generation ?? '');
 		let r: RunInfo;
 		if (this.suspend) {
 			// Whatever this process can do for the call is done once it is

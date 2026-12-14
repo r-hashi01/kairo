@@ -969,33 +969,39 @@ func (r *runtime) fire(ctx context.Context, t TimerRow) error {
 
 // resumeReached processes only the recovery work of run. The parent calls it
 // after its replay has opened the same child again (ADR 0062).
-// parentGen is the generation of the parent run whose replay reached it
-// (ADR 0097): a run of the id made under another is not resumed. "": not
-// checked (the run was made just now, under that run).
-func (r *runtime) resumeReached(ctx context.Context, runID, parentGen string) error {
-	if parentGen != "" {
+// parentGen is the generation of the parent run whose replay reached it,
+// and gen the child run's (ADR 0097): a run of the id made under another
+// parent run is not resumed, and only what is of the child run checked is
+// (one made again after the check is another, which this replay did not
+// reach). gen "": read with the check.
+func (r *runtime) resumeReached(ctx context.Context, runID, parentGen, gen string) error {
+	if gen == "" || parentGen != "" {
 		row, err := r.store.Get(ctx, runID)
 		if err != nil {
 			return err
 		}
-		if row != nil && row.ParentGeneration != parentGen {
+		if row == nil {
+			return nil
+		}
+		if parentGen != "" && row.ParentGeneration != parentGen {
 			return fmt.Errorf("%w: %s is not a child of this run of %s", errStaleRun, runID, row.Parent)
+		}
+		if gen != "" && row.Generation != gen {
+			return fmt.Errorf("%w: %s", errStaleRun, runID)
+		}
+		if gen = row.Generation; gen == "" {
+			// Made before generations: given one first.
+			if gen, err = r.ensureGeneration(ctx, runID); err != nil {
+				return err
+			}
 		}
 	}
 	leases, timers, err := r.store.Recoverable(ctx, runID, r.now())
 	if err != nil {
 		return err
 	}
-	if slices.ContainsFunc(leases, func(l LeaseRow) bool { return l.Generation == "" }) ||
-		slices.ContainsFunc(timers, func(t TimerRow) bool { return t.Generation == "" }) {
-		// Made before generations: given one first, and read again.
-		if _, err := r.ensureGeneration(ctx, runID); err != nil {
-			return err
-		}
-		if leases, timers, err = r.store.Recoverable(ctx, runID, r.now()); err != nil {
-			return err
-		}
-	}
+	leases = slices.DeleteFunc(leases, func(l LeaseRow) bool { return l.Generation != gen })
+	timers = slices.DeleteFunc(timers, func(t TimerRow) bool { return t.Generation != gen })
 	for _, l := range leases {
 		if err := skipUnknownPlan(r.recover(ctx, l)); err != nil {
 			r.stuck(runID, err)
@@ -1018,16 +1024,32 @@ func (r *runtime) resumeReached(ctx context.Context, runID, parentGen string) er
 
 var errParentNotReached = errors.New("kairo: the parent replay has not reached this child")
 
-func (r *runtime) reach(runID string, on bool) {
+// reachKey keys a replay's reach of child run runID made under the parent
+// run of generation parentGen (ADR 0097): a replay of an earlier run of the
+// parent's id does not reach the child made under the parent run now.
+func reachKey(runID, parentGen string) string { return runID + "\x00" + parentGen }
+
+// reach marks (on) or unmarks the reach of child run runID by a replay of
+// the parent run of generation parentGen.
+func (r *runtime) reach(runID, parentGen string, on bool) {
+	key := reachKey(runID, parentGen)
 	r.mu.Lock()
 	if on {
-		r.reached[runID]++
-	} else if r.reached[runID] <= 1 {
-		delete(r.reached, runID)
+		r.reached[key]++
+	} else if r.reached[key] <= 1 {
+		delete(r.reached, key)
 	} else {
-		r.reached[runID]--
+		r.reached[key]--
 	}
 	r.mu.Unlock()
+}
+
+// reachedBy: whether a replay of the parent run of generation parentGen
+// reached child run runID.
+func (r *runtime) reachedBy(runID, parentGen string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reached[reachKey(runID, parentGen)] > 0
 }
 
 // mayAdvance gates recovery of a child run on its parent's current replay.
@@ -1037,20 +1059,22 @@ func (r *runtime) mayAdvance(ctx context.Context, runID string) (bool, error) {
 		return true, err
 	}
 	root := row.Parent
+	parentGen := row.ParentGeneration // of the parent run each one was made under
 	for parent := row.Parent; parent != ""; {
 		p, err := r.store.Get(ctx, parent)
 		if err != nil {
 			return false, err
 		}
-		if p == nil || doneStatus[p.Status] {
+		// Gone, finished, or made again since (ADR 0097): the run each one
+		// was made under is gone.
+		if p == nil || doneStatus[p.Status] || parentGen != "" && p.Generation != "" && p.Generation != parentGen {
 			return false, r.cancelGen(ctx, runID, orAny(row.Generation))
 		}
-		root, parent = parent, p.Parent
+		root, parent, parentGen = parent, p.Parent, p.ParentGeneration
 	}
-	r.mu.Lock()
-	reached := r.reached[runID] > 0
-	r.mu.Unlock()
-	if !reached {
+	// Reached by a replay of the parent run it was made under, not of an
+	// earlier run of the parent's id (ADR 0097).
+	if !r.reachedBy(runID, row.ParentGeneration) {
 		if r.wakeTree != nil {
 			r.wakeTree(row.Parent, root)
 		}
@@ -1479,9 +1503,7 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 		}
 		settled = settledStatus(status) && status != was
 		ch.Notify = settled
-		r.mu.Lock()
-		parentIsDriving := r.reached[runID] > 0
-		r.mu.Unlock()
+		parentIsDriving := r.reachedBy(runID, next.ParentGeneration)
 		if settled && next.Parent != "" && r.leaseParents && !parentIsDriving {
 			// Its workflow is to be driven on: by this process, or, if it
 			// stops first, by whichever takes the lease up (ADR 0059).

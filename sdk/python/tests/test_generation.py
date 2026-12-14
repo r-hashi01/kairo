@@ -541,6 +541,84 @@ class GenerationCases:
 
         self.run_async(main)
 
+    def test_a_reach_of_an_earlier_run_does_not_advance_the_new_run(self) -> None:
+        """A child is advanced only once its parent's replay reached it (ADR
+        0062), and reaching it for an earlier run of the parent's id is not
+        reaching it for the run now (ADR 0097). Process A drives the earlier
+        run: its drive stays at the call (suspend mode: it waits for this
+        process to be idle, and the earlier call's handler goes on), marked
+        as reaching it. B removes that tree, runs the id again under a
+        version of w that A has not (so A cannot replay it), and stops with
+        the new call's step out. A's sweep must not take the new call up: no
+        replay of the new run reached it."""
+
+        async def main() -> None:
+            clock = Clock()
+            held_in_a = {"n": 0}
+            earlier = threading.Event()
+            entered_b = threading.Event()
+
+            async def open_(owner: str, version: str, held: Any) -> tuple[Kairo, Embedded]:
+                b = await EmbeddedBackend.open(await self.open_store("reach.db"), wasm=self.wasm, owner=owner, now=clock,
+                                               keep_finished=HOUR, lease_ms=60_000)
+                k = Kairo(backend=b, mode="suspend")
+                k.action("held", effect="unprotected")(held)
+
+                @k.workflow("w", version=version)
+                async def w(ctx, x):
+                    return await ctx.call("held", x)
+
+                await k.start()
+                return k, b.runtime
+
+            def held_a(x, ctx):
+                held_in_a["n"] += 1
+                if held_in_a["n"] == 1:
+                    earlier.wait(30)  # the earlier run's handler: goes on past its run
+                return "from a"
+
+            def held_b(x, ctx):
+                entered_b.set()
+                ctx.cancelled.wait(30)  # runs until b stops
+                raise RuntimeError("stopped")
+
+            a, rt_a = await open_("a", "v1", held_a)
+            driving_a = asyncio.ensure_future(a.run("w", "x", id=REUSED))
+            try:
+                await until(lambda: held_in_a["n"] == 1)
+                b, rt_b = await open_("b", "v2", held_b)
+                driving_b: asyncio.Future[Any] | None = None
+                try:
+                    await b.cancel(REUSED)
+                    clock.skew += 2 * HOUR
+                    await rt_b.tick()
+                    with self.assertRaises(KairoError, msg="the earlier run was not removed"):
+                        await rt_b.get(REUSED)
+                    driving_b = asyncio.ensure_future(b.run("w", "x", id=REUSED))
+                    await until(entered_b.is_set)
+                    call = (await self.only_call(b))["run_id"]
+                finally:
+                    await b.close()
+                    if driving_b is not None:
+                        await asyncio.gather(driving_b, return_exceptions=True)
+
+                async def events() -> int:
+                    tree = await rt_a.tree(call)
+                    assert tree is not None
+                    return len(tree[0][1])
+
+                before = await events()
+                clock.skew += 2 * 60_000  # b's leases expire
+                await rt_a.tick()
+                self.assertEqual(await events(), before, "the new run's call, which no replay of the new run reached, went on")
+                self.assertEqual(held_in_a["n"], 1, "held ran again in a")
+            finally:
+                earlier.set()
+                await asyncio.gather(driving_a, return_exceptions=True)
+                await a.close()
+
+        self.run_async(main)
+
 
 @unittest.skipUnless(HAS_GO and HAS_WASMTIME, "go or wasmtime not found")
 class GenerationTest(GenerationCases, unittest.TestCase):

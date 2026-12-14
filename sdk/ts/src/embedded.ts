@@ -381,31 +381,46 @@ export class Embedded {
 		return (await this.store.children(runId)).map(info);
 	}
 
-	reach(runId: string, on: boolean): void {
-		const n = this.reached.get(runId) ?? 0;
-		if (on) this.reached.set(runId, n + 1);
-		else if (n <= 1) this.reached.delete(runId);
-		else this.reached.set(runId, n - 1);
+	/**
+	 * Marks (on) or unmarks the reach of child run runId by a replay of the
+	 * parent run of generation parentGen (ADR 0062, 0097): a replay of an
+	 * earlier run of the parent's id does not reach the child made under the
+	 * parent run now.
+	 */
+	reach(runId: string, parentGen: string, on: boolean): void {
+		const key = reachKey(runId, parentGen);
+		const n = this.reached.get(key) ?? 0;
+		if (on) this.reached.set(key, n + 1);
+		else if (n <= 1) this.reached.delete(key);
+		else this.reached.set(key, n - 1);
+	}
+
+	/** Whether a replay of the parent run of generation parentGen reached child run runId. */
+	private reachedBy(runId: string, parentGen: string): boolean {
+		return this.reached.has(reachKey(runId, parentGen));
 	}
 
 	/**
 	 * Processes this child's recovery work after its parent replay reaches
 	 * it. parentGen is the generation of the parent run whose replay reached
-	 * it (ADR 0097): a run of the id made under another is not resumed. "":
-	 * not checked (the run was made just now, under that run).
+	 * it, and gen the child run's (ADR 0097): a run of the id made under
+	 * another parent run is not resumed, and only what is of the child run
+	 * checked is (one made again after the check is another, which this
+	 * replay did not reach). parentGen "": not checked (the run was made just
+	 * now, under that run); gen "": read with the check.
 	 */
-	async resumeReached(runId: string, parentGen = ''): Promise<void> {
-		if (parentGen) {
+	async resumeReached(runId: string, parentGen = '', gen = ''): Promise<void> {
+		if (!gen || parentGen) {
 			const row = await this.store.get(runId);
-			if (row && (row.parentGeneration ?? '') !== parentGen)
+			if (!row) return;
+			if (parentGen && (row.parentGeneration ?? '') !== parentGen)
 				throw new StaleRunError(`kairo: the work is for an earlier run of the same id: ${runId} is not a child of this run of ${row.parent}`);
+			if (gen && (row.generation ?? '') !== gen) throw new StaleRunError(`kairo: the work is for an earlier run of the same id: ${runId}`);
+			// Made before generations: given one first.
+			gen = row.generation || (await this.ensureGeneration(runId));
 		}
-		let pending = await this.store.recoverable(runId, this.now());
-		if (pending.leases.some((l) => !l.generation) || pending.timers.some((t) => !t.generation)) {
-			// Made before generations: given one first, and read again.
-			await this.ensureGeneration(runId);
-			pending = await this.store.recoverable(runId, this.now());
-		}
+		const all = await this.store.recoverable(runId, this.now());
+		const pending = { leases: all.leases.filter((l) => l.generation === gen), timers: all.timers.filter((t) => t.generation === gen) };
 		for (const l of pending.leases) {
 			try {
 				await this.recover(l);
@@ -704,20 +719,32 @@ export class Embedded {
 			error: 'the process running the step stopped', error_type: 'process_lost' }]));
 	}
 
+	/**
+	 * Applies apply to run runId if it may go on: one with a parent only once
+	 * a replay of the parent run it was made under reached it (ADR 0062,
+	 * 0097). One whose parent (or a run above it) is gone, finished, or made
+	 * again since is cancelled instead.
+	 */
 	private async advance<T>(runId: string, apply: () => Promise<T>): Promise<T | false> {
 		const row = await this.store.get(runId);
 		if (!row?.parent) return apply();
 		let root = row.parent;
+		let parentGen = row.parentGeneration ?? ''; // of the parent run each one was made under
 		for (let parent: string | null = row.parent; parent; ) {
 			const p = await this.store.get(parent);
-			if (!p || DONE.has(p.status)) {
+			// Gone, finished, or made again since (ADR 0097): the run each one
+			// was made under is gone.
+			if (!p || DONE.has(p.status) || (parentGen && p.generation && p.generation !== parentGen)) {
 				await this.cancelGen(runId, row.generation ?? '');
 				return false;
 			}
 			root = parent;
 			parent = p.parent;
+			parentGen = p.parentGeneration ?? '';
 		}
-		if (!this.reached.has(runId)) {
+		// Reached by a replay of the parent run it was made under, not of an
+		// earlier run of the parent's id (ADR 0097).
+		if (!this.reachedBy(runId, row.parentGeneration ?? '')) {
 			this.wakeTree?.(row.parent, root);
 			throw new ParentNotReached('the parent replay has not reached this child');
 		}
@@ -952,7 +979,7 @@ export class Embedded {
 			const settled = SETTLED.has(res.status) && res.status !== row?.status;
 			// Its workflow is to be driven on: by this process, or, if it
 			// stops first, by whichever takes the lease up (ADR 0059).
-			if (settled && next.parent && this.leaseParents && !this.reached.has(runId))
+			if (settled && next.parent && this.leaseParents && !this.reachedBy(runId, next.parentGeneration ?? ''))
 				setLeases.push({ run: next.parent, act: 0, attempt: newToken(), owner: this.owner, until: at + this.leaseMs, generation: next.parentGeneration });
 			return {
 				notify: settled,
@@ -1194,6 +1221,14 @@ export interface RunStart {
 	then?: Array<Omit<CoreEvent, 'at'>>;
 	/** kairod: creates an early wait and its first signal as one recoverable unit (ADR 0071). */
 	initialSignal?: { name: string; payload: unknown; signal_id: string; only_if_waiting?: boolean };
+}
+
+/**
+ * Keys a replay's reach of child run runId made under the parent run of
+ * generation parentGen (ADR 0097).
+ */
+function reachKey(runId: string, parentGen: string): string {
+	return `${runId}\0${parentGen}`;
 }
 
 /** A drive lease's token: a nonzero int32 (ADR 0059). */

@@ -449,6 +449,72 @@ describe('late work of an earlier run of an id (ADR 0097)', { skip: !hasGo }, ()
 			await k.close();
 		}
 	});
+
+	// A child is advanced only once its parent's replay reached it (ADR
+	// 0062), and reaching it for an earlier run of the parent's id is not
+	// reaching it for the run now (ADR 0097). Process A drives the earlier
+	// run: its drive stays at the call (suspend mode: it waits for this
+	// process to be idle, and the earlier call's handler goes on), marked as
+	// reaching it. B removes that tree, runs the id again under a version of
+	// w that A has not (so A cannot replay it), and stops with the new call's
+	// step out. A's sweep must not take the new call up: no replay of the
+	// new run reached it.
+	test("a reach of an earlier run does not advance the new run", async () => {
+		const path = join(dir, 'reach.db');
+		const open = async (owner: string, version: string, clock: { skew: number }, held: (x: string, ctx: { signal: AbortSignal }) => Promise<string>) => {
+			const k = new Kairo({ backend: await EmbeddedBackend.open({ store: new SQLiteStore(path), wasm, owner, leaseMs: 60_000, keepFinished: HOUR,
+				now: () => Date.now() + clock.skew, logger: quiet }), mode: 'suspend', logger: quiet });
+			k.defineAction('held', { effect: 'unprotected', handler: held });
+			k.workflow('w', async (ctx, x: string) => ctx.call<string>('held', x), { version });
+			await k.start();
+			return k;
+		};
+		const earlier = gate();
+		let heldInA = 0;
+		const clockA = { skew: 0 };
+		const a = await open('a', 'v1', clockA, async () => {
+			if (++heldInA === 1) await earlier.p; // the earlier run's handler: goes on past its run
+			return 'from a';
+		});
+		try {
+			void a.run('w', 'x', { id: ID }).catch(() => {});
+			await waitUntil(() => heldInA === 1);
+
+			let heldInB = false;
+			const clockB = { skew: 0 };
+			const b = await open('b', 'v2', clockB, (_x, ctx) => {
+				heldInB = true; // runs until b stops
+				return new Promise((_, reject) => ctx.signal.addEventListener('abort', () => reject(new Error('stopped'))));
+			});
+			await b.cancel(ID);
+			clockB.skew = 2 * HOUR;
+			await b.backend.tick!();
+			await assert.rejects(b.backend.get(ID), /no run/, 'the earlier run was not removed');
+			void b.run('w', 'x', { id: ID }).catch(() => {});
+			await waitUntil(() => heldInB);
+			const call = await onlyCall(b);
+			await b.close();
+
+			const name = 'node:sqlite';
+			const { DatabaseSync } = (await import(name)) as any;
+			const events = (): number => {
+				const db = new DatabaseSync(path, { readOnly: true });
+				try {
+					return Number(db.prepare('SELECT COUNT(*) AS n FROM kairo_event WHERE run = ?').get(call.run_id).n);
+				} finally {
+					db.close();
+				}
+			};
+			const before = events();
+			clockA.skew = 3 * HOUR; // b's leases expire
+			await a.backend.tick!();
+			assert.equal(events(), before, "the new run's call, which no replay of the new run reached, went on");
+			assert.equal(heldInA, 1, 'held ran again in a');
+		} finally {
+			earlier.open();
+			await a.close();
+		}
+	});
 });
 
 // PostgreSQL (KAIRO_SDK_PG_DSN, and KAIRO_SDK_PG_MODULE where "pg" is

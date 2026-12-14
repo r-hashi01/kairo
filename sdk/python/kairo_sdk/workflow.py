@@ -2063,13 +2063,14 @@ class Kairo:
         gen is the generation of the run of id to drive ("": the run of id
         now), and parent_gen that of the parent run driven, for a child
         workflow it reaches (ADR 0097)."""
-        if self._rt is not None and parent is not None:
-            self._rt.reach(id, True)
+        # What _run_as_reached marked reached: (id, the parent run's generation).
+        reached: list[tuple[str, str]] = []
         try:
-            return await self._run_as_reached(name, input, id, parent, up, gen, parent_gen)
+            return await self._run_as_reached(name, input, id, parent, up, gen, parent_gen, reached)
         finally:
-            if self._rt is not None and parent is not None:
-                self._rt.reach(id, False)
+            if self._rt is not None:
+                for run_id, made_under in reached:
+                    self._rt.reach(run_id, made_under, False)
 
     def _action_has_effect(self, action: str) -> bool:
         """Whether action acts outside: not unprotected, or not declared here (ADR 0084)."""
@@ -2118,7 +2119,7 @@ class Kairo:
         return await self._drive(id, name, input, parent, 0)
 
     async def _run_as_reached(self, name: str, input: Any, id: str, parent: str | None = None, up: Context | None = None,
-                              gen: str = "", parent_gen: str = "") -> Any:
+                              gen: str = "", parent_gen: str = "", reached: list[tuple[str, str]] | None = None) -> Any:
         current = self._current_version(name)
         if current is None:
             raise KeyError(f"no workflow {name}")
@@ -2140,6 +2141,11 @@ class Kairo:
         info, run_gen, run_parent_gen = await self._read(id, input=True)
         if self._rt is not None and (run_gen != gen or (parent_gen and run_parent_gen != parent_gen)):
             raise StaleRunError(f"workflow {id}: the work is for an earlier run of the same id")
+        if self._rt is not None and parent is not None and reached is not None:
+            # Reached, as a child of the parent run it was made under (ADR
+            # 0062, 0097): marked once the run read is checked.
+            self._rt.reach(id, run_parent_gen, True)
+            reached.append((id, run_parent_gen))
         if finished(info):
             return _done(id, info)
         # A kairod before ADR 0060's GetInput reports no input: there, the
@@ -2402,12 +2408,12 @@ class Kairo:
         the parent run driven (embedded, ADR 0097): the call is made, or
         resumed, under that run only."""
         if self._rt is not None:
-            self._rt.reach(run_id, True)
+            self._rt.reach(run_id, parent_gen, True)
         try:
             return await self._call_run_reached(plan, root, input, run_id, parent, destination, parent_gen)
         finally:
             if self._rt is not None:
-                self._rt.reach(run_id, False)
+                self._rt.reach(run_id, parent_gen, False)
 
     async def _call_run_reached(self, plan: str, root: dict[str, Any] | None, input: Any, run_id: str,
                                 parent: str | None = None, destination: str = "", parent_gen: str = "") -> Any:
@@ -2428,8 +2434,9 @@ class Kairo:
         run_input = {"in": input, **({"destination": destination} if destination else {})}
         started = await self.backend.run(plan, run_input, run_id=run_id, parent=parent, **_gen_kw(parent_gen=parent_gen))
         if self._rt is not None:
-            # One made before is resumed only if made under this run (ADR 0097).
-            await self._rt.resume_reached(run_id, parent_gen if started.get("existing") else "")
+            # One made before is resumed only if made under this run; and only
+            # what is of the run checked (ADR 0097).
+            await self._rt.resume_reached(run_id, parent_gen if started.get("existing") else "", started.get("generation") or "")
         if self.suspend:
             # Whatever this process can do for the call is done once it is
             # idle; a call still going then waits for a timer or a signal.

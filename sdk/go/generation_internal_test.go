@@ -485,3 +485,79 @@ func TestLeaseWithoutGenerationOfNoRunEnds(t *testing.T) {
 		}
 	})
 }
+
+// A child is advanced only once its parent's replay reached it (ADR 0062),
+// and reaching it for an earlier run of the parent's id is not reaching it
+// for the run now (ADR 0097). Process A drives the earlier run: its drive
+// stays at the call (suspend mode: it waits for this process to be idle,
+// and the earlier call's handler goes on), marked as reaching it. B removes
+// that tree, runs the id again under a version of w that A has not (so A
+// cannot replay it), and stops with the new call's step out. A's sweep must
+// not take the new call up: no replay of the new run reached it.
+func TestReachOfAnEarlierRunDoesNotAdvanceTheNewRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		mem := NewMemStore()
+		open := func(owner, version string, held func(*TaskContext, string) (string, error)) *Kairo {
+			k, err := Open(ctx, Options{Store: mem, Owner: owner, Mode: Suspend, KeepFinished: time.Minute, Lease: time.Minute})
+			if err != nil {
+				t.Fatal(err)
+			}
+			Action(k, "held", Unprotected, held)
+			Workflow(k, "w", func(ctx *Context, in string) (string, error) { return Call[string](ctx, "held", in) }, WorkflowVersion(version))
+			if err := k.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			return k
+		}
+		earlier := make(chan struct{})
+		var heldInA atomic.Int32
+		a := open("a", "v1", func(tc *TaskContext, in string) (string, error) {
+			if heldInA.Add(1) == 1 {
+				<-earlier // the earlier run's handler: goes on past its run
+			}
+			return "from a", nil
+		})
+		defer func() { close(earlier); a.Close() }()
+		go func() { _, _ = Run[string](ctx, a, "w", "x", WithID(reusedID)) }()
+		synctest.Wait()
+
+		b := open("b", "v2", func(tc *TaskContext, in string) (string, error) {
+			<-tc.Done() // runs until b stops
+			return "", tc.Err()
+		})
+		if err := b.Cancel(ctx, reusedID); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Minute)
+		if err := b.rt.tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.Get(ctx, reusedID); !errors.Is(err, ErrUnknownRun) {
+			t.Fatalf("the earlier run was not removed: %v", err)
+		}
+		go func() { _, _ = Run[string](ctx, b, "w", "x", WithID(reusedID)) }()
+		synctest.Wait()
+		call := onlyCall(t, b)
+		b.Close()
+		synctest.Wait()
+		events := func() int {
+			mem.mu.Lock()
+			defer mem.mu.Unlock()
+			return len(mem.events[call.RunID])
+		}
+		before := events()
+
+		time.Sleep(2 * time.Minute) // b's leases expire
+		if err := a.rt.tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if after := events(); after != before {
+			t.Fatalf("the new run's call, which no replay of the new run reached, went on: %d events, was %d", after, before)
+		}
+		if n := heldInA.Load(); n != 1 {
+			t.Fatalf("held ran %d times in a", n)
+		}
+	})
+}

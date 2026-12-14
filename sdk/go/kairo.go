@@ -1407,10 +1407,7 @@ func (k *Kairo) lostDrive(ctx context.Context, l LeaseRow) error {
 // of id now), and parentGen that of the parent run driven, for a child
 // workflow it reaches (ADR 0097).
 func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, parent string, parentCancelled func() bool, gen, parentGen string) (json.RawMessage, error) {
-	if k.remote == nil && parent != "" {
-		k.rt.reach(id, true)
-		defer k.rt.reach(id, false)
-	}
+
 	current, ok := k.currentVersion(name)
 	if !ok {
 		return nil, fmt.Errorf("kairo: no workflow %s", name)
@@ -1440,6 +1437,12 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 	}
 	if k.remote == nil && (ri.generation != gen || parentGen != "" && ri.parentGeneration != parentGen) {
 		return nil, fmt.Errorf("%w: workflow %s", errStaleRun, id)
+	}
+	if k.remote == nil && parent != "" {
+		// Reached, as a child of the parent run it was made under (ADR
+		// 0062, 0097).
+		k.rt.reach(id, ri.parentGeneration, true)
+		defer k.rt.reach(id, ri.parentGeneration, false)
 	}
 	if ri.Finished() {
 		return done(id, ri)
@@ -1739,8 +1742,8 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in any, 
 		return nil, err
 	}
 	if k.remote == nil {
-		k.rt.reach(runID, true)
-		defer k.rt.reach(runID, false)
+		k.rt.reach(runID, c.gen, true)
+		defer k.rt.reach(runID, c.gen, false)
 	}
 	if k.draining.Load() {
 		// Draining: no new call starts here (its step would be
@@ -1759,17 +1762,19 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in any, 
 	if destination != "" {
 		runInput["destination"] = destination
 	}
-	existing, err := k.runs.run(c, plan, runInput, runID, runSpec{parent: c.id, parentGen: c.gen})
+	var made string
+	existing, err := k.runs.run(c, plan, runInput, runID, runSpec{parent: c.id, parentGen: c.gen, genOut: &made})
 	if err != nil {
 		return nil, err
 	}
 	if k.remote == nil {
-		// One made before is resumed only if made under this run (ADR 0097).
+		// One made before is resumed only if made under this run; and only
+		// what is of the run checked (ADR 0097).
 		parentGen := ""
 		if existing {
 			parentGen = c.gen
 		}
-		if err := k.rt.resumeReached(c, runID, parentGen); err != nil {
+		if err := k.rt.resumeReached(c, runID, parentGen, made); err != nil {
 			return nil, err
 		}
 	}
