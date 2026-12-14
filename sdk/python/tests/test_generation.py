@@ -2,12 +2,14 @@
 0054), is another run. What was begun for the earlier run and comes late (a
 handler's outcome, a callback, a timer, a recovery read before, the earlier
 run's workflow drive) changes nothing of the new run. The same cases as
-sdk/go/generation_internal_test.go. SQLite; needs go and wasmtime."""
+sdk/go/generation_internal_test.go, on SQLite and, with KAIRO_SDK_PG_DSN
+(and psycopg_pool), on PostgreSQL; needs go and wasmtime."""
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 import logging
 import os
@@ -24,7 +26,7 @@ from kairo_sdk.client import KairoError
 from kairo_sdk.embedded import Embedded
 from kairo_sdk.http import sign
 from kairo_sdk.protocol import Result
-from kairo_sdk.store import Changes, LeaseRow, ParentUnavailableError, SQLiteStore, StaleRunError, TimerRow
+from kairo_sdk.store import Changes, LeaseRow, ParentUnavailableError, PostgresStore, SQLiteStore, StaleRunError, TimerRow
 from kairo_sdk.workflow import CALLBACK_GENERATION_PARAM, PLAN_CALL, Kairo, RetryableError
 
 try:
@@ -105,7 +107,7 @@ async def until(cond: Any) -> None:
     raise AssertionError("condition not reached")
 
 
-async def step_lease(store: SQLiteStore, run: str) -> LeaseRow:
+async def step_lease(store: Any, run: str) -> LeaseRow:
     leases = [x for x in await store.expired_leases(2**62, 100) if x.run == run and x.act != 0]
     assert len(leases) == 1, leases
     return leases[0]
@@ -133,8 +135,15 @@ async def callback(k: Kairo, run_id: str, act: int, attempt: int, gen: str, outp
     return sent["status"], sent.get("body")
 
 
-@unittest.skipUnless(HAS_GO and HAS_WASMTIME, "go or wasmtime not found")
-class GenerationTest(unittest.TestCase):
+class GenerationCases:
+    """The cases, on a store of the class's kind: open_store gives a store on
+    the database name (each call a new store on the same data, as a new
+    process opens it), sql runs a statement there ({p}: the table prefix,
+    ? its parameters), and run_async runs a case's main."""
+
+    dir: str
+    wasm: str
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.dir = tempfile.mkdtemp(prefix="kairo-sdk-py-generation-")
@@ -144,10 +153,19 @@ class GenerationTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         shutil.rmtree(cls.dir, ignore_errors=True)
 
-    async def reuse(self, name: str, clock: Clock, **kw: Any) -> tuple[Kairo, Embedded, SQLiteStore]:
+    async def open_store(self, name: str) -> Any:
+        raise NotImplementedError
+
+    async def sql(self, name: str, statement: str, params: tuple[Any, ...] = ()) -> None:
+        raise NotImplementedError
+
+    def run_async(self, main: Any) -> None:
+        raise NotImplementedError
+
+    async def reuse(self, name: str, clock: Clock, **kw: Any) -> tuple[Kairo, Embedded, Any]:
         """A process whose finished trees are removed an hour after they
         finish, with leases that do not expire in a test."""
-        store = SQLiteStore(os.path.join(self.dir, name))
+        store = await self.open_store(name)
         b = await EmbeddedBackend.open(store, wasm=self.wasm, now=clock, keep_finished=HOUR, lease_ms=HOUR)
         return Kairo(backend=b, **kw), b.runtime, store
 
@@ -199,7 +217,7 @@ class GenerationTest(unittest.TestCase):
                 gate.release()
                 await k.close()
 
-        asyncio.run(main())
+        self.run_async(main)
 
     def test_a_callback_of_an_earlier_run_changes_nothing(self) -> None:
         async def main() -> None:
@@ -239,7 +257,7 @@ class GenerationTest(unittest.TestCase):
                 gate.release()
                 await k.close()
 
-        asyncio.run(main())
+        self.run_async(main)
 
     def test_a_timer_of_an_earlier_run_changes_nothing(self) -> None:
         async def main() -> None:
@@ -282,7 +300,7 @@ class GenerationTest(unittest.TestCase):
             finally:
                 await k.close()
 
-        asyncio.run(main())
+        self.run_async(main)
 
     def test_a_recovery_read_for_an_earlier_run_changes_nothing(self) -> None:
         async def main() -> None:
@@ -319,7 +337,7 @@ class GenerationTest(unittest.TestCase):
                 gate.release()
                 await k.close()
 
-        asyncio.run(main())
+        self.run_async(main)
 
     def test_a_drive_of_an_earlier_run_changes_nothing(self) -> None:
         async def main() -> None:
@@ -391,13 +409,11 @@ class GenerationTest(unittest.TestCase):
                 answer.set()
                 await k.close()
 
-        asyncio.run(main())
+        self.run_async(main)
 
     def test_a_run_made_before_generations_takes_one_with_what_it_holds(self) -> None:
-        path = os.path.join(self.dir, "legacy.db")
-
-        async def open_(owner: str, clock: Clock) -> tuple[Kairo, Embedded, SQLiteStore]:
-            store = SQLiteStore(path)
+        async def open_(owner: str, clock: Clock) -> tuple[Kairo, Embedded, Any]:
+            store = await self.open_store("legacy.db")
             b = await EmbeddedBackend.open(store, wasm=self.wasm, owner=owner, now=clock, lease_ms=60_000)
             return Kairo(backend=b), b.runtime, store
 
@@ -423,12 +439,9 @@ class GenerationTest(unittest.TestCase):
             await until(entered.is_set)
             call = (await self.only_call(k1))["run_id"]
             await k1.close()
-            db = sqlite3.connect(path)
-            db.execute("UPDATE kairo_run SET generation = NULL, parent_generation = NULL WHERE id IN (?, ?)", (REUSED, call))
+            await self.sql("legacy.db", "UPDATE {p}run SET generation = NULL, parent_generation = NULL WHERE id IN (?, ?)", (REUSED, call))
             for t in ("timer", "lease"):
-                db.execute(f"UPDATE kairo_{t} SET generation = NULL WHERE run IN (?, ?)", (REUSED, call))
-            db.commit()
-            db.close()
+                await self.sql("legacy.db", "UPDATE {p}" + t + " SET generation = NULL WHERE run IN (?, ?)", (REUSED, call))
 
             k2, rt2, store2 = await open_("k2", clock)
             calls = {"n": 0}
@@ -469,14 +482,14 @@ class GenerationTest(unittest.TestCase):
             finally:
                 await k2.close()
 
-        asyncio.run(main())
+        self.run_async(main)
 
     def test_a_lease_of_no_run_ends(self) -> None:
         """A lease whose run is gone, with no generation (left by a version
         before generations) or with one, is no run's: a sweep ends it."""
 
         async def main() -> None:
-            store = SQLiteStore(os.path.join(self.dir, "orphan.db"))
+            store = await self.open_store("orphan.db")
             rt = await Embedded(store, wasm=self.wasm, lease_ms=HOUR).open()
             try:
                 for run, gen in (("ghost-1", ""), ("ghost-2", "f" * 32)):
@@ -487,7 +500,7 @@ class GenerationTest(unittest.TestCase):
             finally:
                 await rt.close()
 
-        asyncio.run(main())
+        self.run_async(main)
 
     def test_a_run_started_under_a_parent_is_made_under_its_run_now(self) -> None:
         """A run started with a parent (not by the parent's drive) is made
@@ -507,10 +520,7 @@ class GenerationTest(unittest.TestCase):
             await k.start()
             try:
                 await k.submit("hold", None, id="parent")
-                db = sqlite3.connect(os.path.join(self.dir, "parent.db"))
-                db.execute("UPDATE kairo_run SET generation = NULL WHERE id = 'parent'")
-                db.commit()
-                db.close()
+                await self.sql("parent.db", "UPDATE {p}run SET generation = NULL WHERE id = 'parent'")
                 await k.submit("hold", None, id="child", parent="parent")
                 parent_gen = (await rt.row("parent")).generation
                 self.assertTrue(parent_gen, "the parent made before generations was given one")
@@ -529,7 +539,77 @@ class GenerationTest(unittest.TestCase):
             finally:
                 await k.close()
 
+        self.run_async(main)
+
+
+@unittest.skipUnless(HAS_GO and HAS_WASMTIME, "go or wasmtime not found")
+class GenerationTest(GenerationCases, unittest.TestCase):
+    """On SQLite: a file per database name."""
+
+    async def open_store(self, name: str) -> Any:
+        return SQLiteStore(os.path.join(self.dir, name))
+
+    async def sql(self, name: str, statement: str, params: tuple[Any, ...] = ()) -> None:
+        db = sqlite3.connect(os.path.join(self.dir, name))
+        try:
+            db.execute(statement.replace("{p}", "kairo_"), params)
+            db.commit()
+        finally:
+            db.close()
+
+    def run_async(self, main: Any) -> None:
         asyncio.run(main())
+
+
+DSN = os.environ.get("KAIRO_SDK_PG_DSN", "")
+
+try:
+    import psycopg_pool  # noqa: F401
+
+    HAS_PSYCOPG = True
+except ImportError:
+    HAS_PSYCOPG = False
+
+
+@unittest.skipUnless(HAS_GO and HAS_WASMTIME and HAS_PSYCOPG and DSN, "go, wasmtime, psycopg_pool or KAIRO_SDK_PG_DSN missing")
+class GenerationPostgresTest(GenerationCases, unittest.TestCase):
+    """On PostgreSQL: tables under a prefix of their own per database name and
+    case, through one pool a case; dropped when the case ends."""
+
+    pool: Any = None
+    prefixes: set[str]
+
+    def prefix(self, name: str) -> str:
+        # At most 31 characters: the case and the name, hashed.
+        h = hashlib.sha256(f"{self.id()}/{name}".encode()).hexdigest()[:12]
+        return f"kg{os.getpid()}_{h}_"
+
+    async def open_store(self, name: str) -> Any:
+        p = self.prefix(name)
+        self.prefixes.add(p)
+        return PostgresStore(self.pool, prefix=p)
+
+    async def sql(self, name: str, statement: str, params: tuple[Any, ...] = ()) -> None:
+        async with self.pool.connection() as c:
+            await c.execute(statement.replace("{p}", self.prefix(name)).replace("?", "%s"), params)
+
+    def run_async(self, main: Any) -> None:
+        from psycopg_pool import AsyncConnectionPool
+
+        async def run() -> None:
+            self.prefixes = set()
+            self.pool = AsyncConnectionPool(DSN, min_size=1, max_size=8, open=False)
+            await self.pool.open()
+            try:
+                await main()
+            finally:
+                async with self.pool.connection() as c:
+                    for p in self.prefixes:
+                        for t in ("run", "event", "timer", "lease", "rate", "counter"):
+                            await c.execute(f"DROP TABLE IF EXISTS {p}{t}")
+                await self.pool.close()
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":
