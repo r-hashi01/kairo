@@ -62,6 +62,18 @@ func (c *Context) keepsToRecord(id string, effect bool) error {
 	return c.div.check(c, c, id)
 }
 
+// refuse fixes err to the drive: a call or child workflow its replay
+// reached was made for another request, or cannot be checked (ADR 0099).
+// As a replay that left its record (ADR 0084), every later call, and the
+// drive's end, report it, even if the workflow caught it: nothing more is
+// made, and no outcome is recorded.
+func (c *Context) refuse(err error) error {
+	if c.div == nil {
+		return err
+	}
+	return c.div.fix(err)
+}
+
 // ID is the workflow's execution id.
 func (c *Context) ID() string { return c.id }
 
@@ -207,6 +219,11 @@ func Child[O any](ctx *Context, name string, in any) (O, error) {
 		out, err = ctx.replay.call(ctx, id, "workflow", name, raw)
 	} else if err = ctx.keepsToRecord(id, true); err == nil {
 		out, err = ctx.k.runChildAs(ctx, name, raw, id, ctx.id, ctx.gen, ctx.cancelled)
+		if refused(err) && !retryWorkflow(err) {
+			// The child reached was started for another request (ADR 0099);
+			// one its own drive refused comes as a retry of it, and is its.
+			err = ctx.refuse(err)
+		}
 	}
 	if err != nil {
 		return zero, err

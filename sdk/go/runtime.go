@@ -389,6 +389,12 @@ type runSpec struct {
 	then []wasmcore.Event
 	// initialSignal is the kairod form of then for an early wait (ADR 0071).
 	initialSignal *remoteSignalRequest
+	// request is what the run is made for (ADR 0099): embedded, a new run's
+	// row keeps its digest. With check, a run of the id found is checked
+	// with it, in the transaction that finds it: one made for another
+	// request (or that cannot be checked) is refused, and nothing changes.
+	request *request
+	check   bool
 }
 
 // run starts a run of plan, or finds it: a run id is an idempotency key.
@@ -408,14 +414,15 @@ func (r *runtime) run(ctx context.Context, plan string, input any, runID string,
 			return false, err
 		}
 	}
-	existing, err = r.process(ctx, runID, anyRun, append([]wasmcore.Event{ev}, spec.then...), &startInfo{plan: p, at: at, runSpec: spec})
-	if err != nil && !errors.Is(err, errStaleRun) {
-		// Two processes starting one id at once: the one that lost finds it.
+	events := append([]wasmcore.Event{ev}, spec.then...)
+	start := &startInfo{plan: p, at: at, runSpec: spec}
+	existing, err = r.process(ctx, runID, anyRun, events, start)
+	if err != nil && !errors.Is(err, errStaleRun) && !refused(err) {
+		// Two processes starting one id at once: the one that lost finds it,
+		// in a transaction of its own, where it is checked with the run it
+		// finds (ADR 0099), not taken as its own.
 		if row, gerr := r.store.Get(ctx, runID); gerr == nil && row != nil {
-			if spec.genOut != nil {
-				*spec.genOut = row.Generation // not the attempt rolled back
-			}
-			return true, nil
+			return r.process(ctx, runID, anyRun, events, start)
 		}
 	}
 	return existing, err
@@ -1327,11 +1334,22 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 			return nil, nil
 		}
 		if row != nil && start != nil {
+			if start.check {
+				// The run found was made for this request, or nothing of it
+				// changes (ADR 0099).
+				if err := verifyRequest(runID, row, start.request); err != nil {
+					return nil, err
+				}
+			}
 			existing = true
 			if start.genOut != nil {
 				*start.genOut = row.Generation
 			}
 			return nil, nil
+		}
+		if row == nil && start != nil && start.request == nil {
+			// Every run is made with its request's digest (ADR 0099).
+			return nil, fmt.Errorf("kairo: run %s made without its request", runID)
 		}
 		// The run's generation; a run made before them is given one now.
 		adopt := false
@@ -1469,10 +1487,10 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 		next := &RunRow{ID: runID, Plan: plan.Name, Hash: plan.Hash, State: state, Status: status, Output: output, Error: errMsg, UpdatedAt: at, Generation: runGen}
 		if row != nil {
 			next.Input, next.CreatedAt, next.Parent, next.Workflow, next.Meta = row.Input, row.CreatedAt, row.Parent, row.Workflow, row.Meta
-			next.ParentGeneration = row.ParentGeneration
+			next.ParentGeneration, next.InputDigestVersion, next.InputDigest = row.ParentGeneration, row.InputDigestVersion, row.InputDigest
 		} else {
 			next.Input, next.CreatedAt, next.Parent, next.Workflow, next.Meta = events[0].Data, at, start.parent, start.workflow, start.meta
-			next.ParentGeneration = start.parentGen
+			next.ParentGeneration, next.InputDigestVersion, next.InputDigest = start.parentGen, inputDigestVersion, start.request.digest
 			if next.Input == nil {
 				next.Input = json.RawMessage("null")
 			}
