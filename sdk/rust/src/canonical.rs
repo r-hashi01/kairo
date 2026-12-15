@@ -78,7 +78,7 @@ fn write_value(out: &mut String, v: &Value) {
 /// A finite double as JavaScript's Number::toString writes it (ECMAScript
 /// Number::toString): the shortest digits that read back as it, positional
 /// for decimal exponents from -6 to 20 and scientific otherwise; -0 as 0.
-fn write_number(out: &mut String, f: f64) {
+pub(crate) fn write_number(out: &mut String, f: f64) {
     if f == 0.0 || !f.is_finite() {
         // -0 is 0. JSON has no NaN or infinity: serde_json never holds them.
         out.push('0');
@@ -87,12 +87,8 @@ fn write_number(out: &mut String, f: f64) {
     if f < 0.0 {
         out.push('-');
     }
-    // Rust's `{:e}` is the shortest round-trip form: d[.ddd]e[-]x.
-    let sci = format!("{:e}", f.abs());
-    let (mantissa, exp) = sci.split_once('e').expect("{:e} has an exponent");
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let (digits, n) = shortest(f.abs());
     let k = digits.len() as i32;
-    let n = exp.parse::<i32>().expect("{:e} exponent") + 1;
     if k <= n && n <= 21 {
         out.push_str(&digits);
         for _ in 0..(n - k) {
@@ -121,6 +117,88 @@ fn write_number(out: &mut String, f: f64) {
     }
 }
 
+/// The digits of a positive finite double as ECMAScript chooses them, and n
+/// such that it is 0.digits × 10^n: the fewest digits that read back as it
+/// (k); of the k-digit decimals that do, the one closest to its exact value;
+/// of two as close, the one whose last digit is even (ECMAScript
+/// Number::toString, step 5). Rust's shortest form gives k, not always that
+/// choice: of 1000000000000000.2 and .3, both a quarter away from
+/// 1000000000000000.25, it writes .3, JavaScript .2.
+fn shortest(x: f64) -> (String, i32) {
+    let (rust, rn) = sci_digits(&format!("{x:e}"));
+    let k = rust.len();
+    // A double's decimal expansion is exact within 767 significant digits:
+    // 800 digits of the exact value, trailing zeros past its end.
+    // Its k-digit neighbours are taken at the exact value's own exponent
+    // (en), which is one less than n when the shortest form carried over a
+    // power of ten (1e-7 is 9.99…e-8).
+    let (exact, n) = sci_digits(&format!("{x:.800e}"));
+    let down = exact[..k].to_string();
+    let rest = exact[k..].trim_end_matches('0');
+    if rest.is_empty() {
+        return (trim(down), n);
+    }
+    let (up, un) = increment(&down, n);
+    let reads_back = |d: &str, n: i32| format!("0.{d}e{n}").parse::<f64>() == Ok(x);
+    let pick_down = match (reads_back(&down, n), reads_back(&up, un)) {
+        (true, false) => true,
+        (false, true) => false,
+        (true, true) => {
+            // rest is the part of the exact value past k digits: under, over
+            // or at half a unit of the last digit.
+            let half = rest.as_bytes()[0];
+            if half != b'5' {
+                half < b'5'
+            } else if rest.len() > 1 {
+                false
+            } else {
+                (down.as_bytes()[k - 1] - b'0').is_multiple_of(2)
+            }
+        }
+        // Neither: not possible for a double; keep Rust's.
+        (false, false) => return (trim(rust), rn),
+    };
+    if pick_down {
+        (trim(down), n)
+    } else {
+        (trim(up), un)
+    }
+}
+
+/// The significant digits of Rust's `{:e}` form and n (0.digits × 10^n).
+fn sci_digits(sci: &str) -> (String, i32) {
+    let (mantissa, exp) = sci.split_once('e').expect("{:e} has an exponent");
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    (digits, exp.parse::<i32>().expect("{:e} exponent") + 1)
+}
+
+/// digits + 1 in its last place, and n (one more if it carried out).
+fn increment(digits: &str, n: i32) -> (String, i32) {
+    let mut b = digits.as_bytes().to_vec();
+    let mut i = b.len();
+    loop {
+        if i == 0 {
+            b.insert(0, b'1');
+            b.pop();
+            return (String::from_utf8(b).expect("ascii digits"), n + 1);
+        }
+        i -= 1;
+        if b[i] == b'9' {
+            b[i] = b'0';
+        } else {
+            b[i] += 1;
+            return (String::from_utf8(b).expect("ascii digits"), n);
+        }
+    }
+}
+
+fn trim(mut d: String) -> String {
+    while d.len() > 1 && d.ends_with('0') {
+        d.pop();
+    }
+    d
+}
+
 /// `s` as JSON.stringify writes it: only `"`, `\` and control characters are
 /// escaped (not <, >, & or U+2028/U+2029).
 fn write_string(out: &mut String, s: &str) {
@@ -147,6 +225,8 @@ fn write_string(out: &mut String, s: &str) {
 mod tests {
     use super::*;
 
+    // The literals are the doubles meant, exactly (…0.25 is one).
+    #[allow(clippy::excessive_precision)]
     #[test]
     fn numbers_as_javascript_writes_them() {
         for (f, want) in [
@@ -164,6 +244,11 @@ mod tests {
             (f64::MAX, "1.7976931348623157e+308"),
             (0.1, "0.1"),
             (100.0, "100"),
+            // Two shortest decimals as close: the one with the even digit.
+            (1000000000000000.25, "1000000000000000.2"),
+            (1000000000000000.75, "1000000000000000.8"),
+            (9.5, "9.5"),
+            (999999999999999.9, "999999999999999.9"),
         ] {
             let mut s = String::new();
             write_number(&mut s, f);
