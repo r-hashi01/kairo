@@ -147,10 +147,19 @@ func TestReachIsPublishedOnceChecked(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer k.Close()
 			gate := make(chan struct{})
+			out1 := make(chan struct{}, 1) // the step of the call w2 makes runs
+			// Released whatever the test does (a failure, or a mutation
+			// that keeps a step from coming), before the process closes.
+			var releaseOnce, gateOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(s.release) }) }
+			open := func() { gateOnce.Do(func() { close(gate) }) }
+			defer k.Close()
+			defer open()
+			defer release()
 			Action(k, "pay", Real, func(_ *TaskContext, amount json.Number) (string, error) {
 				if amount == "1" {
+					out1 <- struct{}{}
 					<-gate // a call that is out
 				}
 				return "paid " + amount.String(), nil
@@ -200,11 +209,15 @@ func TestReachIsPublishedOnceChecked(t *testing.T) {
 				out, err = Run[string](ctx, k, "w", nil, WithID("w"))
 				res <- err
 			}()
-			<-s.entered
+			select {
+			case <-s.entered:
+			case err := <-res:
+				t.Fatalf("the replay returned before it reached the call: %q, %v", out, err)
+			}
 			if ok, err := k.rt.mayAdvance(ctx, pay); ok || !errors.Is(err, errParentNotReached) {
 				t.Fatalf("before its check: may advance %v, %v", ok, err)
 			}
-			close(s.release)
+			release()
 			err = <-res
 			// The retry the first drive asked for may drive w too, and hold
 			// its drive lease: Run then returns ErrSuspended, and that drive
@@ -240,9 +253,17 @@ func TestReachIsPublishedOnceChecked(t *testing.T) {
 				res <- err
 			}()
 			made := callID("w2", planCall+"pay", "1", 0)
-			waitCondition(t, func() bool { r, _ := s.Get(ctx, made); return r != nil })
-			waitCondition(t, func() bool { ok, _ := k.rt.mayAdvance(ctx, made); return ok })
-			close(gate)
+			select {
+			case <-out1:
+			case err := <-res:
+				t.Fatalf("w2 returned before its call's step ran: %v", err)
+			}
+			// Published once its transaction committed, before its step was
+			// carried out: so while the step runs.
+			if ok, err := k.rt.mayAdvance(ctx, made); !ok {
+				t.Fatalf("a call made, its step running: may advance %v, %v (its reach is not published)", ok, err)
+			}
+			open()
 			<-res
 		})
 	}
