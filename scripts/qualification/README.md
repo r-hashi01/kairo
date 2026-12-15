@@ -437,6 +437,23 @@ python3 scripts/qualification/start-records/check.py                            
 
 go・node（22.6 以降）・wasmtime 入りの python3 が要ります。古いタグの `go.mod` が求める Go のツールチェーンは、手元になければ go が取得します。
 
+## 拒む側は、駆動できる側の進行を妨げない（ADR 0100）
+
+`tla/SdkLeaseNonInterference.tla` は、ある実行の規則を持たない SDK のプロセスが、その実行を拒むときに、規則を持つ別の SDK のプロセスの進行を妨げないことを検査するモデルです。安全に拒めることに加えて、正しく処理できる別のプロセスの進行を妨げないことを、kairo の保証として扱います。
+
+- **状態：** 実行 W は、TypeScript が始めた版のない実行で、止まったプロセスの駆動のリースを持っています。拒む側（Go・Python）と、駆動できる側（TypeScript）が、同じ保存先を掃除します。
+- **規則（`Refusal`）：** 拒む側が、期限の切れた W のリースを見つけたときの扱いです。
+  - `"leave"`：保存先には何も書かない。自分の掃除が W で空回りしないよう、プロセスのメモリに覚える。
+  - `"postpone"`：リースを、所有者なしで 1 期間先へ送る（#224 の最初の実装）。
+- **性質：**
+  - `RefuserNeverHolds`（不変条件）：拒む側は W のリースを持たない。
+  - `DriverFinishes`（進行性。各掃除と時間の経過に弱い公平性）：駆動できる側が W を完了させる。
+
+| 設定 | 規則 | 結果 |
+|---|---|---|
+| `SdkLeaseNonInterference.cfg` | `"leave"` | 7 状態で、どちらの性質も成り立つ |
+| `SdkLeaseNonInterferencePostpone.cfg` | `"postpone"` | `DriverFinishes` の反例：期限切れ → 拒む側の先送り → 期限切れ → … が続き、駆動できる側の掃除が期限切れのリースを見る機会が来ない |
+
 ## 3 つの SDK に共通の検証（`sdk-models.sh`）
 
 ```sh
