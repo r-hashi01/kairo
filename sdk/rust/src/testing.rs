@@ -120,4 +120,41 @@ impl Hooks {
             )
             .await
     }
+
+    /// The attempts dispatched by run run_id of plan, as its recorded events
+    /// give them, applied again through the core from the start (replay
+    /// determinism): (act, attempt), in order.
+    pub fn dispatches(
+        &self,
+        plan: &str,
+        run_id: &str,
+        events: &[Vec<u8>],
+    ) -> Result<Vec<(u32, i32)>, Error> {
+        let p = self
+            .0
+            .plan(plan)
+            .ok_or_else(|| Error::Other(format!("no plan {plan} here")))?;
+        let mut state = Vec::new();
+        let mut out = Vec::new();
+        for e in events {
+            let ev: crate::core::Event = serde_json::from_slice(e)?;
+            let (s, r) = self.0.core().apply(p.plan, run_id, &state, &ev, false)?;
+            if r.ignored {
+                continue;
+            }
+            state = s;
+            out.extend(
+                r.commands
+                    .iter()
+                    .filter(|c| c.kind == "dispatch")
+                    .map(|c| (c.act, c.attempt)),
+            );
+        }
+        Ok(out)
+    }
+
+    /// The activations of a run's state with an attempt out.
+    pub fn dispatched(&self, state: &[u8]) -> Result<Vec<u32>, Error> {
+        Ok(self.0.inspect(state)?.dispatched)
+    }
 }

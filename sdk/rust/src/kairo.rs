@@ -5,7 +5,7 @@
 //! one database.
 
 use crate::canonical::call_id;
-use crate::context::Context;
+use crate::context::{Context, Values};
 use crate::core::Event;
 use crate::corethread::{CoreThread, Source};
 use crate::error::{Error, Internal, StepError, WorkflowError};
@@ -1339,6 +1339,7 @@ impl Inner {
                 None,
                 gen.clone(),
                 String::new(),
+                Default::default(),
             )
             .await;
         if let Err(err) = &res {
@@ -1490,6 +1491,7 @@ impl Inner {
         parent_cancelled: Option<CancelledFn>,
         gen: String,
         parent_gen: String,
+        values: Values,
     ) -> BoxFuture<'static, Result<String, Error>> {
         let me = self.clone();
         Box::pin(async move {
@@ -1502,6 +1504,7 @@ impl Inner {
                 parent_cancelled,
                 gen,
                 parent_gen,
+                values,
             )
             .await
         })
@@ -1518,6 +1521,7 @@ impl Inner {
         parent_cancelled: Option<CancelledFn>,
         gen: String,
         parent_gen: String,
+        values: Values,
     ) -> Result<String, Error> {
         let current = self
             .current_version(&name)
@@ -1651,6 +1655,7 @@ impl Inner {
             cctx.clone(),
             cancelled.clone(),
             None,
+            values,
         );
         let div = ctx.divergence();
         let value = match crate::sync::CatchUnwind(Box::pin(f(ctx, input))).await {
