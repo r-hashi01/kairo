@@ -103,8 +103,8 @@
 | [0096](0096-record-unknown-run-data-while-its-evidence-is-readable.md) | 所属が分からないデータは、保全の根拠を読めるうちに目録へ記録し、一件ずつ中身と参照を確かめてから消す | 承認（2026-12-09） |
 | [0097](0097-sdk-late-work-applies-only-to-its-run-generation.md) | 埋め込み SDK では、同じ実行 ID を使い直しても、旧実行から遅れて届いた処理は新しい実行の状態と借用を変えない | 承認（2026-12-14） |
 | [0098](0098-rust-sdk.md) | Rust の SDK を、既存の 3 つの SDK と同じドメインの契約で足し、同じ kairo.wasm のコアと同じ検証で受け入れる | 承認（2026-12-14） |
-| [0099](0099-a-run-keeps-the-definition-and-input-it-started-with.md) | コードで書くワークフローの実行は、開始時に確定した定義と入力で動かし続け、同じ RunID の再投入や同じ呼び出しへの到達は、残した入力のダイジェストと照合する | 承認（2026-12-15）。決定項 3 の一部は 0100 により置き換え |
-| [0100](0100-a-run-keeps-the-call-id-rule-it-started-with.md) | 呼び出しの ID は入力を 1 回 JSON にしたテキストから求め、実行は開始時の呼び出しの ID の規則で最後まで動く | 承認（2026-12-15） |
-| [0101](0101-call-id-rule-is-recorded-and-unversioned-runs-keep-their-sdks-rule.md) | 呼び出しの ID の規則は版として記録し、版のない実行は駆動する SDK のこれまでの規則で続ける | 提案 |
+| [0099](0099-a-run-keeps-the-definition-and-input-it-started-with.md) | コードで書くワークフローの実行は、開始時に確定した定義と入力で動かし続け、同じ RunID の再投入や同じ呼び出しへの到達は、残した入力のダイジェストと照合する | 承認（2026-12-15）。決定項 3 の一部は 0101 により置き換え |
+| [0100](0100-a-run-keeps-the-call-id-rule-it-started-with.md) | 呼び出しの ID は入力を 1 回 JSON にしたテキストから求め、実行は開始時の呼び出しの ID の規則で最後まで動く | 0101 により置き換え |
+| [0101](0101-call-id-rule-is-recorded-and-unversioned-runs-keep-their-sdks-rule.md) | 呼び出しの ID の規則は版として記録し、版のない実行は駆動する SDK のこれまでの規則で続ける | 承認（2026-12-15） |
 
 0001〜0015 は v0 の実装時に下した判断を後からまとめて起票したもので、2026-10-01 に承認されました。
