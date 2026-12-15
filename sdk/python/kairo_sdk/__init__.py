@@ -8,6 +8,7 @@ API); ``Kairo`` declares actions and workflows written as code.
 """
 
 from .backend import Backend, EmbeddedBackend, HttpBackend
+from .callrule import CALL_ID_RULE_UNKNOWN, CALL_ID_RULE_UNSUPPORTED, CallIdRuleError
 from .client import Client, KairoError
 from .divergence import DivergedError
 from .embedded import EFFECT_WEAKENED, EffectWeakenedError
@@ -121,6 +122,9 @@ __all__ = [
     "RequestMismatchError",
     "RequestRefusedError",
     "RequestUnverifiableError",
+    "CALL_ID_RULE_UNKNOWN",
+    "CALL_ID_RULE_UNSUPPORTED",
+    "CallIdRuleError",
     "ProgressRunKind",
     "RunEvent",
     "RunEventKind",

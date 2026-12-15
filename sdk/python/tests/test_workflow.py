@@ -712,6 +712,54 @@ class WorkflowTest(unittest.TestCase):
 
         asyncio.run(main())
 
+    def test_call_id_rule_over_kairod(self) -> None:
+        """ADR 0100 over kairod: a new run keeps call-id rule version 1 and is
+        driven; a run without a version is not (kairod gives its start record
+        as a value only, not the text to tell its family by: it may be the
+        TypeScript SDK's), and one of an unknown version is not either.
+        Nothing of them is made; they are not failed."""
+
+        async def main() -> None:
+            if await self.backend() is not None:
+                self.skipTest("kairod only")
+            from kairo_sdk.callrule import CALL_ID_RULE_UNKNOWN, CallIdRuleError
+            from kairo_sdk.workflow import PLAN_WORKFLOW
+
+            calls = 0
+            for mode in ("wait", "suspend"):
+                k = Kairo(self.url, worker=self.sock, mode=mode)
+
+                @k.action("rule-echo", effect="unprotected")
+                def echo(value, ctx):
+                    nonlocal calls
+                    calls += 1
+                    return value
+
+                @k.workflow("rule-job")
+                async def job(ctx, value):
+                    return await ctx.call("rule-echo", value)
+
+                await k.start()
+                try:
+                    new = f"python-kairod-rule-new-{mode}"
+                    # Driven: only a start record of version 1 is, over kairod.
+                    self.assertEqual(await k.run("rule-job", "x", id=new), "x")
+                    before = calls
+                    for case, start in (("none", {"workflow": "rule-job", "input": "y"}),
+                                        ("v2", {"workflow": "rule-job", "input": "y", "call_id_rule": 2})):
+                        id = f"python-kairod-rule-{case}-{mode}"
+                        await k.backend.run(PLAN_WORKFLOW, start, run_id=id, vars={"started_at": int(time.time() * 1000)}, workflow="rule-job")
+                        with self.assertRaises(CallIdRuleError) as e:
+                            await asyncio.wait_for(k.run("rule-job", "y", id=id), 30)
+                        self.assertEqual((e.exception.run_id, e.exception.kind), (id, CALL_ID_RULE_UNKNOWN), str(e.exception))
+                        self.assertEqual((await k.backend.get(id))["status"], "running")
+                        self.assertEqual(await k.children(id), [])
+                    self.assertEqual(calls, before)
+                finally:
+                    await k.close()
+
+        asyncio.run(main())
+
     def test_suspend_over_kairod(self) -> None:
         async def main() -> None:
             if await self.backend() is not None:
