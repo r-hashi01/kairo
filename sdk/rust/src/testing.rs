@@ -18,14 +18,31 @@ pub struct Hooks(pub(crate) Arc<Inner>);
 impl Hooks {
     /// The sweep (runtime.tick): expired leases, due timers, finished trees.
     pub async fn sweep(&self) -> Result<(), Error> {
-        self.0.active.work(self.0.sweep()).await
+        self.0.sweep().await
     }
 
-    /// The runtime's work in progress here, not counting what waits (for a
-    /// run, other work, or an action's handler), and a number that changes
-    /// whenever it does: at rest, what was started has been done.
-    pub fn active(&self) -> (i64, u64) {
-        (self.0.active.count(), self.0.active.epoch())
+    /// Spawns f as one of the runtime's tasks: with the feature
+    /// `qualification`, counted from now, as the runtime's own are (a test's
+    /// task that calls the runtime, whose work the replays wait for).
+    pub fn spawn<F>(&self, f: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.0.active.spawn(f)
+    }
+
+    /// The runtime's tasks ready or running now (feature `qualification`).
+    #[cfg(feature = "qualification")]
+    pub fn active(&self) -> i64 {
+        self.0.active.count()
+    }
+
+    /// Returns once none of the runtime's tasks is ready or running: each
+    /// waits for what only the outside can give (feature `qualification`).
+    #[cfg(feature = "qualification")]
+    pub async fn at_rest(&self) {
+        self.0.active.at_rest().await
     }
 
     /// Fires timer t (as a process that armed it).
@@ -116,17 +133,16 @@ impl Hooks {
         token: i32,
     ) -> Result<String, Error> {
         let h = &self.0;
-        h.active
-            .work(h.drive(
-                &CancelToken::new(),
-                id,
-                gen.to_string(),
-                name,
-                input,
-                parent,
-                token,
-            ))
-            .await
+        h.drive(
+            &CancelToken::new(),
+            id,
+            gen.to_string(),
+            name,
+            input,
+            parent,
+            token,
+        )
+        .await
     }
 
     /// The attempts dispatched by run run_id of plan, as its recorded events

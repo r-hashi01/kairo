@@ -279,16 +279,16 @@ impl Inner {
     {
         self.busy.add();
         let inner = self.clone();
-        tokio::spawn(async move {
+        self.active.spawn(async move {
             let _g = BusyGuard(&inner.busy);
-            inner.active.work(f).await;
+            f.await;
         });
     }
 
     /// Returns once the work started here (steps, timers that fired) is
     /// done, including work that work started.
     pub(crate) async fn idle(&self) {
-        self.active.waiting(self.busy.idle()).await;
+        self.busy.idle().await;
     }
 
     pub(crate) fn plan(&self, name: &str) -> Option<Compiled> {
@@ -412,22 +412,18 @@ impl Inner {
         if ok(&now.status) {
             return Ok(now);
         }
-        self.active
-            .waiting(async {
-                loop {
-                    tokio::select! {
-                        ri = rx.recv() => {
-                            if let Some(ri) = ri {
-                                if ok(&ri.status) {
-                                    return Ok(ri);
-                                }
-                            }
+        loop {
+            tokio::select! {
+                ri = rx.recv() => {
+                    if let Some(ri) = ri {
+                        if ok(&ri.status) {
+                            return Ok(ri);
                         }
-                        _ = stop.cancelled() => return Err(Error::Stopped(String::new())),
                     }
                 }
-            })
-            .await
+                _ = stop.cancelled() => return Err(Error::Stopped(String::new())),
+            }
+        }
     }
 
     /// Tells the waiters of a run that settled; in suspend mode, drives on
@@ -946,7 +942,7 @@ impl Inner {
                 st.renew_stop = Some(stop.clone());
                 let every = Duration::from_millis((self.lease_ms / 3).max(10) as u64);
                 let inner = self.clone();
-                tokio::spawn(async move {
+                self.active.spawn(async move {
                     let mut t =
                         tokio::time::interval_at(tokio::time::Instant::now() + every, every);
                     loop {
@@ -1423,7 +1419,7 @@ impl Inner {
                 if let Some(old) = st.timers.remove(&key) {
                     old.abort();
                 }
-                let h = tokio::spawn(async move {
+                let h = self.active.spawn(async move {
                     tokio::time::sleep(delay).await;
                     let closed = {
                         let mut st = inner.rt();
@@ -1482,11 +1478,7 @@ impl Inner {
             input: c.input.as_ref().map(|i| i.get().to_string()),
         };
         // A panic is the step's definite failure.
-        let res = match self
-            .active
-            .waiting(CatchUnwind(Box::pin(self.serve(&token, &t))))
-            .await
-        {
+        let res = match CatchUnwind(Box::pin(self.serve(&token, &t))).await {
             Ok(r) => r,
             Err(p) => StepResult {
                 err: p,

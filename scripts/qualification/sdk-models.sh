@@ -103,8 +103,10 @@ run_rust() {
 		*) fail "rust: no replay of model $m" ;;
 		esac
 	done
+	# The replays wait on the runtime's task counts: the feature
+	# qualification (off by default, ADR 0041).
 	(cd "$root/sdk/rust" && KAIRO_QUALIFICATION=1 KAIRO_WASM="$wasm" \
-		cargo test --test models -- --exact --nocapture --test-threads=1 "${tests[@]}") >"$log" 2>&1 ||
+		cargo test --features qualification --test models -- --exact --nocapture --test-threads=1 "${tests[@]}") >"$log" 2>&1 ||
 		{ cat "$log" >&2; fail "rust: the replays failed"; }
 	grep -E '^the SDK |^test result' "$log" || true
 	grep -q '^test result: ok\. [1-9]' "$log" || fail "rust: no replay ran"
@@ -114,6 +116,21 @@ run_rust() {
 		# that it replayed.
 		grep -q "^the SDK $m model replayed: " "$log" || fail "rust: the $m replays did not run"
 	done
+	# Without the feature, nothing is replayed: the tests fail, and no line
+	# says that they replayed.
+	local plain=$work/rust-plain.log
+	if (cd "$root/sdk/rust" && KAIRO_QUALIFICATION=1 KAIRO_WASM="$wasm" \
+		cargo test --test models -- --exact --nocapture --test-threads=1 "${tests[@]}") >"$plain" 2>&1; then
+		cat "$plain" >&2
+		fail "rust: without the feature qualification, the replays did not fail"
+	fi
+	if grep -q "^the SDK .* model replayed: " "$plain"; then
+		cat "$plain" >&2
+		fail "rust: without the feature qualification, a replay ran"
+	fi
+	grep -q "needs --features qualification" "$plain" ||
+		{ cat "$plain" >&2; fail "rust: without the feature qualification, the replays failed for another reason"; }
+	echo "rust: without the feature qualification, no replay ran (as required)"
 }
 
 if [ $# -gt 0 ]; then
