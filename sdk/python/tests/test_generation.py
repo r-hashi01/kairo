@@ -25,6 +25,7 @@ from kairo_sdk.backend import EmbeddedBackend
 from kairo_sdk.client import KairoError
 from kairo_sdk.embedded import Embedded
 from kairo_sdk.http import sign
+from kairo_sdk.identity import call_request
 from kairo_sdk.protocol import Result
 from kairo_sdk.store import Changes, LeaseRow, ParentUnavailableError, PostgresStore, SQLiteStore, StaleRunError, TimerRow
 from kairo_sdk.workflow import CALLBACK_GENERATION_PARAM, PLAN_CALL, Kairo, RetryableError
@@ -395,7 +396,8 @@ class GenerationCases:
                 with self.assertRaises(StaleRunError):
                     await rt.cancel_gen(REUSED, old_gen)
                 with self.assertRaises(StaleRunError):
-                    await rt.run(PLAN_CALL + "a", {"in": "earlier"}, run_id=REUSED + "/made-by-earlier", parent=REUSED, parent_gen=old_gen)
+                    await rt.run(PLAN_CALL + "a", {"in": "earlier"}, run_id=REUSED + "/made-by-earlier", parent=REUSED, parent_gen=old_gen,
+                                 request=call_request(PLAN_CALL + "a", '"earlier"'))
                 new_drive.set()
                 await until(lambda: calls == ["new"])
                 call = await self.only_call(k)
@@ -526,12 +528,12 @@ class GenerationCases:
                 self.assertTrue(parent_gen, "the parent made before generations was given one")
                 self.assertEqual((await rt.row("child")).parent_generation, parent_gen)
 
-                current = k._current_gen
+                current = k._parent_generation
 
-                async def earlier(id: str) -> str:
-                    return "0" * 32 if id == "parent" else await current(id)
+                async def earlier(id: str) -> tuple[str, bool]:
+                    return ("0" * 32, False) if id == "parent" else await current(id)
 
-                k._current_gen = earlier  # type: ignore[method-assign]
+                k._parent_generation = earlier  # type: ignore[method-assign]
                 with self.assertRaises(ParentUnavailableError):
                     await k.submit("hold", None, id="child-2", parent="parent")
                 with self.assertRaises(KairoError):
