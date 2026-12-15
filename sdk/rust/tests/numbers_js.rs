@@ -36,6 +36,8 @@ fn neighbours(out: &mut Vec<f64>, x: f64, n: u64) {
     }
 }
 
+// The literals are the doubles meant, exactly (…0.25 is one).
+#[allow(clippy::excessive_precision)]
 fn cases() -> Vec<f64> {
     let mut out = vec![
         5e-324,

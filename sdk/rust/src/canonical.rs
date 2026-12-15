@@ -152,7 +152,7 @@ fn shortest(x: f64) -> (String, i32) {
             } else if rest.len() > 1 {
                 false
             } else {
-                (down.as_bytes()[k - 1] - b'0') % 2 == 0
+                (down.as_bytes()[k - 1] - b'0').is_multiple_of(2)
             }
         }
         // Neither: not possible for a double; keep Rust's.
@@ -225,6 +225,8 @@ fn write_string(out: &mut String, s: &str) {
 mod tests {
     use super::*;
 
+    // The literals are the doubles meant, exactly (…0.25 is one).
+    #[allow(clippy::excessive_precision)]
     #[test]
     fn numbers_as_javascript_writes_them() {
         for (f, want) in [
