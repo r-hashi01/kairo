@@ -909,9 +909,16 @@ func testDrivenWithItsOwnInput(t *testing.T, open Opener) {
 	}
 }
 
+// submissionKey marks the context of the submission a hookStore watches.
+// Other work of the process (a background drive, a wake on a settled run)
+// reads the run too, with contexts of its own, and must not be taken for
+// it: the submission may have read its own run's result before such a
+// read replaces the run (#219's CI).
+type submissionKey struct{}
+
 // hookStore runs then once, once armed: right after the first transaction
 // on id that found a run of it, or (afterRead) right after the read of id
-// that follows that transaction.
+// that follows that transaction; both by the submission (submissionKey).
 type hookStore struct {
 	kairo.Store
 	id        string
@@ -927,7 +934,7 @@ func (s *hookStore) WithRun(ctx context.Context, id string, fn func(*kairo.RunRo
 		found = row != nil
 		return fn(row)
 	})
-	if err == nil && found && id == s.id && s.armed.Load() {
+	if err == nil && found && id == s.id && s.armed.Load() && ctx.Value(submissionKey{}) != nil {
 		if !s.afterRead && s.armed.CompareAndSwap(true, false) {
 			s.then()
 		}
@@ -938,7 +945,7 @@ func (s *hookStore) WithRun(ctx context.Context, id string, fn func(*kairo.RunRo
 
 func (s *hookStore) Get(ctx context.Context, id string) (*kairo.RunRow, error) {
 	row, err := s.Store.Get(ctx, id)
-	if id == s.id && s.afterRead && s.found.Load() && s.armed.CompareAndSwap(true, false) {
+	if id == s.id && s.afterRead && s.found.Load() && ctx.Value(submissionKey{}) != nil && s.armed.CompareAndSwap(true, false) {
 		s.then()
 	}
 	return row, err
@@ -991,7 +998,7 @@ func testResultIsOfTheRunChecked(t *testing.T, open Opener) {
 				}
 			}
 			hooked.armed.Store(true)
-			out, err := kairo.Run[string](ctx, k, "echo", "first", kairo.WithID(id))
+			out, err := kairo.Run[string](context.WithValue(ctx, submissionKey{}, true), k, "echo", "first", kairo.WithID(id))
 			if !errors.Is(err, kairo.ErrResultLost) {
 				t.Fatalf("the submission checked with run 1: %q, %v", out, err)
 			}
