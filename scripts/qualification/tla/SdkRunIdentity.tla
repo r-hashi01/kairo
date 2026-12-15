@@ -8,14 +8,16 @@
      ResubmissionConsistent  a submitter joins only a run of its input, and
                              is not refused one; a drive takes only the
                              result of a call it can tell is of its request;
-     GenerationsApart        a join, a call taken and an outcome applied are
-                             each of one generation, the one they are for;
+     GenerationsApart        a join, a call taken, an outcome applied and a
+                             result returned are each of one generation, the
+                             one they are for;
      ConfirmedResultReused   a run's payment goes out once, and a correct
                              replay is not stopped at it.
 
    The model keeps three things apart. The rules (the constants below) are
    how the implementation decides. What happened is recorded as facts:
-   joins, refusals, reads of a call, payments, outcomes applied. The
+   joins, refusals, reads of a call, payments, outcomes applied, results
+   returned to a submitter. The
    invariants judge the facts against the truth (each run's start request,
    each record's input and digest), never through a rule: a rule that
    decides wrongly is found by the facts it leaves.
@@ -36,6 +38,11 @@
                     information are two operations; in the embedded SDK they
                     are one transaction, a behaviour the model contains.
                     Concurrent sends: one makes the run, the other checks.
+     return         a submitter that made or joined a run gets its result
+                    once the run of W there has finished: what a user of Run
+                    is given. Between its check and its return, the run may
+                    have ended and been removed, and another made (cancel,
+                    remove, submit), in the embedded SDK as through kairod.
      foreign        a run made at P's call id from outside (an explicit
                     parent, ADR 0065), with big2: a call-id collision.
      corrupt        a new-format record of a finished call loses its digest.
@@ -93,13 +100,17 @@
      StopUnverifiable a mismatch or an unverifiable call stops the drive
                       with an error. FALSE: the call is made again.
      CheckGen         a handler's outcome applies to its own call only (ADR
-                      0097). FALSE: to the call in its slot. *)
+                      0097). FALSE: to the call in its slot.
+     CheckReturnGen   a submitter is given the result of the generation it
+                      made or joined (decision 2): another there is an
+                      error. FALSE: the result of whatever run of W is there
+                      (#216's finding). *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS KeepStart, CheckResubmit, Lossless, VersionOnlyJoins, CheckCall,
           KeepDigest, SameGen, SameGenAlways, LostIsUnverifiable,
           LegacyByFormat, LegacyException, StopUnverifiable, CheckGen,
-          RefuseLeavesRun, LegacyStart, ForeignRun, StartInputOnly
+          RefuseLeavesRun, CheckReturnGen, LegacyStart, ForeignRun, StartInputOnly
 
 Inputs == {"big1", "big2", "small"}
 Canon(i) == IF i \in {"big1", "big2"} THEN "big" ELSE i
@@ -130,15 +141,15 @@ VARIABLES
     \* the truth: each run's start request; counters
     startOf, lastGen, nextCg,
     \* the facts: what happened, not what a rule judged
-    joins, refusals, reads, pays, applies,
+    joins, refusals, reads, pays, applies, returns,
     \* for the positive witness: a replay after a restart took a result
     reused,
     op
 
 vars == <<w, calls, approved, handlers, drives, subs, env, startOf, lastGen,
-          nextCg, joins, refusals, reads, pays, applies, reused, op>>
+          nextCg, joins, refusals, reads, pays, applies, returns, reused, op>>
 
-facts == <<joins, refusals, reads, pays, applies>>
+facts == <<joins, refusals, reads, pays, applies, returns>>
 
 Init ==
     /\ w = [gen |-> 1, status |-> "running", ver |-> "v1", in |-> "big1", dg |-> "big1"]
@@ -146,7 +157,7 @@ Init ==
     /\ lastGen = 1
     /\ subs = [s \in Subs |-> [st |-> "ready", seen |-> 0, ver |-> "none", in |-> "none"]]
     /\ handlers = {}
-    /\ joins = {} /\ refusals = {} /\ reads = {} /\ applies = {}
+    /\ joins = {} /\ refusals = {} /\ reads = {} /\ applies = {} /\ returns = {}
     /\ reused = FALSE /\ op = <<"init">>
     /\ IF LegacyStart
        THEN /\ calls = [k \in Slots |-> IF k = "big"
@@ -254,7 +265,7 @@ Reach(g) ==
                \* the record read, before and after the step
                /\ reads' = reads \cup {[read EXCEPT !.changed = calls'[k] # r]}
     /\ op' = <<"reach", g>>
-    /\ UNCHANGED <<approved, subs, env, startOf, lastGen, joins, refusals, applies>>
+    /\ UNCHANGED <<approved, subs, env, startOf, lastGen, joins, refusals, applies, returns>>
 
 WaitP(g) ==
     /\ Live(g) /\ drives[g].pc = "waiting-p"
@@ -283,7 +294,7 @@ Complete(h) ==
                       ELSE calls
           /\ applies' = IF applied THEN applies \cup {[of |-> h.cg, to |-> r.cg]} ELSE applies
     /\ op' = <<"complete", h.cg>>
-    /\ UNCHANGED <<w, approved, drives, subs, env, startOf, lastGen, nextCg, joins, refusals, reads, pays, reused>>
+    /\ UNCHANGED <<w, approved, drives, subs, env, startOf, lastGen, nextCg, joins, refusals, reads, pays, returns, reused>>
 
 \* ---- submitters ----
 
@@ -312,7 +323,7 @@ RunState == <<w, calls, approved, drives, handlers>>
 \* refused (a mismatch, or unverifiable).
 Check(s) ==
     /\ subs[s].st = "submitted"
-    /\ UNCHANGED <<calls, approved, handlers, env, startOf, lastGen, nextCg, reads, pays, applies, reused>>
+    /\ UNCHANGED <<calls, approved, handlers, env, startOf, lastGen, nextCg, reads, pays, applies, returns, reused>>
     /\ LET sb == subs[s]
            fact == [seen |-> sb.seen, checked |-> w.gen, in |-> sb.in, changed |-> FALSE]
        IN IF CheckVerdict(sb) = "match"
@@ -328,6 +339,24 @@ Check(s) ==
                /\ UNCHANGED <<joins, drives>>
                /\ refusals' = refusals \cup {[fact EXCEPT !.changed = RunState' # RunState]}
     /\ op' = <<"check", s>>
+
+\* The submitter that made or joined run `seen` is given a result: once the
+\* run of W there has finished, or (the rule) at once an error if it is
+\* another run. "lost": given no result (the error).
+Return(s) ==
+    /\ subs[s].st \in {"created", "joined"}
+    /\ LET sb == subs[s]
+           same == w.gen = sb.seen
+       IN /\ \/ w.status \in {"done", "cancelled"}
+             \/ CheckReturnGen /\ ~same
+          /\ IF same \/ ~CheckReturnGen
+             THEN /\ subs' = [subs EXCEPT ![s].st = "returned"]
+                  /\ returns' = returns \cup {[of |-> sb.seen, from |-> w.gen, status |-> w.status]}
+             ELSE /\ subs' = [subs EXCEPT ![s].st = "lost"]
+                  /\ UNCHANGED returns
+    /\ op' = <<"return", s>>
+    /\ UNCHANGED <<w, calls, approved, handlers, drives, env, startOf, lastGen, nextCg,
+                   joins, refusals, reads, pays, applies, reused>>
 
 \* ---- the environment ----
 
@@ -374,7 +403,7 @@ Next ==
     \/ \E g \in Gens : Begin(g) \/ Approve(g) \/ Reach(g) \/ WaitP(g) \/ Resume(g)
     \/ \E h \in handlers : Complete(h)
     \/ \E s \in Subs, req \in Reqs : Submit(s, req)
-    \/ \E s \in Subs : Check(s)
+    \/ \E s \in Subs : Check(s) \/ Return(s)
     \/ Foreign \/ (\E k \in Slots : Corrupt(k)) \/ Restart \/ Cancel \/ Remove
 
 Spec == Init /\ [][Next]_vars
@@ -420,11 +449,13 @@ ResubmissionConsistent ==
     /\ \A x \in reads : ~x.took => ~x.changed
 
 \* A join is decided by the generation it joins; a drive takes a call of
-\* its own run; an outcome applies to its own call.
+\* its own run; an outcome applies to its own call; a submitter is given
+\* the result of the run it made or joined.
 GenerationsApart ==
     /\ \A j \in joins : j.checked = j.seen
     /\ \A x \in reads : x.took => x.pgen = x.g
     /\ \A a \in applies : a.of = a.to
+    /\ \A r \in returns : r.from = r.of
 
 \* A run's payment goes out once; a correct replay is not stopped at it.
 ConfirmedResultReused ==

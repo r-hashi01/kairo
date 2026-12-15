@@ -29,10 +29,12 @@ LegacyByFormat ResubmissionConsistent
 LegacyException ConfirmedResultReused
 StopUnverifiable ConfirmedResultReused
 CheckGen GenerationsApart
+CheckReturnGen GenerationsApart
 RULES
 # With the start input only, both generations have it: the join decided by
 # the other generation must be found by itself.
 "$t" breaks $m SdkRunIdentityNoSameGenAlwaysSameInput GenerationsApart "$out/sdk-identity-no-same-gen-always-same-input.json" drop-init
+"$t" breaks $m SdkRunIdentityNoCheckReturnGenSameInput GenerationsApart "$out/sdk-identity-no-check-return-gen-same-input.json" drop-init
 # Made again over a call it did not take: the foreign run's call, changed.
 "$t" breaks $m SdkRunIdentityNoStopUnverifiableForeign ResubmissionConsistent "$out/sdk-identity-no-stop-unverifiable-foreign.json" drop-init
 # Without the foreign run, the input of every record is W's own: the lost
