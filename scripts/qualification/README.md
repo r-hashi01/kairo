@@ -224,6 +224,109 @@ Rust の SDK（`sdk/rust/tests/models.rs`）は、世代と復旧の 2 つのモ
 - **シード 1000 列：** 世代のモデルが 4491 手、復旧のモデルが 5501 手で通りました。
 - **復旧のモデル：** 独立した実装（Rust）で、#192 と #193 の反例をはじめて再生しました。Go と同じ結果になりました。
 
+## 実行の同一性のドメインモデル（ADR 0097・0099）
+
+`tla/SdkRunIdentity.tla` は、実行の同一性を 3 つに分けて識別するモデルです。
+
+| 識別するもの | 手段 |
+|---|---|
+| どの実行か | RunID と世代（ADR 0097） |
+| どの呼び出しか | 呼び出しの ID（ADR 0049。規則は変えない） |
+| 同じ依頼か | 数の情報を失わない正規形のダイジェスト（ADR 0099 の決定項 6） |
+
+ADR 0099 の決定項 4 の 4 つの不変条件を、1 つのモデルで同時に検査します。
+
+```sh
+scripts/qualification/tlc-sdk-identity.sh   # 検査し、21 本の軌跡を sdk/testdata/models/identity/ に書く
+```
+
+### 状態
+
+- **ワークフロー W：** 版 v1 では、入力が大きいとき（big）に人の承認を待ちます。版 v2 と小さい入力（small）では待ちません。その後、入力で支払い P（実の作用）を呼び、P の結果で完了します。
+- **呼び出しの ID の衝突：** 9007199254740992（big1）と 9007199254740993（big2）は、呼び出しの ID の正規形では区別できず、同じ枠 "big" になります。ダイジェストは両者を区別します。モデルでは、入力のダイジェストを入力そのもので表します。
+- **始まり：** W の実行 1（v1、big1）が動いています。
+- **環境の操作：**
+
+| 操作 | 内容 |
+|---|---|
+| `submit`・`check` | 2 つの投入者が、`Reqs` のどれかの依頼で、W の ID を 1 回ずつ投入する。kairod を通すと、投入（既存の世代を知るか、実行を作る）と開始時の情報の照合は別の操作になる。埋め込み SDK では 1 つのトランザクションで、その振る舞いはモデルに含まれる。同時に投入すると、一方が実行を作り、他方が照合する |
+| `foreign` | P の呼び出しの ID に、外から big2 で実行を作る（親の明示。ADR 0065）。呼び出しの ID の衝突 |
+| `corrupt` | 新しい形式の、終わった呼び出しの記録が、ダイジェストを失う |
+| `restart` | プロセスが再起動する。駆動は失われ、ハンドラーの作用は続く。終わった呼び出しの入力は読めない（kairod の終了マーカーは入力を持たない。ADR 0080） |
+| `return` | 実行を作った、または合流した投入者が、W の実行が終わった後に結果を受け取る。`Run` の利用者が受け取るもの |
+| `cancel`・`remove` | 実行 1 が終わり、木が消される。その後、投入者が実行 2 を作れる。kairod を通した照合の途中で世代が入れ替わり、実行 1 の木のハンドラーが遅れて戻る。照合（合流）と結果の返却の間でも世代が入れ替わる。これは埋め込み SDK でも起きる |
+
+- **旧い形式からの始まり（`LegacyStart`）：** 実行 1 はダイジェストの前に始まり、P は旧い形式の記録（ダイジェストも入力もない）で終わっています。その後、更新して再起動し、リプレイが P に到達します。
+
+### 決定規則・観測した事実・不変条件
+
+モデルは、次の 3 つを分けています。決定規則を誤らせても、不変条件が事実から独立に違反を見つけられるようにするためです。
+
+| 層 | 中身 |
+|---|---|
+| 決定規則 | 実装がどう判断するか（下の定数） |
+| 観測した事実 | 実際に何が起きたか。合流（`joins`：投入で見た世代、照合した世代、入力）、拒否（`refusals`：同じく、と、実行に属する状態（行、呼び出しと結果、承認、駆動、動いているハンドラー）が操作の前後で変わったか）、呼び出しの記録の読み（`reads`：読んだ駆動の入力、記録の形式・ダイジェスト・読める入力・作られた入力、取ったか、その記録が操作の前後で変わったか）、支払い（`pays`：版、入力、承認の後か）、結果の適用（`applies`：どの呼び出しの結果を、どの呼び出しに）、結果の返却（`returns`：投入者が作った・合流した世代と、結果を返した実行の世代） |
+| 不変条件 | 事実を、真実（各実行の開始時の依頼、各記録が作られた入力）に照らして判定する。決定規則（`Verdict` など）は参照しない |
+
+### 不変条件
+
+| 不変条件 | 内容 |
+|---|---|
+| `StartInfoKept` | 開始時の情報の不変性。実行の支払いは、開始時の版と入力で出て、開始時の版と入力が承認を要するなら、承認の後にだけ出る |
+| `ResubmissionConsistent` | 再投入の整合性。合流は、開始時の入力が同じ実行にだけ起こる。同じ世代で入力も同じ投入は拒まれない。拒否は、実行に属する状態を何も変えない。駆動が取らなかった記録は、変わらない。駆動が取る記録は、新しい形式でダイジェストが壊れておらず駆動の入力と同じものか、旧い形式と確認できた記録（読める入力があれば、それが同じもの）だけ |
+| `GenerationsApart` | 世代の分離。合流は、投入で見た世代と照合した世代が同じときだけ起こる。駆動は、自分の実行の呼び出しだけを取る。結果は、それを生んだ呼び出しにだけ適用される。投入者に返る結果は、その投入者が作った、または合流した世代のものだけ |
+| `ConfirmedResultReused` | 確定結果の再利用。実行の支払いは 1 回だけ出る。自分の実行の呼び出しで、自分の入力で作られ、ダイジェストで確かめられる（または旧い形式と確認できた）記録で、駆動は止まらない |
+
+### 規則と反例
+
+規則は、決めたとおりのとき TRUE です。1 つだけ FALSE にすると、旧い規則か、退けた案か、誤った実装に戻ります。環境の 2 つの切り替え（`ForeignRun`：外からの実行を含める、`StartInputOnly`：投入者は実行 1 の開始時の入力だけを送る）は、反例が「違う入力」に頼れないようにするためのものです。
+
+| 設定 | 戻す規則 | 結果 |
+|---|---|---|
+| `SdkRunIdentity.cfg` | なし | `TypeOK`・`RunIdentity`（4 つすべて）が 1,768,209 状態で成り立つ |
+| `SdkRunIdentityLegacy.cfg` | なし（旧い形式からの始まり） | 同じく 86,819 状態で成り立つ |
+| `SdkRunIdentityNoKeepStart.cfg` | 再投入が、自分の依頼で実行を駆動する（#211 で見つかった、4 SDK に共通の不具合） | 4 手で `StartInfoKept` を破る。版だけ違う再投入（v2）が合流し、承認を待たずに支払う |
+| `SdkRunIdentityNoCheckResubmit.cfg` | 再投入を照合しない | 2 手で `ResubmissionConsistent` を破る。big2 の再投入が big1 の実行に合流する |
+| `SdkRunIdentityNoLossless.cfg` | 呼び出しの ID の正規形で比べる | 2 手で `ResubmissionConsistent` を破る。big2 が big1 と一致したことになる |
+| `SdkRunIdentityNoVersionOnlyJoins.cfg` | 版も比べる | 2 手で `ResubmissionConsistent` を破る。版だけ違う同じ入力の再投入が拒まれる |
+| `SdkRunIdentityNoRefuseLeavesRun.cfg` | 再投入を拒むときに、見つけた実行を取り消す（#214 の再レビューで注入した故障） | 2 手で `ResubmissionConsistent` を破る。big2 の再投入が拒まれ、同時に big1 の実行が取り消される |
+| `SdkRunIdentityNoCheckCall.cfg` | 既存の呼び出しを、ID だけで取る | 4 手で `ResubmissionConsistent` を破る。外から big2 で作られた P を、big1 の実行が取る |
+| `SdkRunIdentityNoKeepDigest.cfg` | 未完了の実行の入力だけで照合する（#213 で退けた案） | 8 手で `ConfirmedResultReused` を破る。支払いの後に再起動すると、リプレイが終わった P を照合できずに止まる |
+| `SdkRunIdentityNoSameGen.cfg` | kairod を通した照合で、世代を確かめない | 5 手で `GenerationsApart` を破る。投入が世代 1 を見た後、世代 2 の情報との照合で合流する |
+| `SdkRunIdentityNoSameGenAlways.cfg` | 世代は、入力が違うときだけ確かめる | 5 手で `GenerationsApart` を破る |
+| `SdkRunIdentityNoSameGenAlwaysSameInput.cfg` | 同上（投入者は開始時の入力だけ） | 5 手で `GenerationsApart` を破る。世代 1 と世代 2 がどちらも big1 で、世代 2 の情報で世代 1 への合流を認める（#214 のレビューの P1-1） |
+| `SdkRunIdentityNoLostIsUnverifiable.cfg` | 新しい形式でダイジェストが失われた記録を、矛盾がないとして取る | 6 手で `ResubmissionConsistent` を破る |
+| `SdkRunIdentityNoLostIsUnverifiableOwn.cfg` | 同上（外からの実行なし） | 9 手で `ResubmissionConsistent` を破る。自分の P のダイジェストが壊れ、再起動の後のリプレイが、入力は同じでも照合できない記録を取る（#214 のレビューの P1-2） |
+| `SdkRunIdentityNoLegacyByFormat.cfg` | ダイジェストがなければ、形式によらず旧い記録の例外を当てる | 6 手で `ResubmissionConsistent` を破る |
+| `SdkRunIdentityNoLegacyException.cfg` | 旧い形式の記録を照合不能とする | 3 手で `ConfirmedResultReused` を破る。更新の後のリプレイが、旧い形式の P で止まる |
+| `SdkRunIdentityNoStopUnverifiable.cfg` | 不一致や照合不能のとき、呼び出しを作り直す | 9 手で `ConfirmedResultReused` を破る。P のダイジェストが壊れた後、再起動したリプレイが支払いをもう一度出す |
+| `SdkRunIdentityNoStopUnverifiableForeign.cfg` | 同上（再投入の整合性で判定） | 4 手で `ResubmissionConsistent` を破る。外から big2 で作られた P を、big1 の駆動が取らずに作り直し、外の実行の呼び出しを書き換える |
+| `SdkRunIdentityNoCheckGen.cfg` | ハンドラーの結果を、枠の呼び出しに適用する（ADR 0097 の前の規則） | 7 手で `GenerationsApart` を破る。実行 1 の木のハンドラーが、削除と実行 2 の作成の後に戻り、実行 2 の P を完了させる |
+| `SdkRunIdentityNoCheckReturnGen.cfg` | 投入者に、そこにある W の実行の結果を返す（世代を確かめない。#216 のレビューの P1-1） | 10 手で `GenerationsApart` を破る。s2 が世代 1 に合流した後、世代 1 が取り消されて消え、s3 が作った世代 2 が完了し、s2 に世代 2 の結果が返る |
+| `SdkRunIdentityNoCheckReturnGenSameInput.cfg` | 同上（投入者は開始時の入力だけ） | 10 手で `GenerationsApart` を破る。世代 2 も big1（版 v2）で、入力が同じでも別の実行の結果が返る |
+| `SdkRunIdentityCompletes.cfg` | なし | 正の確認の軌跡（`sdk-identity-completes.json`）。承認、支払い、再起動の後、リプレイが終わった P の結果を使って完了する |
+| `SdkRunIdentityCompletesLegacy.cfg` | なし（旧い形式からの始まり） | 正の確認の軌跡（`sdk-identity-completes-legacy.json`）。更新の後、リプレイが旧い形式の P の結果を使って完了する |
+
+- **不変条件の検出力：** 古い不変条件を、同じ事実の上に置いて流すと、次の変異は違反なしで検査を終えます。今の不変条件は、どれも反例を出します。
+  - 4ae94e3 の不変条件（合流は入力だけ、取った記録は作られた入力だけで判定）：`NoSameGenAlwaysSameInput`・`NoLostIsUnverifiableOwn`・`NoVersionOnlyJoins`
+  - ebf6160 の不変条件（拒否と取らなかった読みの前後を比べない）：`NoRefuseLeavesRun`（すべての不変条件で）、`NoStopUnverifiableForeign`（`ResubmissionConsistent` で。前は、自分の呼び出しを作り直したときの 2 回目の支払いでしか見つからなかった）
+  - a0b45bb の不変条件（結果の返却を事実にしない）：`NoCheckReturnGen`。返却の条件だけを外した `RunIdentity` では、1,493,425 状態で違反なしに終わる
+
+### 範囲
+
+- 再生は、Go の SDK（埋め込み）だけがつないでいます（`sdk/go/identity_model_test.go`）。TypeScript と Python は、各 SDK の段階 3 で足します。
+- 埋め込み SDK は、終わった呼び出しの入力を木を消すまで持ち、投入と照合は 1 つのトランザクションです。そのため、`NoKeepDigest`・`NoSameGen`・`NoSameGenAlways`（2 本）と、旧い形式の記録の 2 本（`NoLegacyException`・`CompletesLegacy`）は、kairod に接続する形の軌跡です。
+  - 世代の入れ替わりのすべてが kairod に固有なのではありません。照合（合流）と結果の返却の間の入れ替わり（`NoCheckReturnGen` の 2 本）は、埋め込み SDK でも起きます。投入と照合が 1 つのトランザクションでも、結果の取得と返却はその後に行うためです。埋め込み SDK の再生でも、この 2 本の契約を検証します。
+  - Go の再生では、これらも埋め込みでの写し（再起動で入力を失わない、投入と照合を `submit` で 1 度に行う、旧い形式の記録は入力を持つ）で流し、4 つの不変条件が成り立つことを確かめます。破られる契約（終了マーカーだけが残る記録、送信と読み出しの間の世代の確認）の検証は、kairod に接続する形（段階 4）で行います。
+  - `NoKeepStart` の最後の操作（`reach 1`）は、決めた規則では有効になりません。実行は、開始時の入力が求める承認を待ちます。
+- モデルは、同じ ID の実行を 2 つまでに、投入者を 2 つに、環境の操作をそれぞれ 1 回に限っています。
+- **事実のうち、変異で確かめていないもの：** 駆動が自分の実行の呼び出しだけを取ること（`GenerationsApart` の 2 つ目）は、どの変異でも破れません。木の削除が呼び出しを一緒に消すので、モデルの中では起こりません。防御として残しています。
+- **進行性は検査しない：** 照合できないときに、止まらずに待ち続ける規則は見つけられません。進行性のモデル検査は、別の検証課題として扱います。
+- **SDK の性質テストにつなぐとき：** 「拒否が実行を変えない」は、モデルでは実行に属する状態全体を操作の前後で比べています。SDK では、これに借用・timer・子の追加と削除も含め、対象の操作のトランザクションの境界で比べます。独立して動くほかの処理による正当な変更と、区別するためです。
+  - **拒否の範囲：** モデルの W には親がありません。SDK では、外から親を付けた再投入（ADR 0065）で、親の所属が違うために拒む場合も、同じく何も変えません。世代の採用（ADR 0097）も含みます。
+  - **未確定のトランザクション：** モデルは、1 つの操作を 1 つの不可分な遷移として扱います。SDK では、確定していないトランザクションの中の状態が、ほかの駆動の判断に影響しないことを確かめます。たとえば、親のリプレイによる到達の印（ADR 0062）は、コミットが成功した後にだけ、ほかの駆動から見えるようにします。
+  - **読み取り専用の評価（Replay）：** 読み出しの途中で同じ ID の実行が作り直されても、根の世代を固定し、呼び出しの親の世代まで照合します。違う世代の記録を組み合わせて結果を作りません。
+
 ## 3 つの SDK に共通の検証（`sdk-models.sh`）
 
 ```sh
@@ -232,15 +335,57 @@ scripts/qualification/sdk-models.sh go ts      # 一部の SDK だけ
 KAIRO_SDK_PG_DSN=... KAIRO_SDK_PG_MODULE=... KAIRO_PYTHON=... scripts/qualification/sdk-models.sh
 ```
 
-- **TLC：** 各モデル（`SdkRecovery`、`SdkGeneration`）を 1 回だけ検査し、軌跡を一時的な場所に書きます。検証は、リポジトリの中を何も書き換えません。
+- **TLC：** 各モデル（`SdkRecovery`、`SdkGeneration`、`SdkRunIdentity`）を 1 回だけ検査し、軌跡を一時的な場所に書きます。検証は、リポジトリの中を何も書き換えません。
 - **軌跡の照合：** 一時的な場所の軌跡と、`sdk/testdata/models/` に置いた軌跡が違えば失敗します。
-- **軌跡の書き直し：** 検証とは別の操作です。モデルを変えたら、`tlc-sdk-recovery.sh` と `tlc-sdk-generation.sh` を引数なしで流して `sdk/testdata/models/` に書き直し、コミットします。
+- **軌跡の書き直し：** 検証とは別の操作です。モデルを変えたら、`tlc-sdk-recovery.sh`・`tlc-sdk-generation.sh`・`tlc-sdk-identity.sh` を引数なしで流して `sdk/testdata/models/` に書き直し、コミットします。
 - **再生が実行されなければ失敗：** 名前を挙げた（または既定のすべての）SDK が、再生を 1 つも実行しなければ失敗します。テストがすべて飛ばされた場合も、対象のテストが 0 件だった場合も同じです。`KAIRO_SDK_PG_DSN` を付けたときは、TypeScript と Python の PostgreSQL での再生も実行されなければ失敗します。
 - **各 SDK の再生：** 各 SDK が、自分の受け持つモデルの軌跡を再生します。
-  - Go は、復旧と世代の 2 つのモデルを受け持ちます。
+  - Go は、復旧・世代・実行の同一性の 3 つのモデルを受け持ちます。
   - TypeScript と Python は、世代のモデルを受け持ちます。
 - **SDK の足し方：** `run_<sdk>` の関数と、受け持つモデルの一覧を 1 つずつ足すだけです。Rust の SDK（ADR 0098）は、この形で足しました（`run_rust`。復旧と世代の 2 つのモデルを受け持ちます）。
 - **軌跡の置き場所：** 軌跡は言語に依らないので、`sdk/testdata/models/` に置きます。呼び出しの ID の正解（`sdk/testdata/callids.jsonl`）と同じ扱いです。
+
+## 入力の照合用ダイジェストを 4 つの SDK でそろえる（`sdk-digests.sh`、ADR 0099）
+
+入力の正規形と照合用ダイジェスト（ADR 0099 の決定項 3・6）が、Go・TypeScript・Python・Rust の SDK で一致することを確かめます。
+
+```sh
+scripts/qualification/sdk-digests.sh                 # 既定：シード 1、5000 件、4 つの SDK
+scripts/qualification/sdk-digests.sh go rust         # 一部の SDK だけ
+KAIRO_DIGEST_SEED=7 KAIRO_DIGEST_COUNT=20000 scripts/qualification/sdk-digests.sh
+```
+
+- **確かめること：**
+  - 同じ JSON テキストと依頼に対して、各 SDK が返す正規形とダイジェスト、または拒むときの誤りの種類が、すべての SDK で一致する。
+  - 答えが値から決まる例では、各 SDK の答えがその答えと一致する。
+- **例の作り方：** `sdk-digests-cases.py` が、固定のシードから例を作ります。
+  - JSON の値を作り、いろいろな書き方で書きます。書き方は、空白、キーの順、文字のエスケープ、数の小数点と指数の位置（末尾の 0、指数への移し替え）を変えます。2^53 を超える整数、±10^15 の境界の指数も含めます。
+  - 一部の例は、わざと壊します。
+    - 重複キー、対になっていないサロゲートのエスケープ、範囲外の指数：誤りの種類も決まるので、答えと照合します。
+    - でたらめな編集（文字を消す・足す・置き換える、途中で切る）：JSON かどうかも決まらないので、すべての SDK の答えが同じであることだけを確かめます。
+  - 依頼（kind・name・destination）も乱数で作ります。kind は `workflow`・`action`・`wait` とそれ以外の文字列、name と destination には NUL・引用符・BMP 外の文字を含めます。destination は `null` か文字列（空文字列を含む）です。
+  - 一部の依頼には、サロゲート（単独のもの、対になったもの）と U+FFFD を混ぜます。サロゲートを含む項目は、JSON の文字列の代わりに `utf16`（UTF-16 の単位の列）で渡します。Go の JSON の読み込みは単独のサロゲートを U+FFFD に変え、Rust の serde_json は読み込みを拒むためです。対になっていないサロゲートを含む依頼の答えは、入力によらず `error request_not_unicode` です。Rust の driver は、`String::from_utf16` が失敗したことをこの答えとして書きます（`&str` は、こうした値を持てないため）。
+- **件数とシード：** `KAIRO_DIGEST_COUNT`（既定 5000）と `KAIRO_DIGEST_SEED`（既定 1）で変えます。Python は `KAIRO_PYTHON`（既定 `python3`）で選びます。
+- **各 SDK の答え：** 各 SDK のテストの中にある driver（環境変数 `KAIRO_DIGEST_CASES` と `KAIRO_DIGEST_OUT` があるときだけ動く）が、1 例 1 行で書きます。答えは `ok <ダイジェスト> <正規形>` か `error <誤りの種類>` です。名前を挙げた SDK の driver が動かなかったとき、答えの行数が例の数と違うときは失敗します。
+- **SDK の足し方：** `run_<sdk>` の関数と、`sdks` の名前を 1 つずつ足します。
+
+### 正解データ（`sdk/testdata/digests.jsonl`）
+
+各 SDK の単体テストは、言語共通の正解データ `sdk/testdata/digests.jsonl` の全行を読み、正規形・ダイジェスト・誤りの種類を照合します。行の形は次の 3 つです。
+
+```json
+{"kind":"workflow","name":"order","destination":null,"input":"{\"b\":1,\"a\":2}","canonical":"{\"a\":2,\"b\":1}","digest":"…"}
+{"input":"{\"a\":1,\"a\":2}","error":"duplicate_key"}
+{"kind":"workflow","name":"order","destination":null,"utf16":{"name":[55296]},"input":"1","error":"request_not_unicode"}
+```
+
+- `input` は、JSON のテキストを文字列として持ちます。
+- 依頼の項目は、`utf16` に UTF-16 の単位の列で書くこともできます（例：`"utf16":{"name":[55296]}`）。対になっていないサロゲートは、この形でしか書けません。
+- 入力の誤りの種類は `invalid_json`・`duplicate_key`・`lone_surrogate`・`exponent_out_of_range` の 4 つです。依頼（kind・name・destination）が Unicode のテキストでなければ、`request_not_unicode` です。どれも、すべての SDK で同じ名前です。kind のない行は入力だけを検査し、kind のある行は依頼も含めて検査します。依頼は入力より先に検査します。
+- ダイジェストは、JSON の配列のテキスト `[<kind>,<name>,<destination>,<正規形>]` の SHA-256 で、小文字 16 進の 64 文字です。
+  - kind・name・destination は、`JSON.stringify` と同じ書き方の文字列にします。destination は、宛先がなければ `null` です。
+  - 区切りの空白は入れません。
+  - 呼び出しの ID（`sdk/testdata/callids.jsonl`）とは別のものです。
 
 ## 複数 process の qualification
 

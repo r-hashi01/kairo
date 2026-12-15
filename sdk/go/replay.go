@@ -23,6 +23,9 @@ const (
 )
 
 // ReplayCall describes one call reached while replaying saved records.
+// Status is the record's, or why the replay stopped at it: "missing",
+// "trimmed", or (ADR 0099) "mismatch" (it was made for another request)
+// and "unverifiable" (its request cannot be checked).
 type ReplayCall struct {
 	RunID  string          `json:"run_id"`
 	Kind   string          `json:"kind"` // "call", "wait", or "workflow"
@@ -46,21 +49,33 @@ type ReplayResult struct {
 
 // ReplayBoundaryError reports the call where saved records stopped being
 // sufficient to continue the diagnostic evaluation.
+// Cause, if set, is why: ErrRequestMismatch or ErrRequestUnverifiable.
 type ReplayBoundaryError struct {
-	Call ReplayCall
+	Call  ReplayCall
+	Cause error
 }
 
 func (e *ReplayBoundaryError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("record-only replay stopped at %s (%s: %s): %v", e.Call.RunID, e.Call.Kind, e.Call.Status, e.Cause)
+	}
 	return fmt.Sprintf("record-only replay stopped at %s (%s: %s)", e.Call.RunID, e.Call.Kind, e.Call.Status)
 }
+
+func (e *ReplayBoundaryError) Unwrap() error { return e.Cause }
 
 type replayDrive struct {
 	k    *Kairo
 	root string
+	// rootGen is the generation of the run of root read first: the
+	// records used are of that run only, not of one of the id made since
+	// (ADR 0097, 0099).
+	rootGen string
 
 	mu       sync.Mutex
 	calls    []ReplayCall
 	boundary *ReplayCall
+	cause    error // why it stopped at boundary, if refused (ADR 0099)
 	fatal    error
 }
 
@@ -87,7 +102,7 @@ func (k *Kairo) Replay(ctx context.Context, id string) (ReplayResult, error) {
 		return ReplayResult{}, notHere(name, version)
 	}
 
-	drive := &replayDrive{k: k, root: id}
+	drive := &replayDrive{k: k, root: id, rootGen: ri.generation}
 	c := &Context{Context: ctx, k: k, id: id, replay: drive, seen: map[string]int{}, cancelled: func() bool { return false }}
 	value, localErr := callWorkflow(fn, c, in)
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -97,6 +112,7 @@ func (k *Kairo) Replay(ctx context.Context, id string) (ReplayResult, error) {
 	drive.mu.Lock()
 	calls := append([]ReplayCall(nil), drive.calls...)
 	boundary := cloneReplayCall(drive.boundary)
+	cause := drive.cause
 	fatal := drive.fatal
 	drive.mu.Unlock()
 	if fatal != nil {
@@ -106,7 +122,7 @@ func (k *Kairo) Replay(ctx context.Context, id string) (ReplayResult, error) {
 	if boundary != nil {
 		result.Outcome = ReplayBoundary
 		result.Boundary = boundary
-		result.Err = &ReplayBoundaryError{Call: *boundary}
+		result.Err = &ReplayBoundaryError{Call: *boundary, Cause: cause}
 		return result, nil
 	}
 	if localErr != nil {
@@ -144,42 +160,53 @@ func replayCallKind(plan string) (kind, name string) {
 	return "call", plan
 }
 
-func (d *replayDrive) call(ctx context.Context, id, kind, name string, in any) (json.RawMessage, error) {
+// call reaches the record of call id, made for request q with input (its
+// JSON text). A record made for another request, or that cannot be
+// checked, is not used: the evaluation stops at it (ADR 0099). Nothing is
+// written.
+func (d *replayDrive) call(ctx context.Context, id, kind, name string, q *request, input json.RawMessage) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	d.mu.Lock()
 	boundary := cloneReplayCall(d.boundary)
+	cause := d.cause
 	d.mu.Unlock()
 	if boundary != nil {
-		return nil, &ReplayBoundaryError{Call: *boundary}
+		return nil, &ReplayBoundaryError{Call: *boundary, Cause: cause}
 	}
-	input, err := json.Marshal(in)
+	row, err := d.k.rt.store.Get(ctx, id)
 	if err != nil {
-		return nil, err
-	}
-	ri, err := d.k.runs.get(ctx, id)
-	if err != nil {
-		if errors.Is(err, ErrUnknownRun) {
-			return nil, d.stop(ReplayCall{RunID: id, Kind: kind, Name: name, Status: "missing", Input: input})
-		}
 		d.setFatal(err)
 		return nil, err
 	}
+	if row == nil {
+		return nil, d.stop(ReplayCall{RunID: id, Kind: kind, Name: name, Status: "missing", Input: input}, nil)
+	}
+	ri := info(row)
 	call := ReplayCall{RunID: id, Kind: kind, Name: name, Status: ri.Status, Input: input, Output: ri.Output, Error: ri.Error}
-	if ri.Parent != d.root {
+	if ri.Parent != d.root || row.ParentGeneration != d.rootGen {
+		// Not a record of the run replayed: of another parent, or made
+		// under another run of its id (one made again since it was read).
 		call.Status = "missing"
 		call.Output = nil
 		call.Error = ""
-		return nil, d.stop(call)
+		return nil, d.stop(call, nil)
+	}
+	if err := verifyRequest(id, row, q); err != nil {
+		call.Status, call.Output, call.Error = "mismatch", nil, err.Error()
+		if errors.Is(err, ErrRequestUnverifiable) {
+			call.Status = "unverifiable"
+		}
+		return nil, d.stop(call, err)
 	}
 	if ri.trimmed {
 		call.Status = "trimmed"
 		call.Output = nil
-		return nil, d.stop(call)
+		return nil, d.stop(call, nil)
 	}
 	if !ri.Finished() {
-		return nil, d.stop(call)
+		return nil, d.stop(call, nil)
 	}
 	d.append(call)
 	if kind == "workflow" {
@@ -197,15 +224,16 @@ func (d *replayDrive) append(call ReplayCall) {
 	d.mu.Unlock()
 }
 
-func (d *replayDrive) stop(call ReplayCall) error {
+func (d *replayDrive) stop(call ReplayCall, cause error) error {
 	d.mu.Lock()
 	d.calls = append(d.calls, call)
 	if d.boundary == nil {
 		copy := call
 		d.boundary = &copy
+		d.cause = cause
 	}
 	d.mu.Unlock()
-	return &ReplayBoundaryError{Call: call}
+	return &ReplayBoundaryError{Call: call, Cause: cause}
 }
 
 func (d *replayDrive) setFatal(err error) {

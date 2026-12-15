@@ -1004,10 +1004,10 @@ func Run[O any](ctx context.Context, k *Kairo, name string, in any, opts ...RunO
 		}
 	} else {
 		k.driveBackground(id, gen, name, raw, parent, token)
-		res, err = k.await(ctx, id)
+		res, err = k.runResult(ctx, id, gen)
 	}
 	if err != nil {
-		return out, err
+		return out, lostRun(id, err)
 	}
 	if len(res) > 0 && string(res) != "null" {
 		err = json.Unmarshal(res, &out)
@@ -1049,8 +1049,38 @@ func Await[O any](ctx context.Context, k *Kairo, id string) (O, error) {
 }
 
 func (k *Kairo) await(ctx context.Context, id string) (json.RawMessage, error) {
+	return k.awaitGen(ctx, id, "")
+}
+
+// runResult is what Run gives in wait mode, of the run its start made or
+// checked the request with (gen): its result, not that of a run of the id
+// made after it (ADR 0097, 0099).
+func (k *Kairo) runResult(ctx context.Context, id, gen string) (json.RawMessage, error) {
+	res, err := k.awaitGen(ctx, id, gen)
+	return res, lostRun(id, err)
+}
+
+// lostRun is err, unless it says that the run a request made or was
+// checked with (the run Run went on with) is no longer the run of its id:
+// it finished, and its tree was removed. Its result is then lost: no other
+// run's is returned for it (ADR 0099).
+func lostRun(id string, err error) error {
+	if errors.Is(err, errStaleRun) {
+		return fmt.Errorf("workflow %s: %w", id, ErrResultLost)
+	}
+	return err
+}
+
+// awaitGen is await of the run of id of generation gen (embedded; "": the
+// run of id now).
+func (k *Kairo) awaitGen(ctx context.Context, id, gen string) (json.RawMessage, error) {
+	get, waitDone := k.runs.get, k.runs.waitDone
+	if gen != "" && k.remote == nil {
+		get = func(ctx context.Context, id string) (RunInfo, error) { return k.rt.getGen(ctx, id, gen) }
+		waitDone = func(ctx context.Context, id string) (RunInfo, error) { return k.rt.waitDoneGen(ctx, id, gen) }
+	}
 	if k.mode == Suspend {
-		ri, err := k.runs.get(ctx, id)
+		ri, err := get(ctx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -1063,7 +1093,7 @@ func (k *Kairo) await(ctx context.Context, id string) (json.RawMessage, error) {
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(k.bgCtx, cancel)()
-	ri, err := k.runs.waitDone(wctx, id)
+	ri, err := waitDone(wctx, id)
 	if err != nil {
 		if wctx.Err() != nil {
 			return nil, fmt.Errorf("workflow %s: %w", id, ErrStopped)
@@ -1075,6 +1105,9 @@ func (k *Kairo) await(ctx context.Context, id string) (json.RawMessage, error) {
 
 // start makes workflow name's run (or finds it). A new one is leased to
 // this process to drive in the same transaction: token (0: it existed).
+// One found is checked with this request first, in the transaction that
+// finds it (ADR 0099): refused, nothing of it changes. Embedded, a run is
+// driven with its own input, not raw (runAs reads it from its row).
 func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption) (id string, token int32, raw json.RawMessage, parent, gen string, err error) {
 	o := runOpts{}
 	for _, f := range opts {
@@ -1088,6 +1121,15 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 	if raw, err = json.Marshal(in); err != nil {
 		return "", 0, nil, "", "", err
 	}
+	// The request a run of the id was started for is checked with this one
+	// (ADR 0099): with the JSON text the run's input keeps, not the call
+	// ids' rounded form. An input with no canonical form is not submitted.
+	var q *request
+	if k.remote == nil {
+		if q, err = newRequest(requestWorkflow, name, nil, raw); err != nil {
+			return "", 0, nil, "", "", err
+		}
+	}
 	var meta json.RawMessage
 	if o.meta != nil {
 		if meta, err = json.Marshal(o.meta); err != nil {
@@ -1099,12 +1141,22 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 	}
 	workflowIn := workflowInput(name, version, raw)
 	var parentGen string
+	needParentGen := false
 	if o.parent != "" {
 		workflowIn["external_parent"] = true
 		// Made under the parent run of now (ADR 0097): its generation also
 		// goes on the drive lease the parent gets when this one settles.
-		if parentGen, err = k.currentGen(ctx, o.parent); err != nil {
-			return "", 0, nil, "", "", err
+		// Read only: a parent made before generations is given one only if
+		// a run is to be made under it, not for a request a run there now
+		// refuses (ADR 0099).
+		if k.remote == nil {
+			row, err := k.rt.store.Get(ctx, o.parent)
+			if err != nil {
+				return "", 0, nil, "", "", err
+			}
+			if row != nil {
+				parentGen, needParentGen = row.Generation, row.Generation == ""
+			}
 		}
 	}
 	attempts := 1
@@ -1122,8 +1174,19 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 		if err != nil {
 			return "", 0, nil, "", "", err
 		}
-		existing, runErr := k.runs.run(ctx, planWorkflow, workflowIn, o.id, runSpec{
-			vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: o.parent, guardParent: o.parent != "", parentGen: parentGen, workflow: name, meta: meta, drive: token, genOut: &gen})
+		// A generated id found taken is another's: tried again, not checked.
+		spec := runSpec{
+			vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: o.parent, guardParent: o.parent != "", parentGen: parentGen, workflow: name, meta: meta, drive: token, genOut: &gen,
+			request: q, check: !generated, needParentGen: needParentGen, submitted: true}
+		existing, runErr := k.runs.run(ctx, planWorkflow, workflowIn, o.id, spec)
+		if errors.Is(runErr, errParentGenNeeded) {
+			// No run of the id: the parent is given its generation, and the
+			// run made under it.
+			if spec.parentGen, runErr = k.rt.ensureGeneration(ctx, o.parent); runErr == nil {
+				spec.needParentGen = false
+				existing, runErr = k.runs.run(ctx, planWorkflow, workflowIn, o.id, spec)
+			}
+		}
 		if errors.Is(runErr, errStaleRun) && o.parent != "" {
 			// The parent's id was used again meanwhile.
 			runErr = fmt.Errorf("%w: %s: it was started again", ErrParentUnavailable, o.parent)
@@ -1138,9 +1201,9 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 		if existing {
 			token = 0
 			if k.remote == nil {
-				ri, getErr := k.runs.get(ctx, o.id)
+				ri, getErr := k.rt.getGen(ctx, o.id, gen)
 				if getErr != nil {
-					return "", 0, nil, "", "", getErr
+					return "", 0, nil, "", "", lostRun(o.id, getErr)
 				}
 				parent = ri.Parent
 				if o.parent != "" && o.parent != parent {
@@ -1161,11 +1224,6 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 						return "", 0, nil, "", "", fmt.Errorf("%w: %s: it has finished", ErrParentUnavailable, parent)
 					}
 				}
-			}
-		}
-		if existing && gen == "" && k.remote == nil {
-			if gen, err = k.currentGen(ctx, o.id); err != nil {
-				return "", 0, nil, "", "", err
 			}
 		}
 		return o.id, token, raw, parent, gen, nil
@@ -1226,15 +1284,15 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 		}
 	}
 	if token == 0 {
-		ri, err := k.runs.get(ctx, id)
+		ri, err := k.rt.getGen(ctx, id, gen) // the run driven, not one of the id after it
 		if err != nil {
 			return nil, err
 		}
 		if ri.Finished() {
 			return done(id, ri)
 		}
-		if _, version, _, ok := workflowOf(ri.Input); ok && k.fnFor(name, version) == nil {
-			return nil, notHere(name, version) // not claimed: another process's
+		if wname, version, _, ok := workflowOf(ri.Input); ok && k.fnFor(wname, version) == nil {
+			return nil, notHere(wname, version) // not claimed: another process's
 		}
 		token, err = k.rt.random.token()
 		if err != nil {
@@ -1263,6 +1321,11 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			}
 			k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err, "retry_at", time.UnixMilli(retryAt))
 			if k.mode == Suspend {
+				if refused(err) {
+					// Stopped at a call or child made for another request
+					// (ADR 0099): the caller can tell why.
+					return nil, fmt.Errorf("%w: %w", ErrSuspended, errors.Unwrap(err))
+				}
 				return nil, fmt.Errorf("%w: %v", ErrSuspended, err)
 			}
 			return nil, err
@@ -1419,8 +1482,30 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 	// with the version it started with (ADR 0060).
 	// Of a run of the id (gen given): found only if it is still there, as
 	// that run; none is made for it (ADR 0097).
+	// A child workflow the parent's replay reaches (embedded, gen not
+	// given) is made for this request, or found and checked with it: one
+	// started for another is neither driven nor its result used (ADR 0099).
+	var q *request
+	var reach *reachMark
+	if k.remote == nil && gen == "" {
+		var err error
+		if q, err = newRequest(requestWorkflow, name, nil, in); err != nil {
+			return nil, err
+		}
+		if parent != "" {
+			// Reached by the parent's replay once checked, or made (ADR
+			// 0062, 0099).
+			reach = &reachMark{gen: parentGen}
+			defer func() {
+				if reach.on {
+					k.rt.reach(id, parentGen, false)
+				}
+			}()
+		}
+	}
 	var made string
-	if _, err := k.runs.run(ctx, planWorkflow, workflowInput(name, current, in), id, runSpec{vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: parent, workflow: name, parentGen: parentGen, genOut: &made, existingGen: gen}); err != nil {
+	if _, err := k.runs.run(ctx, planWorkflow, workflowInput(name, current, in), id, runSpec{vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: parent, workflow: name, parentGen: parentGen, genOut: &made, existingGen: gen,
+		request: q, check: q != nil, reach: reach}); err != nil {
 		return nil, err
 	}
 	if k.remote == nil && gen == "" {
@@ -1440,17 +1525,26 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 	if k.remote == nil && (ri.generation != gen || parentGen != "" && ri.parentGeneration != parentGen) {
 		return nil, fmt.Errorf("%w: workflow %s", errStaleRun, id)
 	}
-	if k.remote == nil && parent != "" {
-		// Reached, as a child of the parent run it was made under (ADR
-		// 0062, 0097).
+	if k.remote == nil && parent != "" && reach == nil {
+		// A drive of a child run: reached, as a child of the parent run it
+		// was made under (ADR 0062, 0097). One the parent's replay reached
+		// was published as it was checked.
 		k.rt.reach(id, ri.parentGeneration, true)
 		defer k.rt.reach(id, ri.parentGeneration, false)
 	}
 	if ri.Finished() {
 		return done(id, ri)
 	}
-	_, version, _, ok := workflowOf(ri.Input)
-	if !ok && k.remote != nil {
+	wname, version, started, ok := workflowOf(ri.Input)
+	switch {
+	case k.remote == nil && !ok:
+		return nil, fmt.Errorf("kairo: workflow %s has no saved workflow input", id)
+	case k.remote == nil:
+		// Driven with the workflow, version and input it started with,
+		// whoever drives it: not the input of a submission that found it
+		// (ADR 0099, decision 1).
+		name, in = wname, started
+	case !ok:
 		version = current // a kairod that does not report the input
 	}
 	fn := k.fnFor(name, version)
@@ -1502,7 +1596,8 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 	c := &Context{Context: cctx, k: k, id: id, gen: gen, seen: map[string]int{}, cancelled: cancelled, div: newDivergence()}
 	value, err := callWorkflow(fn, c, in)
 	if derr := c.div.diverged(); derr != nil {
-		// Left its record (ADR 0084): nothing more was made, and no outcome
+		// Left its record (ADR 0084), or reached a call or child made for
+		// another request (ADR 0099): nothing more was made, and no outcome
 		// is recorded, even if the workflow caught the error. The drive is
 		// given up for a lease period, as for a transient error (ADR 0063).
 		cancel()
@@ -1534,7 +1629,7 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 		case cancelReq != nil:
 			<-cancelReq.done
 			if cancelReq.ok {
-				return k.workflowOutcome(ctx, id, nil)
+				return k.workflowOutcome(ctx, id, gen, nil)
 			}
 			return nil, fmt.Errorf("workflow %s: %w", id, ErrStopped)
 		case cancelled():
@@ -1554,12 +1649,12 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 			if cerr := k.cancelTree(ctx, id, gen); cerr != nil {
 				return nil, cerr
 			}
-			return k.workflowOutcome(ctx, id, err)
+			return k.workflowOutcome(ctx, id, gen, err)
 		}
 		if signalErr := k.finishWorkflow(ctx, id, gen, map[string]any{"ok": false, "error": err.Error()}); signalErr != nil {
 			return nil, signalErr
 		}
-		return k.workflowOutcome(ctx, id, err)
+		return k.workflowOutcome(ctx, id, gen, err)
 	}
 	js, err := json.Marshal(value)
 	if err != nil {
@@ -1569,7 +1664,7 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 	if err := k.finishWorkflow(ctx, id, gen, map[string]any{"ok": true, "value": json.RawMessage(js)}); err != nil {
 		return nil, err
 	}
-	return k.workflowOutcome(ctx, id, nil)
+	return k.workflowOutcome(ctx, id, gen, nil)
 }
 
 // finishWorkflow closes the race between the last descendant scan and the
@@ -1676,8 +1771,14 @@ func (k *Kairo) settleDescendants(ctx context.Context, id, gen string) error {
 // workflowOutcome returns only the durable outcome of id, never the local
 // function's outcome when cancellation won the race (ADR 0061). cause is
 // retained when this drive recorded the workflow's failure.
-func (k *Kairo) workflowOutcome(ctx context.Context, id string, cause error) (json.RawMessage, error) {
-	ri, err := k.runs.wait(ctx, id)
+// Embedded, gen is the generation of the run of id driven: its outcome,
+// not that of a run of the id made after it (ADR 0097).
+func (k *Kairo) workflowOutcome(ctx context.Context, id, gen string, cause error) (json.RawMessage, error) {
+	wait := k.runs.wait
+	if gen != "" && k.remote == nil {
+		wait = func(ctx context.Context, id string) (RunInfo, error) { return k.rt.waitGen(ctx, id, gen) }
+	}
+	ri, err := wait(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -1730,22 +1831,25 @@ func done(id string, ri RunInfo) (json.RawMessage, error) {
 }
 
 // callRun runs one call: a run of its own, found again by its id.
-func (k *Kairo) callRun(c *Context, plan string, root map[string]any, in any, runID string) (json.RawMessage, error) {
+func (k *Kairo) callRun(c *Context, plan string, root map[string]any, in json.RawMessage, runID string) (json.RawMessage, error) {
 	return k.callRunTo(c, plan, root, in, runID, "")
 }
 
-func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in any, runID, destination string) (json.RawMessage, error) {
+// callRunTo runs a call with input in: the JSON text of the call's input,
+// made once (its id, its digest, its row and its handler all have that
+// text, ADR 0099).
+func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.RawMessage, runID, destination string) (json.RawMessage, error) {
 	if c.replay != nil {
 		kind, name := replayCallKind(plan)
-		return c.replay.call(c, runID, kind, name, in)
+		q, err := callRequest(plan, in, destination)
+		if err != nil {
+			return nil, err
+		}
+		return c.replay.call(c, runID, kind, name, q, in)
 	}
 	action, isCall := strings.CutPrefix(plan, planCall)
 	if err := c.keepsToRecord(runID, isCall && k.actionHasEffect(action)); err != nil {
 		return nil, err
-	}
-	if k.remote == nil {
-		k.rt.reach(runID, c.gen, true)
-		defer k.rt.reach(runID, c.gen, false)
 	}
 	if k.draining.Load() {
 		// Draining: no new call starts here (its step would be
@@ -1764,9 +1868,34 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in any, 
 	if destination != "" {
 		runInput["destination"] = destination
 	}
+	// Made for this request, or found and checked with it: call ids do not
+	// tell all inputs apart (ADR 0099).
+	// Reached by this replay once it is checked, or made: not before, so
+	// that a call made for another request is not recovered (ADR 0062,
+	// 0099).
+	var q *request
+	var reach *reachMark
+	if k.remote == nil {
+		var err error
+		if q, err = callRequest(plan, in, destination); err != nil {
+			return nil, err
+		}
+		reach = &reachMark{gen: c.gen}
+		defer func() {
+			if reach.on {
+				k.rt.reach(runID, c.gen, false)
+			}
+		}()
+	}
 	var made string
-	existing, err := k.runs.run(c, plan, runInput, runID, runSpec{parent: c.id, parentGen: c.gen, genOut: &made})
+	existing, err := k.runs.run(c, plan, runInput, runID, runSpec{parent: c.id, parentGen: c.gen, genOut: &made, request: q, check: q != nil, reach: reach})
 	if err != nil {
+		if refused(err) {
+			// A call this replay reached was made for another request:
+			// neither it goes on nor its result is used, and the drive stops
+			// with it, as one that left its record (ADR 0084, 0099).
+			err = c.refuse(err)
+		}
 		return nil, err
 	}
 	if k.remote == nil {
@@ -1780,13 +1909,23 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in any, 
 			return nil, err
 		}
 	}
+	// The outcome of the call made or checked, not of another run of its
+	// id (ADR 0097, 0099).
+	waitDone := k.runs.waitDone
+	if k.remote == nil && made != "" {
+		waitDone = func(ctx context.Context, id string) (RunInfo, error) { return k.rt.waitDoneGen(ctx, id, made) }
+	}
 	var r RunInfo
 	if k.mode == Suspend {
 		// Whatever this process can do for the call is done once it is
 		// idle; a call still going then waits for a timer or a signal.
 		if k.remote == nil {
 			k.rt.idle()
-			r, err = k.runs.get(c, runID)
+			if made != "" {
+				r, err = k.rt.getGen(c, runID, made)
+			} else {
+				r, err = k.runs.get(c, runID)
+			}
 		} else {
 			r, err = k.runs.waitQuiescent(c, runID)
 			k.remote.noteNext(r.nextAt)
@@ -1798,7 +1937,7 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in any, 
 			// Waiting, or stopped for review until it is resolved.
 			return nil, ErrSuspended
 		}
-	} else if r, err = k.runs.waitDone(c, runID); err != nil {
+	} else if r, err = waitDone(c, runID); err != nil {
 		if c.Err() != nil {
 			// The workflow was cancelled in kairo: so is the call. If not,
 			// the workflow is only no longer driven here: the call goes on.
@@ -2049,6 +2188,13 @@ func (k *Kairo) signalAhead(ctx context.Context, id, name, runID string, payload
 		spec.initialSignal = &remoteSignalRequest{Name: name, Payload: data, ID: signalID}
 	} else {
 		spec.then = []wasmcore.Event{{Kind: "signal", At: k.rt.now(), Name: name, Data: data, Meta: signalMeta(signalID, true, false)}}
+	}
+	if k.remote == nil {
+		// Made with the request the wait's own is (ADR 0099); one there is
+		// the wait's to check when the workflow reaches it.
+		if spec.request, err = callRequest(planWait+name, json.RawMessage("null"), ""); err != nil {
+			return false, err
+		}
 	}
 	existing, err := k.runs.run(ctx, planWait+name, map[string]any{"in": nil}, runID, spec)
 	return !existing, err

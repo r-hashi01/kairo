@@ -201,7 +201,7 @@ fn trim(mut d: String) -> String {
 
 /// `s` as JSON.stringify writes it: only `"`, `\` and control characters are
 /// escaped (not <, >, & or U+2028/U+2029).
-fn write_string(out: &mut String, s: &str) {
+pub(crate) fn write_string(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {

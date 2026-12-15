@@ -1,0 +1,9 @@
+[
+  ["foreign"],
+  ["cancel"],
+  ["remove"],
+  ["submit", "s2", "v2", "big1"],
+  ["begin", 2],
+  ["reach", 2],
+  ["complete", 1]
+]
