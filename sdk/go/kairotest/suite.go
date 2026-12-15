@@ -80,12 +80,11 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 		"RowsWithoutDigest":                  testRowsWithoutDigest,
 		"DrivenWithItsOwnInput":              testDrivenWithItsOwnInput,
 		"ResultIsOfTheRunChecked":            testResultIsOfTheRunChecked,
-		"CallIDRuleRefusals":                 testCallIDRuleRefusals,
+		"CallIDRuleUnknown":                  testCallIDRuleUnknown,
 		"CallIDRuleOfAChild":                 testCallIDRuleOfAChild,
 		"CallIDRuleOfJSONRuns":               testCallIDRuleOfJSONRuns,
 		"CallIDRuleOfNewRuns":                testCallIDRuleOfNewRuns,
 		"CallResultLost":                     testCallResultLost,
-		"CallIDRuleOfRunsWithoutGeneration":  testCallIDRuleOfRunsWithoutGeneration,
 	} {
 		t.Run(name, func(t *testing.T) { test(t, fresh(t)) })
 	}
@@ -2982,12 +2981,29 @@ func testParallelTwice(t *testing.T, open Opener) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seen := map[int32]bool{}
-	for _, v := range out {
-		seen[v] = true
+	// Each call is given the result its run keeps, found by its call id
+	// (its branch's lane), not by the order the handlers ran in; the
+	// workflow returns them in the order it made the calls; none ran again.
+	kids, err := k.Children(context.Background(), "par-1")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(seen) != 4 || n.Load() != 4 {
-		t.Fatalf("results %v (each call its own, none run again: next ran %d times)", out, n.Load())
+	kept := map[string]int32{}
+	for _, c := range kids {
+		var v int32
+		if err := json.Unmarshal(c.Output, &v); err != nil {
+			t.Fatalf("call %s: %s: %v", c.RunID, c.Output, err)
+		}
+		kept[c.RunID] = v
+	}
+	for i, call := range []struct{ in, lane string }{{"x", "p0"}, {"y", "p1"}, {"x", "p0@1"}, {"y", "p1@1"}} {
+		id := strings.TrimSuffix(callIDOf("par-1", "kairo.call/next", strconv.Quote(call.in), 0), ".0") + "." + call.lane + ".0"
+		if v, ok := kept[id]; !ok || out[i] != v {
+			t.Fatalf("results %v, kept %v: call %d (%s) is %s", out, kept, i, call.in, id)
+		}
+	}
+	if len(kept) != 4 || n.Load() != 4 {
+		t.Fatalf("calls kept %v; next ran %d times", kept, n.Load())
 	}
 }
 

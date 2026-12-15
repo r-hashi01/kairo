@@ -49,7 +49,9 @@ func TestAbandonedRunIsToldApart(t *testing.T) {
 		t.Fatalf("workflow: %v", err)
 	}
 
-	if _, err := callResult("w", "trimmed", planCall+"act", get("trimmed")); !errors.Is(err, ErrResultLost) || errors.Is(err, ErrRunAbandoned) {
+	var lost *ResultLostError
+	if _, err := callResult("w", "trimmed", planCall+"act", get("trimmed")); !errors.Is(err, ErrResultLost) || errors.Is(err, ErrRunAbandoned) ||
+		!errors.As(err, &lost) || lost.Workflow != "w" || lost.Call != "trimmed" || lost.Reason != ReasonNotKept {
 		t.Fatalf("a trimmed call: %v", err)
 	}
 	if _, err := callResult("w", "failed", planCall+"act", get("failed")); errors.Is(err, ErrRunAbandoned) || !errors.As(err, &ce) || ce.Code != "" {

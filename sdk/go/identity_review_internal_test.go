@@ -576,10 +576,10 @@ func TestCallWaitedForIsTheCallChecked(t *testing.T) {
 		t.Fatal(err)
 	}
 	// What the drive's call gives, once the other run settled: the call's
-	// result lost, told apart from the workflow's (ADR 0100's review).
+	// result lost, told apart from the workflow's (ADR 0099).
 	c := <-got
 	var lost *ResultLostError
-	if c.out == "paid #2" || !errors.Is(c.err, ErrResultLost) || !errors.As(c.err, &lost) || lost.Call != pay || lost.Workflow != "w" ||
+	if c.out == "paid #2" || !errors.Is(c.err, ErrResultLost) || !errors.As(c.err, &lost) || lost.Call != pay || lost.Workflow != "w" || lost.Reason != ReasonRunReplaced ||
 		!strings.Contains(c.err.Error(), pay) || !strings.Contains(c.err.Error(), "workflow w") {
 		t.Fatalf("the call gave %q, %v", c.out, c.err)
 	}

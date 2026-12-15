@@ -87,8 +87,10 @@ func (c *Context) lostCall(runID string, err error) error {
 	if err == nil || retryWorkflow(err) {
 		return err
 	}
+	reason := ReasonNotKept
 	switch {
 	case errors.Is(err, errStaleRun):
+		reason = ReasonRunReplaced
 		if c.k.remote != nil || c.gen == "" {
 			return err
 		}
@@ -100,8 +102,12 @@ func (c *Context) lostCall(runID string, err error) error {
 		}
 	case !errors.Is(err, ErrResultLost):
 		return err
+	default:
+		if lost := (*ResultLostError)(nil); errors.As(err, &lost) && lost.Reason != "" {
+			reason = lost.Reason // a child's own result lost
+		}
 	}
-	return c.refuse(&ResultLostError{Workflow: c.id, Call: runID})
+	return c.refuse(&ResultLostError{Workflow: c.id, Call: runID, Reason: reason})
 }
 
 // ID is the workflow's execution id.
@@ -261,7 +267,7 @@ func Child[O any](ctx *Context, name string, in any) (O, error) {
 		out, err = ctx.k.runChildAs(ctx, name, raw, id, ctx.id, ctx.gen, ctx.cancelled)
 		if refused(err) && !retryWorkflow(err) {
 			// The child reached was started for another request (ADR 0099),
-			// or is not driven here by its call-id rule (ADR 0100); one its
+			// or is not driven here by its call-id rule (ADR 0101); one its
 			// own drive refused comes as a retry of it, and is its.
 			err = ctx.refuse(err)
 		}
