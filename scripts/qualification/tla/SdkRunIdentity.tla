@@ -70,6 +70,9 @@
      VersionOnlyJoins a resubmission differing only in version joins, the
                       run going on at its start version (decision 2).
                       FALSE: the version is compared too.
+     RefuseLeavesRun  a refused resubmission changes nothing of the run it
+                      found (decision 2). FALSE: refusing it cancels that
+                      run.
      CheckCall        a replay reaching an existing call checks its start
                       information (decision 2). FALSE: by call id only.
      KeepDigest       the digest is kept while the result is (decision 6).
@@ -96,7 +99,7 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS KeepStart, CheckResubmit, Lossless, VersionOnlyJoins, CheckCall,
           KeepDigest, SameGen, SameGenAlways, LostIsUnverifiable,
           LegacyByFormat, LegacyException, StopUnverifiable, CheckGen,
-          LegacyStart, ForeignRun, StartInputOnly
+          RefuseLeavesRun, LegacyStart, ForeignRun, StartInputOnly
 
 Inputs == {"big1", "big2", "small"}
 Canon(i) == IF i \in {"big1", "big2"} THEN "big" ELSE i
@@ -236,11 +239,10 @@ Reach(g) ==
            v == Verdict(r, d.in)
            took == v \in {"match", "legacy"}
            read == [g |-> g, din |-> d.in, pgen |-> r.pgen, fmt |-> r.fmt, dg |-> r.dg,
-                    rin |-> r.in, orig |-> r.orig, took |-> took]
+                    rin |-> r.in, orig |-> r.orig, took |-> took, changed |-> FALSE]
        IN IF r.status = "none"
           THEN Create(g, k, d) /\ UNCHANGED <<w, reads, reused>>
-          ELSE /\ reads' = reads \cup {read}
-               /\ IF took
+          ELSE /\ IF took
                   THEN IF r.status = "done"
                        THEN Use(g, TRUE) /\ UNCHANGED <<calls, handlers, nextCg, pays>>
                        ELSE /\ drives' = [drives EXCEPT ![g].pc = "waiting-p"]
@@ -249,6 +251,8 @@ Reach(g) ==
                        THEN /\ drives' = [drives EXCEPT ![g].pc = "stopped"]
                             /\ UNCHANGED <<w, calls, handlers, nextCg, pays, reused>>
                        ELSE Create(g, k, d) /\ UNCHANGED <<w, reused>>
+               \* the record read, before and after the step
+               /\ reads' = reads \cup {[read EXCEPT !.changed = calls'[k] # r]}
     /\ op' = <<"reach", g>>
     /\ UNCHANGED <<approved, subs, env, startOf, lastGen, joins, refusals, applies>>
 
@@ -298,24 +302,32 @@ Submit(s, req) ==
     /\ op' = <<"submit", s, req.ver, req.in>>
     /\ UNCHANGED <<calls, approved, handlers, env, nextCg, facts, reused>>
 
+\* Everything that belongs to the runs of W: their rows, calls and results,
+\* approvals, drives and handlers in flight. A refusal must leave it as it
+\* was: the fact compares it before and after the operation (the whole
+\* step: in the embedded SDK one transaction, through kairod the check).
+RunState == <<w, calls, approved, drives, handlers>>
+
 \* The submitter that found run `seen` checks its request: joins it, or is
 \* refused (a mismatch, or unverifiable).
 Check(s) ==
     /\ subs[s].st = "submitted"
+    /\ UNCHANGED <<calls, approved, handlers, env, startOf, lastGen, nextCg, reads, pays, applies, reused>>
     /\ LET sb == subs[s]
-           fact == [seen |-> sb.seen, checked |-> w.gen, in |-> sb.in]
+           fact == [seen |-> sb.seen, checked |-> w.gen, in |-> sb.in, changed |-> FALSE]
        IN IF CheckVerdict(sb) = "match"
           THEN /\ subs' = [subs EXCEPT ![s].st = "joined"]
                /\ joins' = joins \cup {fact}
                /\ drives' = IF ~KeepStart /\ Live(sb.seen)
                             THEN [drives EXCEPT ![sb.seen] = [pc |-> "begin", ver |-> sb.ver, in |-> sb.in]]
                             ELSE drives
-               /\ UNCHANGED refusals
+               /\ UNCHANGED <<w, refusals>>
           ELSE /\ subs' = [subs EXCEPT ![s].st = "rejected"]
-               /\ refusals' = refusals \cup {fact}
+               /\ w' = IF ~RefuseLeavesRun /\ w.status = "running"
+                       THEN [w EXCEPT !.status = "cancelled"] ELSE w
                /\ UNCHANGED <<joins, drives>>
+               /\ refusals' = refusals \cup {[fact EXCEPT !.changed = RunState' # RunState]}
     /\ op' = <<"check", s>>
-    /\ UNCHANGED <<w, calls, approved, handlers, env, startOf, lastGen, nextCg, reads, pays, applies, reused>>
 
 \* ---- the environment ----
 
@@ -397,11 +409,15 @@ StartInfoKept ==
         /\ NeedsApproval(startOf[p.g].ver, startOf[p.g].in) => p.approved
 
 \* A submitter joins only a run started with its input, and is not refused
-\* by its own run started with it; a drive takes only a record it may.
+\* by its own run started with it; a refusal changes nothing of the runs; a
+\* drive takes only a record it may, and one it does not take it leaves as
+\* it was.
 ResubmissionConsistent ==
     /\ \A j \in joins : startOf[j.seen].in = j.in
     /\ \A r \in refusals : ~(r.checked = r.seen /\ startOf[r.seen].in = r.in)
+    /\ \A r \in refusals : ~r.changed
     /\ \A x \in reads : x.took => Takeable(x)
+    /\ \A x \in reads : ~x.took => ~x.changed
 
 \* A join is decided by the generation it joins; a drive takes a call of
 \* its own run; an outcome applies to its own call.

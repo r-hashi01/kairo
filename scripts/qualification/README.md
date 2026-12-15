@@ -213,7 +213,7 @@ go test -race -tags qualification ./sdk/go -run '^TestSDKGenerationQualification
 ADR 0099 の決定項 4 の 4 つの不変条件を、1 つのモデルで同時に検査します。
 
 ```sh
-scripts/qualification/tlc-sdk-identity.sh   # 検査し、17 本の軌跡を sdk/testdata/models/identity/ に書く
+scripts/qualification/tlc-sdk-identity.sh   # 検査し、19 本の軌跡を sdk/testdata/models/identity/ に書く
 ```
 
 ### 状態
@@ -240,7 +240,7 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、17 本の軌跡を sdk
 | 層 | 中身 |
 |---|---|
 | 決定規則 | 実装がどう判断するか（下の定数） |
-| 観測した事実 | 実際に何が起きたか。合流（`joins`：投入で見た世代、照合した世代、入力）、拒否（`refusals`）、呼び出しの記録の読み（`reads`：読んだ駆動の入力、記録の形式・ダイジェスト・読める入力・作られた入力、取ったか）、支払い（`pays`：版、入力、承認の後か）、結果の適用（`applies`：どの呼び出しの結果を、どの呼び出しに） |
+| 観測した事実 | 実際に何が起きたか。合流（`joins`：投入で見た世代、照合した世代、入力）、拒否（`refusals`：同じく、と、実行に属する状態（行、呼び出しと結果、承認、駆動、動いているハンドラー）が操作の前後で変わったか）、呼び出しの記録の読み（`reads`：読んだ駆動の入力、記録の形式・ダイジェスト・読める入力・作られた入力、取ったか、その記録が操作の前後で変わったか）、支払い（`pays`：版、入力、承認の後か）、結果の適用（`applies`：どの呼び出しの結果を、どの呼び出しに） |
 | 不変条件 | 事実を、真実（各実行の開始時の依頼、各記録が作られた入力）に照らして判定する。決定規則（`Verdict` など）は参照しない |
 
 ### 不変条件
@@ -248,7 +248,7 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、17 本の軌跡を sdk
 | 不変条件 | 内容 |
 |---|---|
 | `StartInfoKept` | 開始時の情報の不変性。実行の支払いは、開始時の版と入力で出て、開始時の版と入力が承認を要するなら、承認の後にだけ出る |
-| `ResubmissionConsistent` | 再投入の整合性。合流は、開始時の入力が同じ実行にだけ起こる。同じ世代で入力も同じ投入は拒まれない。駆動が取る記録は、新しい形式でダイジェストが壊れておらず駆動の入力と同じものか、旧い形式と確認できた記録（読める入力があれば、それが同じもの）だけ |
+| `ResubmissionConsistent` | 再投入の整合性。合流は、開始時の入力が同じ実行にだけ起こる。同じ世代で入力も同じ投入は拒まれない。拒否は、実行に属する状態を何も変えない。駆動が取らなかった記録は、変わらない。駆動が取る記録は、新しい形式でダイジェストが壊れておらず駆動の入力と同じものか、旧い形式と確認できた記録（読める入力があれば、それが同じもの）だけ |
 | `GenerationsApart` | 世代の分離。合流は、投入で見た世代と照合した世代が同じときだけ起こる。駆動は、自分の実行の呼び出しだけを取る。結果は、それを生んだ呼び出しにだけ適用される |
 | `ConfirmedResultReused` | 確定結果の再利用。実行の支払いは 1 回だけ出る。自分の実行の呼び出しで、自分の入力で作られ、ダイジェストで確かめられる（または旧い形式と確認できた）記録で、駆動は止まらない |
 
@@ -264,6 +264,7 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、17 本の軌跡を sdk
 | `SdkRunIdentityNoCheckResubmit.cfg` | 再投入を照合しない | 2 手で `ResubmissionConsistent` を破る。big2 の再投入が big1 の実行に合流する |
 | `SdkRunIdentityNoLossless.cfg` | 呼び出しの ID の正規形で比べる | 2 手で `ResubmissionConsistent` を破る。big2 が big1 と一致したことになる |
 | `SdkRunIdentityNoVersionOnlyJoins.cfg` | 版も比べる | 2 手で `ResubmissionConsistent` を破る。版だけ違う同じ入力の再投入が拒まれる |
+| `SdkRunIdentityNoRefuseLeavesRun.cfg` | 再投入を拒むときに、見つけた実行を取り消す（#214 の再レビューで注入した故障） | 2 手で `ResubmissionConsistent` を破る。big2 の再投入が拒まれ、同時に big1 の実行が取り消される |
 | `SdkRunIdentityNoCheckCall.cfg` | 既存の呼び出しを、ID だけで取る | 4 手で `ResubmissionConsistent` を破る。外から big2 で作られた P を、big1 の実行が取る |
 | `SdkRunIdentityNoKeepDigest.cfg` | 未完了の実行の入力だけで照合する（#213 で退けた案） | 8 手で `ConfirmedResultReused` を破る。支払いの後に再起動すると、リプレイが終わった P を照合できずに止まる |
 | `SdkRunIdentityNoSameGen.cfg` | kairod を通した照合で、世代を確かめない | 5 手で `GenerationsApart` を破る。投入が世代 1 を見た後、世代 2 の情報との照合で合流する |
@@ -274,11 +275,14 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、17 本の軌跡を sdk
 | `SdkRunIdentityNoLegacyByFormat.cfg` | ダイジェストがなければ、形式によらず旧い記録の例外を当てる | 6 手で `ResubmissionConsistent` を破る |
 | `SdkRunIdentityNoLegacyException.cfg` | 旧い形式の記録を照合不能とする | 3 手で `ConfirmedResultReused` を破る。更新の後のリプレイが、旧い形式の P で止まる |
 | `SdkRunIdentityNoStopUnverifiable.cfg` | 不一致や照合不能のとき、呼び出しを作り直す | 9 手で `ConfirmedResultReused` を破る。P のダイジェストが壊れた後、再起動したリプレイが支払いをもう一度出す |
+| `SdkRunIdentityNoStopUnverifiableForeign.cfg` | 同上（再投入の整合性で判定） | 4 手で `ResubmissionConsistent` を破る。外から big2 で作られた P を、big1 の駆動が取らずに作り直し、外の実行の呼び出しを書き換える |
 | `SdkRunIdentityNoCheckGen.cfg` | ハンドラーの結果を、枠の呼び出しに適用する（ADR 0097 の前の規則） | 7 手で `GenerationsApart` を破る。実行 1 の木のハンドラーが、削除と実行 2 の作成の後に戻り、実行 2 の P を完了させる |
 | `SdkRunIdentityCompletes.cfg` | なし | 正の確認の軌跡（`sdk-identity-completes.json`）。承認、支払い、再起動の後、リプレイが終わった P の結果を使って完了する |
 | `SdkRunIdentityCompletesLegacy.cfg` | なし（旧い形式からの始まり） | 正の確認の軌跡（`sdk-identity-completes-legacy.json`）。更新の後、リプレイが旧い形式の P の結果を使って完了する |
 
-- **不変条件の検出力：** 4ae94e3 の不変条件（合流は入力だけ、取った記録は作られた入力だけで判定）を同じ事実の上に置くと、`NoSameGenAlwaysSameInput`・`NoLostIsUnverifiableOwn`・`NoVersionOnlyJoins` の 3 つは、違反なしで検査を終えます。今の不変条件は、3 つとも反例を出します。
+- **不変条件の検出力：** 古い不変条件を、同じ事実の上に置いて流すと、次の変異は違反なしで検査を終えます。今の不変条件は、どれも反例を出します。
+  - 4ae94e3 の不変条件（合流は入力だけ、取った記録は作られた入力だけで判定）：`NoSameGenAlwaysSameInput`・`NoLostIsUnverifiableOwn`・`NoVersionOnlyJoins`
+  - ebf6160 の不変条件（拒否と取らなかった読みの前後を比べない）：`NoRefuseLeavesRun`（すべての不変条件で）、`NoStopUnverifiableForeign`（`ResubmissionConsistent` で。前は、自分の呼び出しを作り直したときの 2 回目の支払いでしか見つからなかった）
 
 ### 範囲
 
@@ -286,7 +290,8 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、17 本の軌跡を sdk
 - 埋め込み SDK は、終わった呼び出しの入力を木を消すまで持ち、投入と照合は 1 つのトランザクションです。そのため、`NoKeepDigest`・`NoSameGen`・`NoSameGenAlways`（2 本）と、旧い形式の記录の 2 本（`NoLegacyException`・`CompletesLegacy`）は、kairod に接続する形の軌跡です。
 - モデルは、同じ ID の実行を 2 つまでに、投入者を 2 つに、環境の操作をそれぞれ 1 回に限っています。
 - **事実のうち、変異で確かめていないもの：** 駆動が自分の実行の呼び出しだけを取ること（`GenerationsApart` の 2 つ目）は、どの変異でも破れません。木の削除が呼び出しを一緒に消すので、モデルの中では起こりません。防御として残しています。
-- **進行性は検査しない：** 照合できないときに、止まらずに待ち続ける規則は見つけられません。
+- **進行性は検査しない：** 照合できないときに、止まらずに待ち続ける規則は見つけられません。進行性のモデル検査は、別の検証課題として扱います。
+- **SDK の性質テストにつなぐとき：** 「拒否が実行を変えない」は、モデルでは実行に属する状態全体を操作の前後で比べています。SDK では、これに借用・timer・子の追加と削除も含め、対象の操作のトランザクションの境界で比べます。独立して動くほかの処理による正当な変更と、区別するためです。
 ## 3 つの SDK に共通の検証（`sdk-models.sh`）
 
 ```sh
