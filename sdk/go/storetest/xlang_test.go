@@ -3,6 +3,7 @@ package storetest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -210,6 +211,21 @@ func goFinishes(t *testing.T, lang string) {
 	runs := &editRuns{}
 	k := openEdit(t, db, false, runs)
 	defer k.Close()
+	// The start record as the other side wrote it (ADR 0100): one without
+	// a call-id rule version that TypeScript wrote is of its old rule, which
+	// Go has not: refused, nothing run.
+	row, err := openSQLite(t, db).Get(context.Background(), "x-2")
+	if err != nil || row == nil {
+		t.Fatalf("the run %s started: %v", lang, err)
+	}
+	if lang == "typescript" && !strings.Contains(string(row.Input), `"call_id_rule":`) {
+		_, err := kairo.Run[editOut](context.Background(), k, "edit", []string{"a", "b"}, kairo.WithID("x-2"))
+		var rule *kairo.CallIDRuleError
+		if !errors.As(err, &rule) || rule.Kind != kairo.CallIDRuleUnsupported || runs.writes != 0 || runs.llm != 0 {
+			t.Fatalf("Go drove a run TypeScript started with its old rule (%s): %v, llm %d, write %d", row.Input, err, runs.llm, runs.writes)
+		}
+		return
+	}
 	out, err := kairo.Run[editOut](context.Background(), k, "edit", []string{"a", "b"}, kairo.WithID("x-2"))
 	if err != nil {
 		t.Fatal(err)

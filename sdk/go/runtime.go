@@ -800,12 +800,40 @@ func (r *runtime) adoptRuns(ctx context.Context, runs []string) (again bool, err
 			continue
 		}
 		seen[id] = true
+		if refused, err := r.ruleRefused(ctx, id); err != nil {
+			return again, err
+		} else if refused {
+			// Of a workflow not driven here by its call-id rule: nothing of
+			// its tree is written, its generation neither (ADR 0100). Its
+			// drive is not taken up (lostDrive), and its calls wait for a
+			// drive that reaches them (mayAdvance).
+			continue
+		}
 		if _, err := r.ensureGeneration(ctx, id); err != nil {
 			return again, err
 		}
 		again = true
 	}
 	return again, nil
+}
+
+// ruleRefused: run id is, or is under, an unfinished workflow that this
+// SDK does not drive, by the call-id rule it started with (ADR 0100). It
+// only reads the rows' start records, as stored.
+func (r *runtime) ruleRefused(ctx context.Context, id string) (bool, error) {
+	seen := map[string]bool{}
+	for id != "" && !seen[id] {
+		seen[id] = true
+		row, err := r.store.Get(ctx, id)
+		if err != nil || row == nil {
+			return false, err
+		}
+		if row.Plan == planWorkflow && !doneStatus[row.Status] && checkCallIDRule(id, row.Input) != nil {
+			return true, nil
+		}
+		id = row.Parent
+	}
+	return false, nil
 }
 
 // putOff arms due timer t a lease period later: a run that cannot go on
@@ -1406,6 +1434,15 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 					// Under another parent: refused as the request is, before
 					// anything is written (ADR 0065, 0099).
 					return nil, fmt.Errorf("%w: %s: run %s already belongs to parent %q", ErrParentUnavailable, start.parent, runID, row.Parent)
+				}
+				if row.Plan == planWorkflow && !doneStatus[row.Status] {
+					// A workflow found to go on is driven by the call-id rule
+					// it started with, or not here: refused before anything
+					// of it is written (ADR 0100). One finished is not driven
+					// again: its result is read.
+					if err := checkCallIDRule(runID, row.Input); err != nil {
+						return nil, err
+					}
 				}
 				if found == "" {
 					// Joined, a run made before generations is given its own

@@ -3,6 +3,7 @@ package kairo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -72,6 +73,35 @@ func (c *Context) refuse(err error) error {
 		return err
 	}
 	return c.div.fix(err)
+}
+
+// lostCall is err, of call runID (an action's call, a wait or a child
+// workflow), as this drive takes it. The call's run gone, another run of
+// its id there now (errStaleRun), or its result no longer kept
+// (ErrResultLost), is the call's result lost, unless the run of the
+// workflow driven is gone too (its drive is then of an earlier run: err).
+// The call is not made again, and the workflow is not failed for it: as a
+// replay that left its record (ADR 0084), the drive stops, every later call
+// and its end reporting a ResultLostError of the call.
+func (c *Context) lostCall(runID string, err error) error {
+	if err == nil || retryWorkflow(err) {
+		return err
+	}
+	switch {
+	case errors.Is(err, errStaleRun):
+		if c.k.remote != nil || c.gen == "" {
+			return err
+		}
+		if _, gerr := c.k.rt.getGen(c, c.id, c.gen); gerr != nil {
+			if errors.Is(gerr, errStaleRun) {
+				return err // the workflow's own run is gone
+			}
+			return gerr
+		}
+	case !errors.Is(err, ErrResultLost):
+		return err
+	}
+	return c.refuse(&ResultLostError{Workflow: c.id, Call: runID})
 }
 
 // ID is the workflow's execution id.
@@ -230,10 +260,12 @@ func Child[O any](ctx *Context, name string, in any) (O, error) {
 	} else if err = ctx.keepsToRecord(id, true); err == nil {
 		out, err = ctx.k.runChildAs(ctx, name, raw, id, ctx.id, ctx.gen, ctx.cancelled)
 		if refused(err) && !retryWorkflow(err) {
-			// The child reached was started for another request (ADR 0099);
-			// one its own drive refused comes as a retry of it, and is its.
+			// The child reached was started for another request (ADR 0099),
+			// or is not driven here by its call-id rule (ADR 0100); one its
+			// own drive refused comes as a retry of it, and is its.
 			err = ctx.refuse(err)
 		}
+		err = ctx.lostCall(id, err)
 	}
 	if err != nil {
 		return zero, err

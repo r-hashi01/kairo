@@ -35,6 +35,28 @@ var ErrNeedsEmbedded = errors.New("kairo: this needs the embedded runtime (Open)
 // for this one.
 var ErrResultLost = errors.New("kairo: the run finished, but its result is no longer kept")
 
+// ResultLostError says whose result is lost (ErrResultLost): workflow
+// Workflow's own (Call empty), or that of a call Workflow made, Call (the
+// run id of an action's call, a wait or a child workflow): its run is gone,
+// another run of its id there now (ADR 0097), or its result is no longer
+// kept. A call's result lost does not fail the workflow, and the call is
+// not made again (its effect would be twice): the drive stops before it
+// makes anything more, as one that left its record does (ADR 0084), and
+// the workflow stays unfinished (Cancel ends it).
+type ResultLostError struct {
+	Workflow string
+	Call     string
+}
+
+func (e *ResultLostError) Error() string {
+	if e.Call == "" {
+		return fmt.Sprintf("workflow %s: %v", e.Workflow, ErrResultLost)
+	}
+	return fmt.Sprintf("kairo: call %s of workflow %s: its run is gone, or its result is no longer kept: the workflow is not failed for it, and the call is not made again", e.Call, e.Workflow)
+}
+
+func (e *ResultLostError) Is(target error) bool { return target == ErrResultLost }
+
 // CodeRunAbandoned is kairod's error_code of a run an operator abandoned
 // because its state could not be restored (ADR 0094).
 const CodeRunAbandoned = "run_abandoned"

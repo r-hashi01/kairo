@@ -80,6 +80,12 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 		"RowsWithoutDigest":                  testRowsWithoutDigest,
 		"DrivenWithItsOwnInput":              testDrivenWithItsOwnInput,
 		"ResultIsOfTheRunChecked":            testResultIsOfTheRunChecked,
+		"CallIDRuleRefusals":                 testCallIDRuleRefusals,
+		"CallIDRuleOfAChild":                 testCallIDRuleOfAChild,
+		"CallIDRuleOfJSONRuns":               testCallIDRuleOfJSONRuns,
+		"CallIDRuleOfNewRuns":                testCallIDRuleOfNewRuns,
+		"CallResultLost":                     testCallResultLost,
+		"CallIDRuleOfRunsWithoutGeneration":  testCallIDRuleOfRunsWithoutGeneration,
 	} {
 		t.Run(name, func(t *testing.T) { test(t, fresh(t)) })
 	}

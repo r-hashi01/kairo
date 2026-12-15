@@ -40,7 +40,7 @@ func TestAbandonedRunIsToldApart(t *testing.T) {
 	if ri.ErrorCode != CodeRunAbandoned {
 		t.Fatalf("RunInfo: %+v", ri)
 	}
-	_, err := callResult("abandoned", planCall+"act", ri)
+	_, err := callResult("w", "abandoned", planCall+"act", ri)
 	var ce *CallError
 	if !errors.Is(err, ErrRunAbandoned) || errors.Is(err, ErrResultLost) || !errors.As(err, &ce) || ce.Code != CodeRunAbandoned {
 		t.Fatalf("call: %v", err)
@@ -49,10 +49,10 @@ func TestAbandonedRunIsToldApart(t *testing.T) {
 		t.Fatalf("workflow: %v", err)
 	}
 
-	if _, err := callResult("trimmed", planCall+"act", get("trimmed")); !errors.Is(err, ErrResultLost) || errors.Is(err, ErrRunAbandoned) {
+	if _, err := callResult("w", "trimmed", planCall+"act", get("trimmed")); !errors.Is(err, ErrResultLost) || errors.Is(err, ErrRunAbandoned) {
 		t.Fatalf("a trimmed call: %v", err)
 	}
-	if _, err := callResult("failed", planCall+"act", get("failed")); errors.Is(err, ErrRunAbandoned) || !errors.As(err, &ce) || ce.Code != "" {
+	if _, err := callResult("w", "failed", planCall+"act", get("failed")); errors.Is(err, ErrRunAbandoned) || !errors.As(err, &ce) || ce.Code != "" {
 		t.Fatalf("a failed call: %v", err)
 	}
 	if _, err := done("failed", get("failed")); errors.Is(err, ErrRunAbandoned) {

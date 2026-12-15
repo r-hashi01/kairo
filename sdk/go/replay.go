@@ -24,8 +24,10 @@ const (
 
 // ReplayCall describes one call reached while replaying saved records.
 // Status is the record's, or why the replay stopped at it: "missing",
-// "trimmed", or (ADR 0099) "mismatch" (it was made for another request)
-// and "unverifiable" (its request cannot be checked).
+// "trimmed", (ADR 0099) "mismatch" (it was made for another request) and
+// "unverifiable" (its request cannot be checked), or (ADR 0100), of the
+// workflow replayed itself, CallIDRuleUnsupported or CallIDRuleUnknown
+// (its calls' ids are not of a rule this SDK has).
 type ReplayCall struct {
 	RunID  string          `json:"run_id"`
 	Kind   string          `json:"kind"` // "call", "wait", or "workflow"
@@ -49,7 +51,8 @@ type ReplayResult struct {
 
 // ReplayBoundaryError reports the call where saved records stopped being
 // sufficient to continue the diagnostic evaluation.
-// Cause, if set, is why: ErrRequestMismatch or ErrRequestUnverifiable.
+// Cause, if set, is why: ErrRequestMismatch, ErrRequestUnverifiable or
+// ErrCallIDRule.
 type ReplayBoundaryError struct {
 	Call  ReplayCall
 	Cause error
@@ -96,6 +99,15 @@ func (k *Kairo) Replay(ctx context.Context, id string) (ReplayResult, error) {
 	name, version, in, ok := workflowOf(ri.Input)
 	if !ok {
 		return ReplayResult{}, fmt.Errorf("kairo: workflow %s has no saved workflow input", id)
+	}
+	var rule *CallIDRuleError
+	if err := checkCallIDRule(id, ri.Input); errors.As(err, &rule) {
+		// Its calls' ids are of a rule this SDK has not, or of none known
+		// (ADR 0100): the evaluation stops at its start, before any call.
+		start := ReplayCall{RunID: id, Kind: "workflow", Name: name, Status: rule.Kind, Input: in}
+		boundary := start
+		return ReplayResult{Run: ri, Calls: []ReplayCall{start}, Outcome: ReplayBoundary, Boundary: &boundary,
+			Err: &ReplayBoundaryError{Call: start, Cause: err}}, nil
 	}
 	fn := k.fnFor(name, version)
 	if fn == nil {

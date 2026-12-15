@@ -46,7 +46,9 @@ type treeState struct {
 type checks struct {
 	mu sync.Mutex
 	// rewrite, if set, gives a new row the digest and its form an older or
-	// a broken writer would (legacy: a row written before ADR 0099).
+	// a broken writer would (legacy: a row written before ADR 0099). A
+	// refused transaction is one of a request (ADR 0099), or of a run not
+	// driven here by its call-id rule (ADR 0100).
 	rewrite  func(row *kairo.RunRow)
 	refusals []string             // the refused transactions, by run id
 	failures []string             // refused transactions that changed something
@@ -108,7 +110,7 @@ func (s *checkedStore) WithRun(ctx context.Context, id string, fn func(*kairo.Ru
 	var refusal error
 	err := s.Store.WithRun(ctx, id, func(row *kairo.RunRow) (*kairo.Changes, error) {
 		ch, err := fn(row)
-		if errors.Is(err, kairo.ErrRequestMismatch) || errors.Is(err, kairo.ErrRequestUnverifiable) {
+		if errors.Is(err, kairo.ErrRequestMismatch) || errors.Is(err, kairo.ErrRequestUnverifiable) || errors.Is(err, kairo.ErrCallIDRule) {
 			refusal = err
 		}
 		if row != nil {
@@ -999,7 +1001,10 @@ func testResultIsOfTheRunChecked(t *testing.T, open Opener) {
 			}
 			hooked.armed.Store(true)
 			out, err := kairo.Run[string](context.WithValue(ctx, submissionKey{}, true), k, "echo", "first", kairo.WithID(id))
-			if !errors.Is(err, kairo.ErrResultLost) {
+			var lost *kairo.ResultLostError
+			if !errors.Is(err, kairo.ErrResultLost) || !errors.As(err, &lost) || lost.Workflow != id || lost.Call != "" {
+				// The workflow's own result lost, not a call's (ADR 0100's
+				// review).
 				t.Fatalf("the submission checked with run 1: %q, %v", out, err)
 			}
 			if hooked.armed.Load() {

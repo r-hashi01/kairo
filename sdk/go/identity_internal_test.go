@@ -208,7 +208,7 @@ func TestLosingStartIsChecked(t *testing.T) {
 			t.Fatalf("the losing start: %v", err)
 		}
 		row, err := mem.Get(ctx, "same")
-		if err != nil || row == nil || string(row.Input) != `{"input":"first","workflow":"hold"}` {
+		if err != nil || row == nil || string(row.Input) != `{"call_id_rule":1,"input":"first","workflow":"hold"}` {
 			t.Fatalf("the run: %+v %v", row, err)
 		}
 	}

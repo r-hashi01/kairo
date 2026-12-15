@@ -326,10 +326,11 @@ func WorkflowVersion(v string) WorkflowOption { return func(o *workflowOpts) { o
 // runs start with the workflow's current version (the one not Draining).
 func Draining() WorkflowOption { return func(o *workflowOpts) { o.draining = true } }
 
-// workflowInput is a workflow run's input: the workflow, its version (when
-// it has one) and the input it was given.
+// workflowInput is a workflow run's input, its start record: the
+// workflow, its version (when it has one), the input it was given, and the
+// call-id rule it starts with (ADR 0100), whatever makes it.
 func workflowInput(name, version string, in json.RawMessage) map[string]any {
-	m := map[string]any{"workflow": name, "input": in}
+	m := map[string]any{"workflow": name, "input": in, callIDRuleKey: callIDRuleVersion}
 	if version != "" {
 		m["version"] = version
 	}
@@ -1066,7 +1067,7 @@ func (k *Kairo) runResult(ctx context.Context, id, gen string) (json.RawMessage,
 // run's is returned for it (ADR 0099).
 func lostRun(id string, err error) error {
 	if errors.Is(err, errStaleRun) {
-		return fmt.Errorf("workflow %s: %w", id, ErrResultLost)
+		return &ResultLostError{Workflow: id}
 	}
 	return err
 }
@@ -1294,6 +1295,15 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 		if wname, version, _, ok := workflowOf(ri.Input); ok && k.fnFor(wname, version) == nil {
 			return nil, notHere(wname, version) // not claimed: another process's
 		}
+		if err := k.drivable(id, ri); err != nil {
+			// By the call-id rule it started with, or not here: not
+			// claimed, nothing of it is written (ADR 0100). Every drive
+			// here of a run found (one of Run or Submit, a sweep's, one
+			// woken by a call that settled) is claimed here; a run made
+			// here is of version 1, and a child found is checked as it is
+			// reached.
+			return nil, err
+		}
 		token, err = k.rt.random.token()
 		if err != nil {
 			return nil, err
@@ -1321,9 +1331,11 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			}
 			k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err, "retry_at", time.UnixMilli(retryAt))
 			if k.mode == Suspend {
-				if refused(err) {
+				if refused(err) || errors.Is(err, ErrResultLost) {
 					// Stopped at a call or child made for another request
-					// (ADR 0099): the caller can tell why.
+					// (ADR 0099), not driven by its call-id rule (ADR 0100),
+					// or at a call whose result is lost: the caller can tell
+					// why.
 					return nil, fmt.Errorf("%w: %w", ErrSuspended, errors.Unwrap(err))
 				}
 				return nil, fmt.Errorf("%w: %v", ErrSuspended, err)
@@ -1455,6 +1467,11 @@ func (k *Kairo) lostDrive(ctx context.Context, l LeaseRow) error {
 	}
 	if k.fnFor(name, version) == nil {
 		return notHere(name, version) // another process's
+	}
+	if err := checkCallIDRule(l.Run, ri.Input); err != nil {
+		// Another SDK's to drive, or none's (ADR 0100): put off, not
+		// claimed.
+		return err
 	}
 	if k.mode == Suspend {
 		k.redrive(l.Run)
@@ -1806,7 +1823,7 @@ func done(id string, ri RunInfo) (json.RawMessage, error) {
 		return nil, &WorkflowError{ID: id, Message: ri.Status + ": " + ri.Error, Err: ErrRunAbandoned}
 	}
 	if ri.trimmed {
-		return nil, fmt.Errorf("workflow %s: %w", id, ErrResultLost)
+		return nil, &ResultLostError{Workflow: id}
 	}
 	if ri.Status == "cancelled" {
 		return nil, fmt.Errorf("workflow %s: %w", id, ErrCancelled)
@@ -1906,7 +1923,7 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 			parentGen = c.gen
 		}
 		if err := k.rt.resumeReached(c, runID, parentGen, made); err != nil {
-			return nil, err
+			return nil, c.lostCall(runID, err)
 		}
 	}
 	// The outcome of the call made or checked, not of another run of its
@@ -1931,7 +1948,7 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 			k.remote.noteNext(r.nextAt)
 		}
 		if err != nil {
-			return nil, err
+			return nil, c.lostCall(runID, err)
 		}
 		if !r.Finished() {
 			// Waiting, or stopped for review until it is resolved.
@@ -1947,21 +1964,22 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 			}
 			return nil, fmt.Errorf("call %s: %w", runID, ErrStopped)
 		}
-		return nil, err
+		return nil, c.lostCall(runID, err)
 	}
-	return callResult(runID, plan, r)
+	out, err := callResult(c.id, runID, plan, r)
+	return out, c.lostCall(runID, err)
 }
 
-// callResult is what a finished call r returns. An abandoned run (kairod,
-// ADR 0094) is told apart from a run whose result is no longer kept and
-// from an ordinary failure, though it is trimmed and failed too: nothing
-// is retried for it.
-func callResult(runID, plan string, r RunInfo) (json.RawMessage, error) {
+// callResult is what a finished call r of workflow returns. An abandoned
+// run (kairod, ADR 0094) is told apart from a run whose result is no
+// longer kept and from an ordinary failure, though it is trimmed and
+// failed too: nothing is retried for it.
+func callResult(workflow, runID, plan string, r RunInfo) (json.RawMessage, error) {
 	if r.abandoned() {
 		return nil, &CallError{RunID: runID, Action: calledAction(plan), Status: r.Status, Message: r.Error, Code: r.ErrorCode}
 	}
 	if r.trimmed {
-		return nil, fmt.Errorf("call %s: %w", runID, ErrResultLost)
+		return nil, &ResultLostError{Workflow: workflow, Call: runID}
 	}
 	if r.Status != "completed" {
 		return nil, &CallError{RunID: runID, Action: calledAction(plan), Status: r.Status, Message: r.Error}
@@ -2524,6 +2542,11 @@ func (k *Kairo) wakeRoot(id string) {
 		}
 		gen := ri.generation
 		if gen == "" && k.remote == nil {
+			// Its rule first: a run not driven here is given no generation
+			// (ADR 0100). drive checks one that has one.
+			if k.drivable(id, ri) != nil {
+				return
+			}
 			if gen, err = k.rt.ensureGeneration(k.bgCtx, id); err != nil {
 				return
 			}
@@ -2615,6 +2638,11 @@ func (k *Kairo) redrive(id string) {
 			// of the id (ADR 0097).
 			gen := ri.generation
 			if gen == "" && k.remote == nil {
+				// Its rule first: a run not driven here is given no
+				// generation (ADR 0100). drive checks one that has one.
+				if k.drivable(id, ri) != nil {
+					return
+				}
 				if gen, err = k.rt.ensureGeneration(context.Background(), id); err != nil {
 					return
 				}

@@ -50,9 +50,10 @@ func (e *RequestUnverifiableError) Error() string {
 func (e *RequestUnverifiableError) Is(target error) bool { return target == ErrRequestUnverifiable }
 
 // refused: a request a run of its id was not started for, or cannot be
-// checked against.
+// checked against; or a workflow run found that is not driven here, by the
+// call-id rule it started with (ADR 0100).
 func refused(err error) bool {
-	return errors.Is(err, ErrRequestMismatch) || errors.Is(err, ErrRequestUnverifiable)
+	return errors.Is(err, ErrRequestMismatch) || errors.Is(err, ErrRequestUnverifiable) || errors.Is(err, ErrCallIDRule)
 }
 
 // Kinds of request (ADR 0099): not the call ids' kinds.
