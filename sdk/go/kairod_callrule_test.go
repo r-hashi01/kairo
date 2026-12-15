@@ -51,8 +51,8 @@ func startRecordOnKairod(t *testing.T, url, id string) map[string]any {
 
 // Connected to kairod, the Go SDK keeps the same rule (ADR 0101): a run
 // it makes keeps version 1; a run without a version, however written, is
-// driven by the JSON rule; one of a version unknown here is neither
-// claimed by Tick nor driven by Run, and is not failed.
+// driven by the JSON rule; one of a version unknown here is not driven by
+// Tick, Run and Submit refuse to join it, and it is not failed.
 func TestKairodCallIDRule(t *testing.T) {
 	url, sock := startKairod(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -93,6 +93,9 @@ func TestKairodCallIDRule(t *testing.T) {
 	var rule *kairo.CallIDRuleError
 	if !errors.Is(err, kairo.ErrCallIDRule) || !errors.As(err, &rule) || rule.RunID != "version-2" || rule.Kind != kairo.CallIDRuleUnknown {
 		t.Fatalf("the run of version 2: %v", err)
+	}
+	if _, err := k.Submit(ctx, "echo", "a", kairo.WithID("version-2")); !errors.As(err, &rule) || rule.RunID != "version-2" {
+		t.Fatalf("Submit of the run of version 2: %v", err)
 	}
 	if info, err := k.Get(ctx, "version-2"); err != nil || info.Finished() {
 		t.Fatalf("the run of version 2: %+v, %v", info, err)

@@ -1206,6 +1206,9 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 				if getErr != nil {
 					return "", 0, nil, "", "", lostRun(o.id, getErr)
 				}
+				if err := joinable(o.id, ri); err != nil {
+					return "", 0, nil, "", "", err
+				}
 				parent = ri.Parent
 				if o.parent != "" && o.parent != parent {
 					return "", 0, nil, "", "", fmt.Errorf("%w: %s: run %s already belongs to parent %q", ErrParentUnavailable, o.parent, o.id, parent)
@@ -1224,6 +1227,14 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 					if p.Finished() {
 						return "", 0, nil, "", "", fmt.Errorf("%w: %s: it has finished", ErrParentUnavailable, parent)
 					}
+				}
+			} else {
+				ri, getErr := k.runs.getInput(ctx, o.id)
+				if getErr != nil {
+					return "", 0, nil, "", "", getErr
+				}
+				if err := joinable(o.id, ri); err != nil {
+					return "", 0, nil, "", "", err
 				}
 			}
 		}

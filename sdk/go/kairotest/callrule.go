@@ -173,7 +173,8 @@ func (s *stuckOn) count(text string) int {
 }
 
 // A run of a call-id rule version unknown here is not driven, by any way
-// the Go SDK drives or replays (ADR 0101, decision 2): Run refuses it,
+// the Go SDK drives or replays (ADR 0101, decision 2): Run and Submit
+// refuse to join it at once, in wait mode too (Await waits for it),
 // Replay stops at its start, a sweep that takes up its drive lease and a
 // signal that settles what it waits for drive nothing; nothing of its tree
 // is written (its drive lease neither), nothing is called, and it is not
@@ -190,7 +191,8 @@ func testCallIDRuleUnknown(t *testing.T, open Opener) {
 			waiting := template(t, open, "tmpl-unknown-"+name, tmplWaiting)
 			finished := template(t, open, "tmpl-unknown-fin-"+name, tmplFinished)
 			c := newChecks()
-			s := checkedOpen(open, c)()
+			opened := checkedOpen(open, c)
+			s := opened()
 			id, fin := "unknown-"+name, "unknown-fin-"+name
 			plant(t, s, waiting, id, tc.start, "", "")
 			plant(t, s, finished, fin, tc.start, "", "")
@@ -222,8 +224,35 @@ func testCallIDRuleUnknown(t *testing.T, open Opener) {
 			}
 			refusedHere := id + ": kairo: run " + id + " is not driven here (" + kairo.CallIDRuleUnknown
 			before := c.treeOf(t, s, id)
+			// Run and Submit drive what they join: refused at once, in
+			// either mode. Await only reads: it waits.
 			_, err = kairo.Run[string](ctx, k, "w", nil, kairo.WithID(id))
 			ruleRefused(t, "Run", err, id)
+			_, err = k.Submit(ctx, "w", nil, kairo.WithID(id))
+			ruleRefused(t, "Submit", err, id)
+			w, err := kairo.Open(ctx, kairo.Options{Store: opened(), Owner: "go-waiting", Observe: stuck.observe})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			kairo.Workflow(w, "w", func(ctx *kairo.Context, _ any) (string, error) {
+				ran.Add(1)
+				return "", nil
+			})
+			if err := w.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			wctx, cancel := context.WithTimeout(ctx, 10*time.Second) // a bound only: refused at once
+			_, err = kairo.Run[string](wctx, w, "w", nil, kairo.WithID(id))
+			ruleRefused(t, "Run (wait mode)", err, id)
+			_, err = w.Submit(wctx, "w", nil, kairo.WithID(id))
+			ruleRefused(t, "Submit (wait mode)", err, id)
+			cancel()
+			actx, cancel := context.WithCancel(ctx)
+			cancel()
+			if _, err := kairo.Await[string](actx, w, id); !errors.Is(err, kairo.ErrStopped) {
+				t.Fatalf("Await (wait mode): %v", err)
+			}
 			res, err := k.Replay(ctx, id)
 			if err != nil || res.Outcome != kairo.ReplayBoundary || res.Boundary == nil || res.Boundary.RunID != id ||
 				res.Boundary.Status != kairo.CallIDRuleUnknown || len(res.Calls) != 1 {

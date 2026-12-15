@@ -72,6 +72,17 @@ func checkCallIDRule(runID string, input json.RawMessage) error {
 	return &CallIDRuleError{RunID: runID, Kind: CallIDRuleUnknown, Reason: fmt.Sprintf("it started with call-id rule version %s, unknown here", v)}
 }
 
+// joinable is nil unless Run or Submit, which drive what they start or
+// join, found ri, run id, unfinished and of a call-id rule version unknown
+// here: refused at once, nothing written (ADR 0101). A finished run's
+// result is read; Await and Get only read, and may wait.
+func joinable(id string, ri RunInfo) error {
+	if ri.Finished() {
+		return nil
+	}
+	return checkCallIDRule(id, ri.Input)
+}
+
 // drivable is nil if this process may drive workflow run id, whose start
 // record is input, by its call-id rule (ADR 0101). Not, it is observed as
 // stuck: a process of an SDK that knows its version drives it.
