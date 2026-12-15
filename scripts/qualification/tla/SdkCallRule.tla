@@ -31,14 +31,19 @@
                 OldTS, others refuse (ADR 0100 as first proposed).
      "own"      each SDK goes on with its own old rule (no judgement).
      "starter"  the start record's family decides: OldTS (TypeScript only;
-                others refuse) or JSON (any SDK).
+                others refuse) or JSON (any SDK) (ADR 0100);
+     "json"     every SDK goes on with the JSON rule (one rule for all).
+
+   DriverIsStarter: the run is driven after the upgrade by an SDK of the
+   family that started it (one language, say). With it, "own" is ADR 0101:
+   the rule of the SDK that drives is the rule the run started with.
 
    Invariants, on facts:
      NotConfused   a call takes only its own result;
      OnceEach      each call's effect happens at most once. *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Rule, MixedBefore
+CONSTANTS Rule, MixedBefore, DriverIsStarter
 
 Families == {"ts", "json"}
 Calls == {"d", "s"}
@@ -59,7 +64,7 @@ vars == <<starter, order, driver, records, made, took, refused, done>>
 Init ==
     /\ starter \in Families
     /\ order \in Orders
-    /\ driver \in Families
+    /\ driver \in IF DriverIsStarter THEN {starter} ELSE Families
     \* Before the upgrade: a subset of the calls recorded, each by the
     \* starter's family (or, MixedBefore, either family).
     /\ \E rec \in SUBSET Calls, by \in [Calls -> Families] :
@@ -81,6 +86,7 @@ Decided ==
     CASE Rule = "promote" ->
             IF Consistent THEN "JSON" ELSE IF driver = "ts" THEN "OldTS" ELSE "refuse"
       [] Rule = "own" -> RuleOf(driver)
+      [] Rule = "json" -> "JSON"
       [] Rule = "starter" ->
             IF starter = "json" THEN "JSON" ELSE IF driver = "ts" THEN "OldTS" ELSE "refuse"
 
