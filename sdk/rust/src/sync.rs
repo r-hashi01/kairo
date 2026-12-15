@@ -6,7 +6,7 @@ use std::any::Any;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskCx, Poll};
 use tokio::sync::Notify;
@@ -202,5 +202,61 @@ impl<T> Future for JoinAll<'_, T> {
                 .map(|o| o.take().expect("joined"))
                 .collect(),
         )
+    }
+}
+
+tokio::task_local! {
+    /// Set in the tasks whose work Active counts.
+    static COUNTED: ();
+}
+
+/// The runtime's work in progress: each task that does its work counts
+/// while it runs, not while it waits for a run, for other work, or for an
+/// action's handler (the application's code). The count at rest is what
+/// the domain models' replays wait for before they check (an event, not a
+/// time); epoch changes with every count.
+#[derive(Default)]
+pub(crate) struct Active {
+    n: AtomicI64,
+    epoch: AtomicU64,
+}
+
+struct Add<'a>(&'a Active, i64);
+
+impl Drop for Add<'_> {
+    fn drop(&mut self) {
+        self.0.add(self.1);
+    }
+}
+
+impl Active {
+    fn add(&self, d: i64) {
+        self.n.fetch_add(d, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn count(&self) -> i64 {
+        self.n.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// f, counted as work while it runs.
+    pub(crate) async fn work<F: Future>(&self, f: F) -> F::Output {
+        self.add(1);
+        let _done = Add(self, -1);
+        COUNTED.scope((), f).await
+    }
+
+    /// f, a wait: not counted while it waits, in a task that is counted.
+    pub(crate) async fn waiting<F: Future>(&self, f: F) -> F::Output {
+        if COUNTED.try_with(|_| ()).is_err() {
+            return f.await;
+        }
+        self.add(-1);
+        let _back = Add(self, 1);
+        f.await
     }
 }

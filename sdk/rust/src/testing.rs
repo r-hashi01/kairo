@@ -18,7 +18,14 @@ pub struct Hooks(pub(crate) Arc<Inner>);
 impl Hooks {
     /// The sweep (runtime.tick): expired leases, due timers, finished trees.
     pub async fn sweep(&self) -> Result<(), Error> {
-        self.0.sweep().await
+        self.0.active.work(self.0.sweep()).await
+    }
+
+    /// The runtime's work in progress here, not counting what waits (for a
+    /// run, other work, or an action's handler), and a number that changes
+    /// whenever it does: at rest, what was started has been done.
+    pub fn active(&self) -> (i64, u64) {
+        (self.0.active.count(), self.0.active.epoch())
     }
 
     /// Fires timer t (as a process that armed it).
@@ -108,8 +115,9 @@ impl Hooks {
         parent: &str,
         token: i32,
     ) -> Result<String, Error> {
-        self.0
-            .drive(
+        let h = &self.0;
+        h.active
+            .work(h.drive(
                 &CancelToken::new(),
                 id,
                 gen.to_string(),
@@ -117,7 +125,7 @@ impl Hooks {
                 input,
                 parent,
                 token,
-            )
+            ))
             .await
     }
 

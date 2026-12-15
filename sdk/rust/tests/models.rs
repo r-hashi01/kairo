@@ -9,9 +9,11 @@
 //! scripts/qualification/sdk-models.sh requires.
 //!
 //! Each trace and seed runs in a runtime of its own on tokio's paused time
-//! (Go's synctest bubble). `quiet` stands for synctest.Wait: every task runs
-//! until it waits; it moves the clock by a millisecond, far below any timer
-//! the models use (Go's synctest.Wait does not move it at all).
+//! (Go's synctest bubble). `settle` stands for synctest.Wait, by events, not
+//! by time: it returns once the runtimes report no work in progress (their
+//! count leaves out what waits: for a run, other work, or a handler), no
+//! handler runs but at its gate, and that stays so while every ready task
+//! runs. Only an operation's work done that way is checked.
 
 mod common;
 
@@ -19,7 +21,7 @@ use kairo_sdk::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -63,8 +65,92 @@ fn bubble<F: Future>(f: F) -> F::Output {
         .block_on(f)
 }
 
+/// Lets the processes go on, at the end (nothing is checked after it).
 async fn quiet() {
     tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+/// The handlers of a world's actions: entered, waiting at their gate (or
+/// for their step's cancellation), and returned.
+#[derive(Default)]
+struct Handlers {
+    entered: AtomicI64,
+    at_gate: AtomicI64,
+    returned: AtomicI64,
+}
+
+impl Handlers {
+    /// A handler's body waiting at its gate: counted as such.
+    async fn at_gate<F: Future>(&self, f: F) -> F::Output {
+        self.at_gate.fetch_add(1, Ordering::SeqCst);
+        let out = f.await;
+        self.at_gate.fetch_sub(1, Ordering::SeqCst);
+        out
+    }
+
+    fn enter(&self) {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn leave(&self) {
+        self.returned.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn state(&self) -> (i64, i64, i64) {
+        (
+            self.entered.load(Ordering::SeqCst),
+            self.at_gate.load(Ordering::SeqCst),
+            self.returned.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Handlers that run, not at their gate.
+    fn running(&self) -> i64 {
+        let (e, g, r) = self.state();
+        e - r - g
+    }
+}
+
+/// Waits until what was started is done, by what the runtimes and handlers
+/// report: the processes' work in progress is `held()` (the work held at the
+/// store's gate: a sweep), no handler runs but at its gate, and none of it
+/// changes while every ready task runs (yields). The clock moves, a
+/// millisecond at a time and at most 30 s (below any timer of the models),
+/// only while that is not so and nothing else moves: something still to
+/// happen waits for time (a timer, a handler that sleeps).
+async fn settle(ks: &[Kairo], handlers: &Handlers, held: impl Fn() -> i64) -> Result<(), String> {
+    let snap = || {
+        let (mut n, mut e) = (0i64, 0u64);
+        for k in ks {
+            let (a, b) = k.hooks().active();
+            n += a;
+            e += b;
+        }
+        (n, e, handlers.state(), held())
+    };
+    let mut waited = 0;
+    loop {
+        let before = snap();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let after = snap();
+        if before != after {
+            continue;
+        }
+        let (n, _, _, h) = after;
+        if n == h && handlers.running() == 0 {
+            return Ok(());
+        }
+        if waited >= 30_000 {
+            return Err(format!(
+                "the processes did not settle: work in progress {n} (held {h}), handlers (entered, at gate, returned) {:?}",
+                handlers.state()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        waited += 1;
+    }
 }
 
 /// A small PCG (the seeds' operations; Go's math/rand gives others).
@@ -144,6 +230,9 @@ struct GenWorld {
     b: Kairo,
     gate_a: Arc<Semaphore>,
     gate_b: Arc<Semaphore>,
+    handlers: Arc<Handlers>,
+    /// A's handler returned (late-outcome's event).
+    returned_a: Arc<AtomicI64>,
     gen1: String,
     run1: HashSet<String>,
     w_gen: &'static str,
@@ -157,6 +246,7 @@ struct GenWorld {
     submitted_b: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn gen_open(
     mem: &Arc<MemStore>,
     now: &NowFn,
@@ -164,6 +254,8 @@ async fn gen_open(
     version: &str,
     gate: Arc<Semaphore>,
     stops: bool,
+    handlers: Arc<Handlers>,
+    returned: Arc<AtomicI64>,
 ) -> Kairo {
     let mut o = common::options(mem.clone(), now);
     o.owner = Some(owner.into());
@@ -175,16 +267,25 @@ async fn gen_open(
         "act",
         Effect::Unprotected,
         move |tc: TaskContext, _: String| {
-            let gate = gate.clone();
+            let (gate, h, returned) = (gate.clone(), handlers.clone(), returned.clone());
             async move {
-                if !stops {
-                    let _ = gate.acquire().await; // A's, of run 1: goes on past its run
-                    return ok("from a".to_string());
-                }
-                tokio::select! { // B's: until the test lets it, or B stops
-                    _ = gate.acquire() => ok("from b".to_string()),
-                    _ = tc.cancelled() => Err(StepError::new("cancelled")),
-                }
+                h.enter();
+                let out = if !stops {
+                    // A's, of run 1: goes on past its run.
+                    let _ = h.at_gate(gate.acquire()).await;
+                    ok("from a".to_string())
+                } else {
+                    h.at_gate(async {
+                        tokio::select! { // B's: until the test lets it, or B stops
+                            _ = gate.acquire() => ok("from b".to_string()),
+                            _ = tc.cancelled() => Err(StepError::new("cancelled")),
+                        }
+                    })
+                    .await
+                };
+                returned.fetch_add(1, Ordering::SeqCst);
+                h.leave();
+                out
             }
         },
         ActionOptions::default(),
@@ -206,8 +307,30 @@ impl GenWorld {
         let mem = Arc::new(MemStore::new());
         let now = common::clock(Arc::new(AtomicI64::new(0)));
         let (gate_a, gate_b) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
-        let a = gen_open(&mem, &now, "a", "v1", gate_a.clone(), false).await;
-        let b = gen_open(&mem, &now, "b", "v2", gate_b.clone(), true).await;
+        let handlers = Arc::new(Handlers::default());
+        let returned_a = Arc::new(AtomicI64::new(0));
+        let a = gen_open(
+            &mem,
+            &now,
+            "a",
+            "v1",
+            gate_a.clone(),
+            false,
+            handlers.clone(),
+            returned_a.clone(),
+        )
+        .await;
+        let b = gen_open(
+            &mem,
+            &now,
+            "b",
+            "v2",
+            gate_b.clone(),
+            true,
+            handlers.clone(),
+            Arc::default(),
+        )
+        .await;
         GenWorld {
             mem,
             now,
@@ -215,6 +338,8 @@ impl GenWorld {
             b,
             gate_a,
             gate_b,
+            handlers,
+            returned_a,
             gen1: String::new(),
             run1: HashSet::new(),
             w_gen: "",
@@ -234,7 +359,7 @@ impl GenWorld {
     async fn begin(&mut self) {
         let a = self.a.clone();
         tokio::spawn(async move { a.run::<String, _>("w", "x", common::id("w")).await });
-        quiet().await;
+        self.settle().await.expect("run 1 began");
         let row = self.mem.get("w").await.unwrap().expect("run 1");
         assert!(!row.generation.is_empty(), "run 1: {row:?}");
         self.gen1 = row.generation;
@@ -246,6 +371,10 @@ impl GenWorld {
             .collect();
         (self.w_gen, self.w_status) = ("1", "running");
         (self.handler_a, self.up_b, self.c_out, self.drive_a) = (true, true, true, true);
+    }
+
+    async fn settle(&self) -> Result<(), String> {
+        settle(&[self.a.clone(), self.b.clone()], &self.handlers, || 0).await
     }
 
     async fn end(&mut self) {
@@ -382,7 +511,11 @@ impl GenWorld {
             }
             _ => return Err(format!("unknown operation {name}")),
         }
-        quiet().await;
+        // What the operation started is done: then it is checked.
+        self.settle().await?;
+        if name == "late-outcomeA" && self.returned_a.load(Ordering::SeqCst) != 1 {
+            return Err("late-outcomeA: A's handler of run 1 did not return".into());
+        }
         if by_a {
             self.generations_apart(name, &before, &self.mem.snapshot())?;
         }
@@ -544,7 +677,8 @@ fn generation_model() {
 //	                    context (#193)
 //
 // held's backoff is a minute and elapse two (Go: a millisecond and ten):
-// quiet moves the clock by a millisecond, which must not pass it.
+// settle may move the clock while something waits for time (at most 30 s),
+// which must not pass the backoff; only elapse does.
 
 const BACKOFF: Duration = Duration::from_secs(60);
 const HELD: &str = "kairo.call/held";
@@ -725,6 +859,7 @@ struct RecWorld {
     found: bool,
     sweeps: usize,
     handled: Arc<Mutex<Handled>>,
+    handlers: Arc<Handlers>,
     completed: usize,
     before: Vec<LeaseRow>,
 }
@@ -750,6 +885,7 @@ impl RecWorld {
             found: false,
             sweeps: 0,
             handled: Arc::default(),
+            handlers: Arc::default(),
             completed: 0,
             before: Vec::new(),
         }
@@ -760,30 +896,42 @@ impl RecWorld {
         o.owner = Some("sdk-recovery-model".into());
         o.lease = Duration::from_secs(3600);
         let k = Kairo::open(o).await.expect("open");
-        let (running, handled, log) =
-            (self.running.clone(), self.handled.clone(), self.log.clone());
+        let (running, handled, log, hs) = (
+            self.running.clone(),
+            self.handled.clone(),
+            self.log.clone(),
+            self.handlers.clone(),
+        );
         k.action(
             "held",
             Effect::Unprotected,
             move |tc: TaskContext, _: String| {
-                let (running, handled, log) = (running.clone(), handled.clone(), log.clone());
+                let (running, handled, log, hs) =
+                    (running.clone(), handled.clone(), log.clone(), hs.clone());
                 async move {
-                    if proc == 1 {
+                    hs.enter();
+                    let out = if proc == 1 {
                         running.add_permits(1);
-                        tc.cancelled().await; // runs until the process closes
-                        return Err(StepError::new("cancelled"));
-                    }
-                    let a = tc.attempt;
-                    let gate = {
-                        let mut h = handled.lock().unwrap();
-                        h.delivered.push(a);
-                        h.gate(a)
+                        hs.at_gate(tc.cancelled()).await; // runs until the process closes
+                        Err(StepError::new("cancelled"))
+                    } else {
+                        let a = tc.attempt;
+                        let gate = {
+                            let mut h = handled.lock().unwrap();
+                            h.delivered.push(a);
+                            h.gate(a)
+                        };
+                        log.add(format!("held delivered {a}"));
+                        hs.at_gate(async {
+                            tokio::select! {
+                                _ = gate.acquire() => ok("ok".to_string()),
+                                _ = tc.cancelled() => Err(StepError::new("cancelled")),
+                            }
+                        })
+                        .await
                     };
-                    log.add(format!("held delivered {a}"));
-                    tokio::select! {
-                        _ = gate.acquire() => ok("ok".to_string()),
-                        _ = tc.cancelled() => Err(StepError::new("cancelled")),
-                    }
+                    hs.leave();
+                    out
                 }
             },
             ActionOptions {
@@ -851,7 +999,8 @@ impl RecWorld {
         k1.submit("root", "x", common::id("root"))
             .await
             .map_err(|e| e.to_string())?;
-        quiet().await;
+        self.k1 = Some(k1.clone());
+        self.settle().await?;
         let kids = k1.children("root").await.map_err(|e| e.to_string())?;
         if kids.len() != 1 {
             return Err(format!("root's children {kids:?}"));
@@ -860,8 +1009,7 @@ impl RecWorld {
         k1.signal(&self.parent_id, "guard-1", &true)
             .await
             .map_err(|e| e.to_string())?;
-        quiet().await;
-        self.k1 = Some(k1);
+        self.settle().await?;
         if self.running.try_acquire().is_err() {
             return Err("held's attempt 1 never reached its handler in the first process".into());
         }
@@ -911,7 +1059,7 @@ impl RecWorld {
                     tokio::spawn(async move {
                         let _ = h.sweep().await;
                     });
-                    quiet().await;
+                    self.settle().await?;
                 }
                 if !self.store.held_sweep() || self.found {
                     return Ok(false);
@@ -957,8 +1105,17 @@ impl RecWorld {
             "replay" | "drive" | "fire" | "deliver" => return Ok(true),
             _ => return Err(format!("unknown operation {op:?}")),
         }
-        quiet().await;
+        // What the operation started is done: then it is checked.
+        self.settle().await?;
         Ok(true)
+    }
+
+    /// settle, over both processes; a sweep held at the store is work
+    /// held there.
+    async fn settle(&self) -> Result<(), String> {
+        let ks: Vec<Kairo> = self.k1.iter().chain(self.k2.iter()).cloned().collect();
+        let store = self.store.clone();
+        settle(&ks, &self.handlers, move || i64::from(store.held_sweep())).await
     }
 
     fn hooks(&self) -> testing::Hooks {

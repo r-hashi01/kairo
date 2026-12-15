@@ -12,7 +12,7 @@ use crate::error::{Error, Internal, StepError, WorkflowError};
 use crate::random::{RandomFn, RandomSource, GENERATED_ID_ATTEMPTS};
 use crate::runtime::{info, or_any, raw, RtState, RunInfo, RunSpec, StepResult, Task, ANY_RUN};
 use crate::store::{LeaseRow, RetryStore, Store};
-use crate::sync::{Busy, BusyGuard, CancelToken};
+use crate::sync::{Active, Busy, BusyGuard, CancelToken};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -281,6 +281,8 @@ pub(crate) struct Inner {
     pub(crate) manual_timers: bool,
     rt: Mutex<RtState>,
     pub(crate) busy: Busy,
+    /// The runtime's work in progress (the models' replays wait on it).
+    pub(crate) active: Active,
     pub(crate) last_sweep: AtomicI64,
     /// A run that settles leases its parent workflow to this process, to be
     /// driven on (suspend mode).
@@ -568,6 +570,7 @@ impl Kairo {
             manual_timers: opts.manual_timers,
             rt: Mutex::new(RtState::default()),
             busy: Busy::default(),
+            active: Active::default(),
             last_sweep: AtomicI64::new(0),
             lease_parents: AtomicBool::new(false),
             settle_hook: AtomicBool::new(false),
@@ -719,12 +722,16 @@ impl Kairo {
             let every = Duration::from_millis(me.lease_ms.max(1) as u64);
             let mut t = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
             loop {
-                if let Err(e) = me.sweep().await {
-                    if !me.bg.is_cancelled() {
-                        me.warn(format!("kairo: sweeping err={e}"));
-                    }
-                }
-                me.recheck().await;
+                me.active
+                    .work(async {
+                        if let Err(e) = me.sweep().await {
+                            if !me.bg.is_cancelled() {
+                                me.warn(format!("kairo: sweeping err={e}"));
+                            }
+                        }
+                        me.recheck().await;
+                    })
+                    .await;
                 tokio::select! {
                     _ = me.sweep_stop.cancelled() => return,
                     _ = t.tick() => {}
@@ -745,42 +752,47 @@ impl Kairo {
         O: DeserializeOwned,
         I: Serialize + ?Sized,
     {
-        let inner = &self.inner;
-        let s = inner.start_run(name, input, &opts).await?;
-        let res = if inner.mode == Mode::Suspend {
-            let mut r = inner
-                .drive(
-                    &CancelToken::new(),
-                    &s.id,
-                    s.gen,
-                    name,
-                    &s.raw,
-                    &s.parent,
-                    s.token,
-                )
-                .await;
-            if let Err(e) = &r {
-                if e.is_driven_elsewhere() {
-                    r = Err(Error::Suspended(String::new()));
-                }
-            }
-            let w = inner.wake_up().await;
-            match (r, w) {
-                (Ok(_), Err(w)) => Err(w),
-                (r, _) => r,
-            }
-        } else {
-            inner.drive_background(
-                s.id.clone(),
-                s.gen,
-                name.to_string(),
-                s.raw,
-                s.parent,
-                s.token,
-            );
-            inner.await_raw(&s.id).await
-        }?;
-        decode(Some(&res))
+        let active = &self.inner.active;
+        active
+            .work(async move {
+                let inner = &self.inner;
+                let s = inner.start_run(name, input, &opts).await?;
+                let res = if inner.mode == Mode::Suspend {
+                    let mut r = inner
+                        .drive(
+                            &CancelToken::new(),
+                            &s.id,
+                            s.gen,
+                            name,
+                            &s.raw,
+                            &s.parent,
+                            s.token,
+                        )
+                        .await;
+                    if let Err(e) = &r {
+                        if e.is_driven_elsewhere() {
+                            r = Err(Error::Suspended(String::new()));
+                        }
+                    }
+                    let w = inner.wake_up().await;
+                    match (r, w) {
+                        (Ok(_), Err(w)) => Err(w),
+                        (r, _) => r,
+                    }
+                } else {
+                    inner.drive_background(
+                        s.id.clone(),
+                        s.gen,
+                        name.to_string(),
+                        s.raw,
+                        s.parent,
+                        s.token,
+                    );
+                    inner.await_raw(&s.id).await
+                }?;
+                decode(Some(&res))
+            })
+            .await
     }
 
     /// Starts workflow `name` and returns its id once the start is recorded,
@@ -792,40 +804,50 @@ impl Kairo {
         input: &I,
         opts: RunOptions,
     ) -> Result<String, Error> {
-        let inner = &self.inner;
-        let s = inner.start_run(name, input, &opts).await?;
-        if inner.mode == Mode::Wait {
-            inner.drive_background(
-                s.id.clone(),
-                s.gen,
-                name.to_string(),
-                s.raw,
-                s.parent,
-                s.token,
-            );
-            return Ok(s.id);
-        }
-        // Its outcome (suspended, failed, ...) is recorded: await_ reads it.
-        let _ = inner
-            .drive(
-                &CancelToken::new(),
-                &s.id,
-                s.gen,
-                name,
-                &s.raw,
-                &s.parent,
-                s.token,
-            )
-            .await;
-        inner.wake_up().await?;
-        Ok(s.id)
+        let active = &self.inner.active;
+        active
+            .work(async move {
+                let inner = &self.inner;
+                let s = inner.start_run(name, input, &opts).await?;
+                if inner.mode == Mode::Wait {
+                    inner.drive_background(
+                        s.id.clone(),
+                        s.gen,
+                        name.to_string(),
+                        s.raw,
+                        s.parent,
+                        s.token,
+                    );
+                    return Ok(s.id);
+                }
+                // Its outcome (suspended, failed, ...) is recorded: await_ reads it.
+                let _ = inner
+                    .drive(
+                        &CancelToken::new(),
+                        &s.id,
+                        s.gen,
+                        name,
+                        &s.raw,
+                        &s.parent,
+                        s.token,
+                    )
+                    .await;
+                inner.wake_up().await?;
+                Ok(s.id)
+            })
+            .await
     }
 
     /// Workflow id's result once it has finished. In wait mode it waits; in
     /// suspend mode it does not: Suspended while it has not finished.
     pub async fn await_<O: DeserializeOwned>(&self, id: &str) -> Result<O, Error> {
-        let res = self.inner.await_raw(id).await?;
-        decode(Some(&res))
+        let active = &self.inner.active;
+        active
+            .work(async move {
+                let res = self.inner.await_raw(id).await?;
+                decode(Some(&res))
+            })
+            .await
     }
 
     /// Sends a signal to the first wait for it in workflow id that has not
@@ -851,8 +873,13 @@ impl Kairo {
         payload: &P,
         opts: SignalOptions,
     ) -> Result<SignalReceipt, Error> {
-        let data = serde_json::to_string(payload)?;
-        self.inner.send_signal(id, name, data, opts).await
+        let active = &self.inner.active;
+        active
+            .work(async move {
+                let data = serde_json::to_string(payload)?;
+                self.inner.send_signal(id, name, data, opts).await
+            })
+            .await
     }
 
     /// Cancels workflow id: the calls it waits for are cancelled with it. It
@@ -860,46 +887,51 @@ impl Kairo {
     /// cancelled is a success; one already completed or failed RunSettled
     /// (ADR 0061).
     pub async fn cancel(&self, id: &str) -> Result<(), Error> {
-        let inner = &self.inner;
-        // Stop this process's replay first, so a child cancellation cannot
-        // make the function record a failure before the durable parent
-        // cancellation.
-        let (req, created) = {
-            let mut k = lock(&inner.k);
-            let (req, created) = match k.cancel_reqs.get(id) {
-                Some(r) => (r.clone(), false),
-                None => {
-                    let r = Arc::new(CancelRequest::default());
-                    k.cancel_reqs.insert(id.to_string(), r.clone());
-                    (r, true)
+        let active = &self.inner.active;
+        active
+            .work(async move {
+                let inner = &self.inner;
+                // Stop this process's replay first, so a child cancellation cannot
+                // make the function record a failure before the durable parent
+                // cancellation.
+                let (req, created) = {
+                    let mut k = lock(&inner.k);
+                    let (req, created) = match k.cancel_reqs.get(id) {
+                        Some(r) => (r.clone(), false),
+                        None => {
+                            let r = Arc::new(CancelRequest::default());
+                            k.cancel_reqs.insert(id.to_string(), r.clone());
+                            (r, true)
+                        }
+                    };
+                    if let Some(d) = k.driving.values_mut().find(|d| d.id == id) {
+                        d.cancel_req = Some(req.clone());
+                        d.token.cancel();
+                    }
+                    (req, created)
+                };
+                let _done = created.then(|| {
+                    let inner = inner.clone();
+                    let req = req.clone();
+                    let id = id.to_string();
+                    Unmark(move || {
+                        req.done.cancel();
+                        let mut k = lock(&inner.k);
+                        if k.cancel_reqs.get(&id).is_some_and(|r| Arc::ptr_eq(r, &req)) {
+                            k.cancel_reqs.remove(&id);
+                        }
+                    })
+                });
+                let never = CancelToken::new();
+                inner.cancel_tree(&never, id, "").await?;
+                let ri = inner.wait(id, &never).await?;
+                req.ok.store(true, Ordering::SeqCst);
+                if ri.status == "cancelled" {
+                    return Ok(());
                 }
-            };
-            if let Some(d) = k.driving.values_mut().find(|d| d.id == id) {
-                d.cancel_req = Some(req.clone());
-                d.token.cancel();
-            }
-            (req, created)
-        };
-        let _done = created.then(|| {
-            let inner = inner.clone();
-            let req = req.clone();
-            let id = id.to_string();
-            Unmark(move || {
-                req.done.cancel();
-                let mut k = lock(&inner.k);
-                if k.cancel_reqs.get(&id).is_some_and(|r| Arc::ptr_eq(r, &req)) {
-                    k.cancel_reqs.remove(&id);
-                }
+                Err(Error::RunSettled(format!("workflow {id} is {}", ri.status)))
             })
-        });
-        let never = CancelToken::new();
-        inner.cancel_tree(&never, id, "").await?;
-        let ri = inner.wait(id, &never).await?;
-        req.ok.store(true, Ordering::SeqCst);
-        if ri.status == "cancelled" {
-            return Ok(());
-        }
-        Err(Error::RunSettled(format!("workflow {id} is {}", ri.status)))
+            .await
     }
 
     /// Describes run id (a workflow or a call).
@@ -916,19 +948,24 @@ impl Kairo {
     /// workflows whose calls settle, and returns once that is done, with
     /// when something is next to do (unix ms; None: nothing).
     pub async fn tick(&self) -> Result<Option<i64>, Error> {
-        let inner = &self.inner;
-        let _slot = inner.tick_slot.lock().await;
-        inner.sweep().await?;
-        inner.settle().await;
-        let Some(at) = inner.next_wake().await? else {
-            return Ok(None);
-        };
-        if inner.mode == Mode::Suspend {
-            if let Some(w) = &inner.wake_fn {
-                w(at)?;
-            }
-        }
-        Ok(Some(at))
+        let active = &self.inner.active;
+        active
+            .work(async move {
+                let inner = &self.inner;
+                let _slot = inner.tick_slot.lock().await;
+                inner.sweep().await?;
+                inner.settle().await;
+                let Some(at) = inner.next_wake().await? else {
+                    return Ok(None);
+                };
+                if inner.mode == Mode::Suspend {
+                    if let Some(w) = &inner.wake_fn {
+                        w(at)?;
+                    }
+                }
+                Ok(Some(at))
+            })
+            .await
     }
 
     /// Stops serving actions and driving workflows, as a process that stops
@@ -1410,7 +1447,8 @@ impl Inner {
         tokio::spawn(async move {
             let _g = BusyGuard(&me.bg_tasks);
             let r = me
-                .drive(&me.bg, &id, gen, &name, &input, &parent, token)
+                .active
+                .work(me.drive(&me.bg, &id, gen, &name, &input, &parent, token))
                 .await;
             me.k().owned.remove(&key);
             me.log_drive(&id, r.err());
@@ -1640,12 +1678,16 @@ impl Inner {
                 self_cancelled.clone(),
             );
             tokio::spawn(async move {
-                if let Ok(r) = me.wait(&id, &c).await {
-                    if r.status == "cancelled" {
-                        sc.store(true, Ordering::SeqCst);
-                        c.cancel();
-                    }
-                }
+                me.active
+                    .work(async {
+                        if let Ok(r) = me.wait(&id, &c).await {
+                            if r.status == "cancelled" {
+                                sc.store(true, Ordering::SeqCst);
+                                c.cancel();
+                            }
+                        }
+                    })
+                    .await
             });
         }
         let ctx = Context::new(
@@ -1693,7 +1735,7 @@ impl Inner {
                     return Err(err);
                 }
                 if let Some(req) = cancel_req {
-                    req.done.cancelled().await;
+                    self.active.waiting(req.done.cancelled()).await;
                     if req.ok.load(Ordering::SeqCst) {
                         return self.workflow_outcome(&stop, &id, None).await;
                     }
@@ -2048,48 +2090,60 @@ impl Inner {
             self.bg_tasks.add();
         }
         let me = self.clone();
+        let counted = self.clone();
         tokio::spawn(async move {
-            let _g = BusyGuard(&me.bg_tasks);
-            let _unwake = {
-                let (me, id) = (me.clone(), id.clone());
-                Unmark(move || {
-                    me.k().waking.remove(&id);
+            counted
+                .active
+                .work(async move {
+                    let _g = BusyGuard(&me.bg_tasks);
+                    let _unwake = {
+                        let (me, id) = (me.clone(), id.clone());
+                        Unmark(move || {
+                            me.k().waking.remove(&id);
+                        })
+                    };
+                    let ri = match me.get_info(&id).await {
+                        Ok(ri)
+                            if !me.bg.is_cancelled()
+                                && ri.plan == PLAN_WORKFLOW
+                                && !ri.finished() =>
+                        {
+                            ri
+                        }
+                        _ => return,
+                    };
+                    let mut gen = ri.generation.clone();
+                    if gen.is_empty() {
+                        match me.ensure_generation(&id).await {
+                            Ok(g) => gen = g,
+                            Err(_) => return,
+                        }
+                    }
+                    let Some((name, _, input)) = workflow_of(ri.input.as_deref()) else {
+                        return;
+                    };
+                    // Driven here already: by this run's drive, not an earlier run's
+                    // of the id (ADR 0097).
+                    let key = drive_key(&id, &gen);
+                    {
+                        let mut k = me.k();
+                        if k.owned.contains(&key) || k.driving_ids.contains(&key) || me.closing() {
+                            return;
+                        }
+                        k.owned.insert(key.clone());
+                    }
+                    let _unown = {
+                        let (me, key) = (me.clone(), key.clone());
+                        Unmark(move || {
+                            me.k().owned.remove(&key);
+                        })
+                    };
+                    let r = me
+                        .drive(&me.bg, &id, gen, &name, &input, &ri.parent, 0)
+                        .await;
+                    me.log_drive(&id, r.err());
                 })
-            };
-            let ri = match me.get_info(&id).await {
-                Ok(ri) if !me.bg.is_cancelled() && ri.plan == PLAN_WORKFLOW && !ri.finished() => ri,
-                _ => return,
-            };
-            let mut gen = ri.generation.clone();
-            if gen.is_empty() {
-                match me.ensure_generation(&id).await {
-                    Ok(g) => gen = g,
-                    Err(_) => return,
-                }
-            }
-            let Some((name, _, input)) = workflow_of(ri.input.as_deref()) else {
-                return;
-            };
-            // Driven here already: by this run's drive, not an earlier run's
-            // of the id (ADR 0097).
-            let key = drive_key(&id, &gen);
-            {
-                let mut k = me.k();
-                if k.owned.contains(&key) || k.driving_ids.contains(&key) || me.closing() {
-                    return;
-                }
-                k.owned.insert(key.clone());
-            }
-            let _unown = {
-                let (me, key) = (me.clone(), key.clone());
-                Unmark(move || {
-                    me.k().owned.remove(&key);
-                })
-            };
-            let r = me
-                .drive(&me.bg, &id, gen, &name, &input, &ri.parent, 0)
-                .await;
-            me.log_drive(&id, r.err());
+                .await
         });
     }
 
@@ -2109,45 +2163,51 @@ impl Inner {
         }
         self.redrives.add();
         let me = self.clone();
+        let counted = self.clone();
         tokio::spawn(async move {
-            let _done = {
-                let (me, id) = (me.clone(), id.clone());
-                Unmark(move || {
-                    me.k().redriving.remove(&id);
-                    me.redrives.done();
-                })
-            };
-            loop {
-                me.k().again.remove(&id);
-                let ri = match me.get_info(&id).await {
-                    Ok(ri) if ri.plan == PLAN_WORKFLOW && !ri.finished() => ri,
-                    _ => return,
-                };
-                let Some((name, _, input)) = workflow_of(ri.input.as_deref()) else {
-                    return;
-                };
-                // Driven here already: by this run's drive, not an earlier
-                // run's of the id (ADR 0097).
-                let mut gen = ri.generation.clone();
-                if gen.is_empty() {
-                    match me.ensure_generation(&id).await {
-                        Ok(g) => gen = g,
-                        Err(_) => return,
+            counted
+                .active
+                .work(async move {
+                    let _done = {
+                        let (me, id) = (me.clone(), id.clone());
+                        Unmark(move || {
+                            me.k().redriving.remove(&id);
+                            me.redrives.done();
+                        })
+                    };
+                    loop {
+                        me.k().again.remove(&id);
+                        let ri = match me.get_info(&id).await {
+                            Ok(ri) if ri.plan == PLAN_WORKFLOW && !ri.finished() => ri,
+                            _ => return,
+                        };
+                        let Some((name, _, input)) = workflow_of(ri.input.as_deref()) else {
+                            return;
+                        };
+                        // Driven here already: by this run's drive, not an earlier
+                        // run's of the id (ADR 0097).
+                        let mut gen = ri.generation.clone();
+                        if gen.is_empty() {
+                            match me.ensure_generation(&id).await {
+                                Ok(g) => gen = g,
+                                Err(_) => return,
+                            }
+                        }
+                        if me.k().driving_ids.contains(&drive_key(&id, &gen)) {
+                            return;
+                        }
+                        // Suspended again, failed (recorded), cancelled, driven
+                        // elsewhere, or of a version not here.
+                        let _ = me
+                            .drive(&CancelToken::new(), &id, gen, &name, &input, &ri.parent, 0)
+                            .await;
+                        let more = me.k().again.contains(&id);
+                        if !more || me.closing() {
+                            return;
+                        }
                     }
-                }
-                if me.k().driving_ids.contains(&drive_key(&id, &gen)) {
-                    return;
-                }
-                // Suspended again, failed (recorded), cancelled, driven
-                // elsewhere, or of a version not here.
-                let _ = me
-                    .drive(&CancelToken::new(), &id, gen, &name, &input, &ri.parent, 0)
-                    .await;
-                let more = me.k().again.contains(&id);
-                if !more || me.closing() {
-                    return;
-                }
-            }
+                })
+                .await
         });
     }
 
@@ -2171,7 +2231,7 @@ impl Inner {
     pub(crate) async fn settle(&self) {
         loop {
             self.idle().await;
-            self.redrives.idle().await;
+            self.active.waiting(self.redrives.idle()).await;
             if self.busy.count() == 0 {
                 return;
             }

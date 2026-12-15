@@ -281,14 +281,14 @@ impl Inner {
         let inner = self.clone();
         tokio::spawn(async move {
             let _g = BusyGuard(&inner.busy);
-            f.await;
+            inner.active.work(f).await;
         });
     }
 
     /// Returns once the work started here (steps, timers that fired) is
     /// done, including work that work started.
     pub(crate) async fn idle(&self) {
-        self.busy.idle().await;
+        self.active.waiting(self.busy.idle()).await;
     }
 
     pub(crate) fn plan(&self, name: &str) -> Option<Compiled> {
@@ -412,18 +412,22 @@ impl Inner {
         if ok(&now.status) {
             return Ok(now);
         }
-        loop {
-            tokio::select! {
-                ri = rx.recv() => {
-                    if let Some(ri) = ri {
-                        if ok(&ri.status) {
-                            return Ok(ri);
+        self.active
+            .waiting(async {
+                loop {
+                    tokio::select! {
+                        ri = rx.recv() => {
+                            if let Some(ri) = ri {
+                                if ok(&ri.status) {
+                                    return Ok(ri);
+                                }
+                            }
                         }
+                        _ = stop.cancelled() => return Err(Error::Stopped(String::new())),
                     }
                 }
-                _ = stop.cancelled() => return Err(Error::Stopped(String::new())),
-            }
-        }
+            })
+            .await
     }
 
     /// Tells the waiters of a run that settled; in suspend mode, drives on
@@ -1478,7 +1482,11 @@ impl Inner {
             input: c.input.as_ref().map(|i| i.get().to_string()),
         };
         // A panic is the step's definite failure.
-        let res = match CatchUnwind(Box::pin(self.serve(&token, &t))).await {
+        let res = match self
+            .active
+            .waiting(CatchUnwind(Box::pin(self.serve(&token, &t))))
+            .await
+        {
             Ok(r) => r,
             Err(p) => StepResult {
                 err: p,
