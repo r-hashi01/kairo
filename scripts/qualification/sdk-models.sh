@@ -5,11 +5,13 @@
 # model once and writes its traces to a temporary directory, which must be
 # the same as the traces kept in sdk/testdata/models/ (language-common, ADR
 # 0098). Then each SDK replays the kept traces of the models it covers,
-# with its fixed seeds, on its own implementation.
+# with its fixed seeds, on its own implementation. A model no SDK replays
+# yet (identity, ADR 0099) is still checked by TLC against its kept traces.
 #
 # Writing the traces again is another operation, done when a model changes:
 #   scripts/qualification/tlc-sdk-recovery.sh     (writes sdk/testdata/models/recovery)
 #   scripts/qualification/tlc-sdk-generation.sh   (writes sdk/testdata/models/generation)
+#   scripts/qualification/tlc-sdk-identity.sh     (writes sdk/testdata/models/identity)
 #
 #   scripts/qualification/sdk-models.sh [sdk...]   (default: every SDK below)
 #
@@ -102,7 +104,7 @@ for sdk in "${sdks[@]}"; do
 done
 
 echo "== TLC"
-for m in recovery generation; do
+for m in recovery generation identity; do
 	"$root/scripts/qualification/tlc-sdk-$m.sh" "$work/models/$m" >"$work/tlc-$m.log" 2>&1 ||
 		{ cat "$work/tlc-$m.log" >&2; fail "TLC: the $m model"; }
 	grep -E 'states found|breaks' "$work/tlc-$m.log"

@@ -199,6 +199,75 @@ go test -race -tags qualification ./sdk/go -run '^TestSDKGenerationQualification
 - シード 1000 列も、TypeScript（4354 手）と Python（4455 手）の両方で、SQLite で通りました。
 - 行を消す故障では、Go と違い、シード 30 列は落ちませんでした。シードの乱数が言語ごとに違うためです。この故障は、old204 の軌跡が検出します。
 
+
+## 実行の同一性のドメインモデル（ADR 0097・0099）
+
+`tla/SdkRunIdentity.tla` は、実行の同一性を 3 つに分けて識別するモデルです。
+
+| 識別するもの | 手段 |
+|---|---|
+| どの実行か | RunID と世代（ADR 0097） |
+| どの呼び出しか | 呼び出しの ID（ADR 0049。規則は変えない） |
+| 同じ依頼か | 数の情報を失わない正規形のダイジェスト（ADR 0099 の決定項 6） |
+
+ADR 0099 の決定項 4 の 4 つの不変条件を、1 つのモデルで同時に検査します。
+
+```sh
+scripts/qualification/tlc-sdk-identity.sh   # 検査し、12 本の軌跡を sdk/testdata/models/identity/ に書く
+```
+
+### 状態
+
+- **ワークフロー W：** 版 v1 では、入力が大きいとき（big）に人の承認を待ちます。版 v2 と小さい入力（small）では待ちません。その後、入力で支払い P（実の作用）を呼び、P の結果で完了します。
+- **呼び出しの ID の衝突：** 9007199254740992（big1）と 9007199254740993（big2）は、呼び出しの ID の正規形では区別できず、同じ枠 "big" になります。ダイジェストは両者を区別します。モデルでは、入力のダイジェストを入力そのもので表します。
+- **始まり：** W の実行 1（v1、big1）が動いています。
+- **環境の操作：**
+
+| 操作 | 内容 |
+|---|---|
+| `submit`・`check` | 2 つの投入者が、`Reqs` のどれかの依頼で、W の ID を 1 回ずつ投入する。kairod を通すと、投入（既存の世代を知るか、実行を作る）と開始時の情報の照合は別の操作になる。埋め込み SDK では 1 つのトランザクションで、その振る舞いはモデルに含まれる。同時に投入すると、一方が実行を作り、他方が照合する |
+| `foreign` | P の呼び出しの ID に、外から big2 で実行を作る（親の明示。ADR 0065）。呼び出しの ID の衝突 |
+| `corrupt` | 新しい形式の、終わった呼び出しの記録が、ダイジェストを失う |
+| `restart` | プロセスが再起動する。駆動は失われ、ハンドラーの作用は続く。終わった呼び出しの入力は読めない（kairod の終了マーカーは入力を持たない。ADR 0080） |
+| `cancel`・`remove` | 実行 1 が終わり、木が消される。その後、投入者が実行 2 を作れる。kairod を通した照合の途中で世代が入れ替わり、実行 1 の木のハンドラーが遅れて戻る |
+
+- **旧い形式からの始まり（`LegacyStart`）：** 実行 1 はダイジェストの前に始まり、P は旧い形式の記録（ダイジェストも入力もない）で終わっています。その後、更新して再起動し、リプレイが P に到達します。
+
+### 不変条件
+
+| 不変条件 | 内容 |
+|---|---|
+| `StartInfoKept` | 開始時の情報の不変性。実行は、開始時の入力でだけ支払い、開始時の版と入力が承認を要するなら、承認の後にだけ支払う |
+| `ResubmissionConsistent` | 再投入の整合性。投入者は、自分の入力で始まった実行にだけ合流する。駆動は、自分の入力で作られた呼び出しの結果だけを使う（旧い形式の記録は例外） |
+| `GenerationsApart` | 世代の分離。旧実行の遅れた結果が、新しい実行の呼び出しを変えない |
+| `ConfirmedResultReused` | 確定結果の再利用。実行の支払いは 1 回だけ出る。正しいリプレイは、終わった支払いで止まらない |
+
+### 規則と反例
+
+規則は、決めたとおりのとき TRUE です。1 つだけ FALSE にすると、旧い規則か、退けた案に戻ります。
+
+| 設定 | 戻す規則 | 結果 |
+|---|---|---|
+| `SdkRunIdentity.cfg` | なし | `TypeOK`・`RunIdentity`（4 つすべて）が 547,507 状態で成り立つ |
+| `SdkRunIdentityLegacy.cfg` | なし（旧い形式からの始まり） | 同じく 38,193 状態で成り立つ |
+| `SdkRunIdentityNoKeepStart.cfg` | 再投入が、自分の依頼で実行を駆動する（#211 で見つかった、4 SDK に共通の不具合） | 4 手で `StartInfoKept` を破る。版だけ違う再投入（v2）が合流し、承認を待たずに支払う |
+| `SdkRunIdentityNoCheckResubmit.cfg` | 再投入を照合しない | 2 手で `ResubmissionConsistent` を破る。big2 の再投入が big1 の実行に合流する |
+| `SdkRunIdentityNoLossless.cfg` | 呼び出しの ID の正規形で比べる | 2 手で `ResubmissionConsistent` を破る。big2 が big1 と一致したことになる |
+| `SdkRunIdentityNoCheckCall.cfg` | 既存の呼び出しを、ID だけで使う | 5 手で `ResubmissionConsistent` を破る。外から big2 で作られた P の結果を、big1 の実行が使う |
+| `SdkRunIdentityNoKeepDigest.cfg` | 未完了の実行の入力だけで照合する（#213 で退けた案） | 8 手で `ConfirmedResultReused` を破る。支払いの後に再起動すると、リプレイが終わった P を照合できずに止まる |
+| `SdkRunIdentityNoSameGen.cfg` | kairod を通した照合で、世代を確かめない | 5 手で `ResubmissionConsistent` を破る。投入が世代 1 を見た後、世代 2 が投入者と同じ入力で作られ、その情報との照合で世代 1 に合流する |
+| `SdkRunIdentityNoLegacyByFormat.cfg` | ダイジェストがなければ、形式によらず旧い記録の例外を当てる | 6 手で `ResubmissionConsistent` を破る。外から作られた P のダイジェストが壊れ、その結果を big1 の実行が使う |
+| `SdkRunIdentityNoLegacyException.cfg` | 旧い形式の記録を照合不能とする | 3 手で `ConfirmedResultReused` を破る。更新の後のリプレイが、旧い形式の P で止まる |
+| `SdkRunIdentityNoStopUnverifiable.cfg` | 不一致や照合不能のとき、呼び出しを作り直す | 9 手で `ConfirmedResultReused` を破る。P のダイジェストが壊れた後、再起動したリプレイが支払いをもう一度出す |
+| `SdkRunIdentityNoCheckGen.cfg` | ハンドラーの結果を、枠の呼び出しに適用する（ADR 0097 の前の規則） | 7 手で `GenerationsApart` を破る。実行 1 の木のハンドラーが、削除と実行 2 の作成の後に戻り、実行 2 の P を完了させる |
+| `SdkRunIdentityCompletes.cfg` | なし | 正の確認の軌跡（`sdk-identity-completes.json`）。承認、支払い、再起動の後、リプレイが終わった P の結果を使って完了する |
+| `SdkRunIdentityCompletesLegacy.cfg` | なし（旧い形式からの始まり） | 正の確認の軌跡（`sdk-identity-completes-legacy.json`）。更新の後、リプレイが旧い形式の P の結果を使って完了する |
+
+### 範囲
+
+- 各 SDK での再生は、まだつないでいません（ADR 0099 の実装の後）。`sdk-models.sh` は、TLC の軌跡と、置いてある軌跡が一致することだけを確かめます。
+- 埋め込み SDK は、終わった呼び出しの入力を、木を消すまで持ちます。そのため、`NoKeepDigest`・`NoSameGen` と、旧い形式の記録の 2 本（`NoLegacyException`・`CompletesLegacy`）は、kairod に接続する形の軌跡です。
+- モデルは、同じ ID の実行を 2 つまでに、投入者を 2 つに、環境の操作をそれぞれ 1 回に限っています。
 ## 3 つの SDK に共通の検証（`sdk-models.sh`）
 
 ```sh
@@ -207,9 +276,9 @@ scripts/qualification/sdk-models.sh go ts      # 一部の SDK だけ
 KAIRO_SDK_PG_DSN=... KAIRO_SDK_PG_MODULE=... KAIRO_PYTHON=... scripts/qualification/sdk-models.sh
 ```
 
-- **TLC：** 各モデル（`SdkRecovery`、`SdkGeneration`）を 1 回だけ検査し、軌跡を一時的な場所に書きます。検証は、リポジトリの中を何も書き換えません。
+- **TLC：** 各モデル（`SdkRecovery`、`SdkGeneration`、`SdkRunIdentity`）を 1 回だけ検査し、軌跡を一時的な場所に書きます。検証は、リポジトリの中を何も書き換えません。
 - **軌跡の照合：** 一時的な場所の軌跡と、`sdk/testdata/models/` に置いた軌跡が違えば失敗します。
-- **軌跡の書き直し：** 検証とは別の操作です。モデルを変えたら、`tlc-sdk-recovery.sh` と `tlc-sdk-generation.sh` を引数なしで流して `sdk/testdata/models/` に書き直し、コミットします。
+- **軌跡の書き直し：** 検証とは別の操作です。モデルを変えたら、`tlc-sdk-recovery.sh`・`tlc-sdk-generation.sh`・`tlc-sdk-identity.sh` を引数なしで流して `sdk/testdata/models/` に書き直し、コミットします。
 - **再生が実行されなければ失敗：** 名前を挙げた（または既定のすべての）SDK が、再生を 1 つも実行しなければ失敗します。テストがすべて飛ばされた場合も、対象のテストが 0 件だった場合も同じです。`KAIRO_SDK_PG_DSN` を付けたときは、TypeScript と Python の PostgreSQL での再生も実行されなければ失敗します。
 - **各 SDK の再生：** 各 SDK が、自分の受け持つモデルの軌跡を再生します。
   - Go は、復旧と世代の 2 つのモデルを受け持ちます。
