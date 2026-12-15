@@ -835,10 +835,76 @@ class IdentityCases:
 
             hooked.then = then
             hooked.armed = True
-            with self.assertRaises(ResultLostError):  # type: ignore[attr-defined]
-                await k.run("echo", "first", id=id)
-            self.assertEqual(errors, [])  # type: ignore[attr-defined]
+
+            async def submission() -> Any:
+                SUBMISSION.set(True)  # this task, and what it starts, only
+                return await k.run("echo", "first", id=id)
+
+            try:
+                got = await asyncio.ensure_future(submission())
+            except ResultLostError:
+                got = None
             self.assertFalse(hooked.armed, "the run was not replaced")  # type: ignore[attr-defined]
+            # Replaced by the submission's own transaction or read, after which
+            # its result is read: of the run it was checked with, gone.
+            self.assertIsNone(got, f"replaced at {hooked.by}, the submission was given {got!r}")  # type: ignore[attr-defined]
+            self.assertEqual(errors, [])  # type: ignore[attr-defined]
+        finally:
+            await k.close()
+            await other.close()
+
+    def test_result_is_never_of_another_run(self) -> None:
+        """Replaced at another task's read of the run (a wake on a NOTIFY of
+        PostgreSQL, #219's CI), the submission may have read its own run's
+        result first: given that (run 1's), or ResultLostError; never run
+        2's result (ADR 0097, 0099)."""
+        self.run_async(self._result_is_never_of_another_run)
+
+    async def _result_is_never_of_another_run(self) -> None:
+        id = "never-another"
+        hooked = Hooked(await self.open_store(id), id, True, anyone=True)
+
+        async def define(store: Any) -> Kairo:
+            k = await self.process(store, mode="wait")
+
+            @k.workflow("echo")
+            async def echo(ctx, x):
+                return "echo " + x
+
+            await k.start()
+            return k
+
+        k = await define(hooked)
+        other = await define(await self.open_store(id))
+        background: list[Any] = []
+        inner_with_run = hooked.with_run
+
+        async def with_run(run_id: str, fn: Callable[[RunRow | None], Any]) -> Any:
+            out = await inner_with_run(run_id, fn)
+            if hooked.found and hooked.armed and not background:
+                # Another task reads the run first, and replaces it.
+                background.append(asyncio.ensure_future(hooked.get(run_id)))
+                await asyncio.sleep(0)
+            return out
+
+        hooked.with_run = with_run  # type: ignore[method-assign]
+        try:
+            self.assertEqual(await k.run("echo", "first", id=id), "echo first")  # type: ignore[attr-defined]
+
+            async def then() -> None:
+                await hooked.inner.remove_finished(int(time.time() * 1000) + 3600_000, 100)
+                self.assertEqual(await other.run("echo", "second", id=id), "echo second")  # type: ignore[attr-defined]
+
+            hooked.then = then
+            hooked.armed = True
+            try:
+                got: Any = await k.run("echo", "first", id=id)
+            except ResultLostError:
+                got = None
+            for b in background:
+                await b
+            self.assertFalse(hooked.armed, "the run was not replaced")  # type: ignore[attr-defined]
+            self.assertIn(got, ("echo first", None), f"replaced at {hooked.by}")  # type: ignore[attr-defined]
         finally:
             await k.close()
             await other.close()
@@ -1580,18 +1646,34 @@ class Drifting(dict):  # type: ignore[type-arg]
         return [("n", BIG1 + self.calls - 1)]
 
 
+# The submission a Hooked store watches: set in its task only. Other work of
+# the process (a wake on a NOTIFY of PostgreSQL, a drive in the background)
+# reads the run too, and must not be taken for it (#219's CI).
+SUBMISSION: contextvars.ContextVar[bool] = contextvars.ContextVar("submission", default=False)
+
+
 class Hooked:
     """Runs then once, once armed: right after the first transaction on id
     that found a run of it, or (after_read) right after the read of id that
-    follows that transaction."""
+    follows that transaction; both by the submission (SUBMISSION), unless
+    anyone is set. by says which task's read or transaction it was."""
 
-    def __init__(self, store: Any, id: str, after_read: bool) -> None:
+    def __init__(self, store: Any, id: str, after_read: bool, anyone: bool = False) -> None:
         self.inner = store
         self.id = id
         self.after_read = after_read
+        self.anyone = anyone
         self.armed = False
         self.found = False
+        self.by = ""
         self.then: Callable[[], Any] = lambda: None
+
+    def _ours(self) -> bool:
+        return self.anyone or SUBMISSION.get()
+
+    def _mark(self, what: str) -> None:
+        t = asyncio.current_task()
+        self.by = f"{what} in {'the submission' if SUBMISSION.get() else 'another task'} ({t.get_name() if t else '-'})"
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)
@@ -1604,17 +1686,19 @@ class Hooked:
             return fn(row)
 
         out = await self.inner.with_run(id, seen)
-        if found[0] and id == self.id and self.armed:
+        if found[0] and id == self.id and self.armed and self._ours():
             if not self.after_read:
                 self.armed = False
+                self._mark("the transaction")
                 await self.then()
             self.found = True
         return out
 
     async def get(self, id: str) -> RunRow | None:
         row = await self.inner.get(id)
-        if id == self.id and self.after_read and self.found and self.armed:
+        if id == self.id and self.after_read and self.found and self.armed and self._ours():
             self.armed = False
+            self._mark("a read")
             await self.then()
         return row
 
