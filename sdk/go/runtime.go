@@ -389,7 +389,42 @@ type runSpec struct {
 	then []wasmcore.Event
 	// initialSignal is the kairod form of then for an early wait (ADR 0071).
 	initialSignal *remoteSignalRequest
+	// request is what the run is made for (ADR 0099): embedded, a new run's
+	// row keeps its digest. With check, a run of the id found is checked
+	// with it, in the transaction that finds it: one made for another
+	// request (or that cannot be checked) is refused, and nothing changes.
+	request *request
+	check   bool
+	// reach, if set, is the reach of this run by its parent's replay (ADR
+	// 0062): published once the transaction that checked the run with
+	// request, or made it, has committed; not before, and not if it did
+	// not. In that transaction the start itself says the parent's replay
+	// reached it.
+	reach *reachMark
+	// submitted: a submission from outside a drive (Run, Submit). A run it
+	// finds is refused, before anything of it is written, if it is under
+	// another parent than spec.parent (when one is given); and a run made
+	// before generations it joins is given one only if its parent, while
+	// it runs, can still have it (GuardParent): every refusal of the
+	// submission leaves it as it was (ADR 0065, 0099).
+	submitted bool
+	// needParentGen: the parent has no generation yet; a run is not made
+	// under it here (errParentGenNeeded), but one there is checked.
+	needParentGen bool
 }
+
+// reachMark is a reach a start publishes after its transaction committed
+// (runSpec.reach): of the child run by a replay of the parent run of
+// generation gen; on, once it did.
+type reachMark struct {
+	gen string
+	on  bool
+}
+
+// errParentGenNeeded: the run is to be made under a parent made before
+// generations, which is given one first (ADR 0097), then the start tried
+// again. Nothing was written.
+var errParentGenNeeded = errors.New("kairo: the parent is given a generation first")
 
 // run starts a run of plan, or finds it: a run id is an idempotency key.
 func (r *runtime) run(ctx context.Context, plan string, input any, runID string, spec runSpec) (existing bool, err error) {
@@ -408,14 +443,15 @@ func (r *runtime) run(ctx context.Context, plan string, input any, runID string,
 			return false, err
 		}
 	}
-	existing, err = r.process(ctx, runID, anyRun, append([]wasmcore.Event{ev}, spec.then...), &startInfo{plan: p, at: at, runSpec: spec})
-	if err != nil && !errors.Is(err, errStaleRun) {
-		// Two processes starting one id at once: the one that lost finds it.
+	events := append([]wasmcore.Event{ev}, spec.then...)
+	start := &startInfo{plan: p, at: at, runSpec: spec}
+	existing, err = r.process(ctx, runID, anyRun, events, start)
+	if err != nil && !errors.Is(err, errStaleRun) && !refused(err) {
+		// Two processes starting one id at once: the one that lost finds it,
+		// in a transaction of its own, where it is checked with the run it
+		// finds (ADR 0099), not taken as its own.
 		if row, gerr := r.store.Get(ctx, runID); gerr == nil && row != nil {
-			if spec.genOut != nil {
-				*spec.genOut = row.Generation // not the attempt rolled back
-			}
-			return true, nil
+			return r.process(ctx, runID, anyRun, events, start)
 		}
 	}
 	return existing, err
@@ -434,16 +470,38 @@ func (r *runtime) get(ctx context.Context, runID string) (RunInfo, error) {
 
 // wait returns once the run has finished or stopped for review.
 func (r *runtime) wait(ctx context.Context, runID string) (RunInfo, error) {
-	return r.waitUntil(ctx, runID, settledStatus)
+	return r.waitUntil(ctx, runID, "", settledStatus)
 }
 
 // waitDone returns once the run has finished: a run stopped for review is
 // waited for until it is resolved (ADR 0058).
 func (r *runtime) waitDone(ctx context.Context, runID string) (RunInfo, error) {
-	return r.waitUntil(ctx, runID, func(s string) bool { return doneStatus[s] })
+	return r.waitUntil(ctx, runID, "", func(s string) bool { return doneStatus[s] })
 }
 
-func (r *runtime) waitUntil(ctx context.Context, runID string, ok func(status string) bool) (RunInfo, error) {
+// waitGen and waitDoneGen are wait and waitDone of the run of runID of
+// generation gen, the one a request was checked with or made (ADR 0097,
+// 0099): another run of the id there (or none) is not it, and its outcome
+// is not this run's: errStaleRun.
+func (r *runtime) waitGen(ctx context.Context, runID, gen string) (RunInfo, error) {
+	return r.waitUntil(ctx, runID, gen, settledStatus)
+}
+
+func (r *runtime) waitDoneGen(ctx context.Context, runID, gen string) (RunInfo, error) {
+	return r.waitUntil(ctx, runID, gen, func(s string) bool { return doneStatus[s] })
+}
+
+// getGen is get of the run of runID of generation gen (errStaleRun if the
+// run there is another, or there is none).
+func (r *runtime) getGen(ctx context.Context, runID, gen string) (RunInfo, error) {
+	ri, err := r.get(ctx, runID)
+	if errors.Is(err, ErrUnknownRun) || err == nil && ri.generation != gen {
+		return RunInfo{}, fmt.Errorf("%w: %s", errStaleRun, runID)
+	}
+	return ri, err
+}
+
+func (r *runtime) waitUntil(ctx context.Context, runID, gen string, ok func(status string) bool) (RunInfo, error) {
 	ch := make(chan RunInfo, 4)
 	r.mu.Lock()
 	if r.waiters[runID] == nil {
@@ -460,7 +518,11 @@ func (r *runtime) waitUntil(ctx context.Context, runID string, ok func(status st
 		r.mu.Unlock()
 	}()
 	// Registered first, then read: an end between the two still wakes us.
-	now, err := r.get(ctx, runID)
+	get := r.get
+	if gen != "" {
+		get = func(ctx context.Context, runID string) (RunInfo, error) { return r.getGen(ctx, runID, gen) }
+	}
+	now, err := get(ctx, runID)
 	if err != nil {
 		return RunInfo{}, err
 	}
@@ -470,6 +532,10 @@ func (r *runtime) waitUntil(ctx context.Context, runID string, ok func(status st
 	for {
 		select {
 		case ri := <-ch:
+			if gen != "" && ri.generation != gen {
+				// Another run of the id settled: the one waited for is gone.
+				return RunInfo{}, fmt.Errorf("%w: %s", errStaleRun, runID)
+			}
 			if ok(ri.Status) {
 				return ri, nil
 			}
@@ -1310,8 +1376,9 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 	// Steps admitted at once, in any try of the transaction below: given
 	// back unless carried out.
 	admitted := map[string]func(*result){}
+	reached := false // the start is checked, or made: its reach is published once committed
 	err := r.store.WithRun(ctx, runID, func(row *RunRow) (*Changes, error) {
-		existing, settled, stale, commands, newRow, runGen = false, false, false, nil, nil, ""
+		existing, settled, stale, commands, newRow, runGen, reached = false, false, false, nil, nil, "", false
 		withIntent = map[string]bool{}
 		// A step's outcome ends its lease; a stale one only if no attempt
 		// of its step is out now, as the lease then is a newer attempt's
@@ -1327,11 +1394,51 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 			return nil, nil
 		}
 		if row != nil && start != nil {
+			var ch *Changes
+			found := row.Generation
+			if start.check {
+				// The run found was made for this request, or nothing of it
+				// changes (ADR 0099).
+				if err := verifyRequest(runID, row, start.request); err != nil {
+					return nil, err
+				}
+				if start.submitted && start.parent != "" && row.Parent != start.parent {
+					// Under another parent: refused as the request is, before
+					// anything is written (ADR 0065, 0099).
+					return nil, fmt.Errorf("%w: %s: run %s already belongs to parent %q", ErrParentUnavailable, start.parent, runID, row.Parent)
+				}
+				if found == "" {
+					// Joined, a run made before generations is given its own
+					// in the same transaction (ADR 0097): what the request
+					// goes on with is this run, not one of the id made
+					// after (ADR 0099).
+					g, err := r.random.generation()
+					if err != nil {
+						return nil, err
+					}
+					found = g
+					ch = &Changes{Row: adopted(row, g), AdoptGeneration: true, Generation: g}
+					if start.submitted && row.Parent != "" && !doneStatus[row.Status] {
+						// Only if its parent can still have it: the
+						// submission is refused otherwise (ADR 0065), and
+						// this is not written.
+						ch.GuardParent = row.Parent
+					}
+				}
+			}
 			existing = true
 			if start.genOut != nil {
-				*start.genOut = row.Generation
+				*start.genOut = found
 			}
-			return nil, nil
+			reached = true
+			return ch, nil
+		}
+		if row == nil && start != nil && start.request == nil {
+			// Every run is made with its request's digest (ADR 0099).
+			return nil, fmt.Errorf("kairo: run %s made without its request", runID)
+		}
+		if row == nil && start != nil && start.needParentGen {
+			return nil, errParentGenNeeded
 		}
 		// The run's generation; a run made before them is given one now.
 		adopt := false
@@ -1469,10 +1576,10 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 		next := &RunRow{ID: runID, Plan: plan.Name, Hash: plan.Hash, State: state, Status: status, Output: output, Error: errMsg, UpdatedAt: at, Generation: runGen}
 		if row != nil {
 			next.Input, next.CreatedAt, next.Parent, next.Workflow, next.Meta = row.Input, row.CreatedAt, row.Parent, row.Workflow, row.Meta
-			next.ParentGeneration = row.ParentGeneration
+			next.ParentGeneration, next.InputDigestVersion, next.InputDigest = row.ParentGeneration, row.InputDigestVersion, row.InputDigest
 		} else {
 			next.Input, next.CreatedAt, next.Parent, next.Workflow, next.Meta = events[0].Data, at, start.parent, start.workflow, start.meta
-			next.ParentGeneration = start.parentGen
+			next.ParentGeneration, next.InputDigestVersion, next.InputDigest = start.parentGen, inputDigestVersion, start.request.digest
 			if next.Input == nil {
 				next.Input = json.RawMessage("null")
 			}
@@ -1511,7 +1618,12 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 		}
 		settled = settledStatus(status) && status != was
 		ch.Notify = settled
-		parentIsDriving := r.reachedBy(runID, next.ParentGeneration)
+		if start != nil {
+			reached = true // made: reached by the replay that made it
+		}
+		// The parent's replay reached it: published, or (a run made now, its
+		// reach published once this commits) the start says so.
+		parentIsDriving := r.reachedBy(runID, next.ParentGeneration) || start != nil && start.reach != nil
 		if settled && next.Parent != "" && r.leaseParents && !parentIsDriving {
 			// Its workflow is to be driven on: by this process, or, if it
 			// stops first, by whichever takes the lease up (ADR 0059).
@@ -1527,6 +1639,12 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 		}
 		return ch, nil
 	})
+	if err == nil && !stale && reached && start != nil && start.reach != nil && !start.reach.on {
+		// Committed: the reach is published, before what the run does next
+		// (its step, carried out below) can settle it or be recovered.
+		r.reach(runID, start.reach.gen, true)
+		start.reach.on = true
+	}
 	closed := r.isClosed()
 	for k, finish := range admitted {
 		if err == nil && !closed && withIntent[k] && dispatches(commands, k) {

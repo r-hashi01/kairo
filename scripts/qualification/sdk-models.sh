@@ -5,8 +5,9 @@
 # model once and writes its traces to a temporary directory, which must be
 # the same as the traces kept in sdk/testdata/models/ (language-common, ADR
 # 0098). Then each SDK replays the kept traces of the models it covers,
-# with its fixed seeds, on its own implementation. A model no SDK replays
-# yet (identity, ADR 0099) is still checked by TLC against its kept traces.
+# with its fixed seeds, on its own implementation. A model an SDK does not
+# replay yet (identity, ADR 0099, on TypeScript and Python) is still checked
+# by TLC against its kept traces.
 #
 # Writing the traces again is another operation, done when a model changes:
 #   scripts/qualification/tlc-sdk-recovery.sh     (writes sdk/testdata/models/recovery)
@@ -29,7 +30,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 sdks=(go ts python)
 
 # The models each SDK replays.
-models_go="recovery generation"
+models_go="recovery generation identity"
 models_ts="generation"
 models_python="generation"
 
@@ -47,6 +48,7 @@ run_go() {
 		case $m in
 		recovery) tests+=(TestSDKRecoveryQualificationModel) ;;
 		generation) tests+=(TestSDKGenerationQualificationModel) ;;
+		identity) tests+=(TestSDKIdentityQualificationModel) ;;
 		*) fail "go: no replay of model $m" ;;
 		esac
 	done

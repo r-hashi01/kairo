@@ -71,6 +71,15 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 		"Progress":                           testProgress,
 		"StoreTree":                          testStoreTree,
 		"EarlierRunsLateOutcome":             testEarlierRunsLateOutcome,
+		"ConcurrentSubmissions":              testConcurrentSubmissions,
+		"ApprovalIsNotSkipped":               testApprovalIsNotSkipped,
+		"CallIDCollision":                    testCallIDCollision,
+		"ReachedRequestIsChecked":            testReachedRequestIsChecked,
+		"GenerationsSwap":                    testGenerationsSwap,
+		"ConfirmedResultReused":              testConfirmedResultReused,
+		"RowsWithoutDigest":                  testRowsWithoutDigest,
+		"DrivenWithItsOwnInput":              testDrivenWithItsOwnInput,
+		"ResultIsOfTheRunChecked":            testResultIsOfTheRunChecked,
 	} {
 		t.Run(name, func(t *testing.T) { test(t, fresh(t)) })
 	}
@@ -237,8 +246,14 @@ func testExternalParent(t *testing.T, open Opener) {
 	if err != nil || child.Parent != "external-parent" {
 		t.Fatalf("child %+v: %v", child, err)
 	}
-	if _, err := k.Submit(context.Background(), "quick", "ignored", kairo.WithID("external-child")); err != nil {
+	if _, err := k.Submit(context.Background(), "quick", "kept", kairo.WithID("external-child")); err != nil {
 		t.Fatalf("resubmit without parent: %v", err)
+	}
+	// Another input is another request: refused (ADR 0099).
+	var mismatch *kairo.RequestMismatchError
+	if _, err := k.Submit(context.Background(), "quick", "ignored", kairo.WithID("external-child")); !errors.As(err, &mismatch) ||
+		mismatch.RunID != "external-child" || !slices.Equal(mismatch.Differs, []string{"input"}) {
+		t.Fatalf("resubmit with another input: %v", err)
 	}
 	roots, err := k.List(context.Background(), kairo.Filter{})
 	if err != nil {
@@ -278,7 +293,7 @@ func testExternalParent(t *testing.T, open Opener) {
 		t.Fatal(err)
 	}
 	waitChild("other-parent", "kairo.wait/go")
-	if _, err := k.Submit(context.Background(), "quick", "x", kairo.WithID("external-child"), kairo.Parent("other-parent")); !errors.Is(err, kairo.ErrParentUnavailable) {
+	if _, err := k.Submit(context.Background(), "quick", "kept", kairo.WithID("external-child"), kairo.Parent("other-parent")); !errors.Is(err, kairo.ErrParentUnavailable) {
 		t.Fatalf("changed parent: %v", err)
 	}
 

@@ -84,7 +84,7 @@ func (m *MemStore) WithRun(_ context.Context, id string, fn func(*RunRow) (*Chan
 		r.Seq = int64(len(m.events[id]))
 		if before != nil {
 			r.CreationOrder, r.CreatedAt, r.Input, r.Parent, r.Workflow, r.Meta = before.CreationOrder, before.CreatedAt, before.Input, before.Parent, before.Workflow, before.Meta
-			r.ParentGeneration = before.ParentGeneration
+			r.ParentGeneration, r.InputDigestVersion, r.InputDigest = before.ParentGeneration, before.InputDigestVersion, before.InputDigest
 			if before.Generation != "" {
 				r.Generation = before.Generation
 			}
