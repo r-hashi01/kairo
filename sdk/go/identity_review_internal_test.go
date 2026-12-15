@@ -111,6 +111,9 @@ type gateStore struct {
 	// has returned (with its error): before the store commits or rolls
 	// back. ctx is the transaction's: a drive's Context for a check.
 	inTx func(ctx context.Context, err error)
+	// committed, if set, is called once each transaction on id has ended:
+	// after the store committed it (err nil) or rolled it back.
+	committed func(ctx context.Context, err error)
 }
 
 func (s *gateStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*Changes, error)) error {
@@ -126,7 +129,11 @@ func (s *gateStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*C
 			return ch, err
 		}
 	}
-	return s.MemStore.WithRun(ctx, id, fn)
+	err := s.MemStore.WithRun(ctx, id, fn)
+	if id == s.id && s.committed != nil {
+		s.committed(ctx, err)
+	}
+	return err
 }
 
 // A replay's reach of a call is published once the call is checked with
@@ -190,13 +197,23 @@ func TestReachIsPublishedOnceChecked(t *testing.T) {
 			// In the transaction that checks the call, refused, the reach is
 			// never published, not even until the store rolls back: another
 			// goroutine could recover the call meanwhile.
-			var publishedRefused, refusedOnce, checked atomic.Bool
+			// A drive's check of the call counts once its transaction has
+			// committed. In a transaction that checked it and has not yet
+			// committed, its reach is not published, unless an earlier
+			// check committed (another drive of w may be under way).
+			var publishedRefused, refusedOnce, publishedUncommitted atomic.Bool
+			var checks atomic.Int32
+			s.committed = func(ctx context.Context, err error) {
+				if _, drive := ctx.(*Context); drive && err == nil && s.armedAt.Load() {
+					checks.Add(1)
+				}
+			}
 			s.inTx = func(ctx context.Context, err error) {
 				if refused(err) {
 					refusedOnce.Store(true)
 				}
-				if _, drive := ctx.(*Context); drive && err == nil && s.armedAt.Load() {
-					checked.Store(true) // a drive's check of the call, committed next
+				if _, drive := ctx.(*Context); drive && err == nil && s.armedAt.Load() && checks.Load() == 0 && k.rt.reachedBy(pay, wRow.Generation) {
+					publishedUncommitted.Store(true)
 				}
 				if err != nil && k.rt.reachedBy(pay, wRow.Generation) {
 					publishedRefused.Store(true)
@@ -225,11 +242,14 @@ func TestReachIsPublishedOnceChecked(t *testing.T) {
 			// call (and published its reach), or finished w (then no reach
 			// matters). A reach published means some drive's check of the
 			// call committed first: none is published before a check.
-			if ok, err := k.rt.mayAdvance(ctx, pay); ok && !checked.Load() {
+			if ok, err := k.rt.mayAdvance(ctx, pay); ok && checks.Load() == 0 {
 				t.Fatalf("before its check: may advance %v, %v, though no drive's check of the call committed", ok, err)
 			}
 			release()
 			err = <-res
+			if publishedUncommitted.Load() {
+				t.Fatal("the reach was published in the transaction that checked the call, before it committed")
+			}
 			// The retry the first drive asked for may drive w too, and hold
 			// its drive lease: Run then returns ErrSuspended, and that drive
 			// is the one that reaches the call.
