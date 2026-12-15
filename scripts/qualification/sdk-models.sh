@@ -6,8 +6,8 @@
 # the same as the traces kept in sdk/testdata/models/ (language-common, ADR
 # 0098). Then each SDK replays the kept traces of the models it covers,
 # with its fixed seeds, on its own implementation. A model an SDK does not
-# replay yet (identity, ADR 0099, on TypeScript and Python) is still checked
-# by TLC against its kept traces.
+# replay yet (identity, ADR 0099, on TypeScript) is still checked by TLC
+# against its kept traces.
 #
 # Writing the traces again is another operation, done when a model changes:
 #   scripts/qualification/tlc-sdk-recovery.sh     (writes sdk/testdata/models/recovery)
@@ -32,7 +32,7 @@ sdks=(go ts python rust)
 # The models each SDK replays (Rust: ADR 0098, decision 7.4).
 models_go="recovery generation identity"
 models_ts="generation"
-models_python="generation"
+models_python="generation identity"
 models_rust="recovery generation identity"
 
 work=$(mktemp -d)

@@ -314,10 +314,11 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、21 本の軌跡を sdk
 
 ### 範囲
 
-- 再生は、Go の SDK（埋め込み、`sdk/go/identity_model_test.go`）と Rust の SDK（埋め込み、`sdk/rust/tests/models/identity.rs`。Go と同じ写し方で、21 本と固定シード）がつないでいます。TypeScript と Python は、各 SDK の段階 3 で足します。
+- 再生は、Go・Python・Rust の SDK（埋め込み）がつないでいます（`sdk/go/identity_model_test.go`、`sdk/python/tests/test_identity_model.py`、`sdk/rust/tests/models/identity.rs`。Rust は Go と同じ写し方で、21 本と固定シード）。TypeScript は、その SDK の段階 3 で足します。
+  - Python には synctest がありません。「すべての処理が待ちに入った」ことは、イベントループに実行を待つ処理が数ターン続けてなく、近いうちに期限の来るタイマーもなく、手順のスレッドがゲートで止まったハンドラーのものだけであることで確かめます。その時点で結果が返っていなければ、時刻の上限によらずに失敗にします。保存先は SQLite のファイルです（Go はメモリの保存先だけで再生します）。
 - 埋め込み SDK は、終わった呼び出しの入力を木を消すまで持ち、投入と照合は 1 つのトランザクションです。そのため、`NoKeepDigest`・`NoSameGen`・`NoSameGenAlways`（2 本）と、旧い形式の記録の 2 本（`NoLegacyException`・`CompletesLegacy`）は、kairod に接続する形の軌跡です。
   - 世代の入れ替わりのすべてが kairod に固有なのではありません。照合（合流）と結果の返却の間の入れ替わり（`NoCheckReturnGen` の 2 本）は、埋め込み SDK でも起きます。投入と照合が 1 つのトランザクションでも、結果の取得と返却はその後に行うためです。埋め込み SDK の再生でも、この 2 本の契約を検証します。
-  - Go の再生では、これらも埋め込みでの写し（再起動で入力を失わない、投入と照合を `submit` で 1 度に行う、旧い形式の記録は入力を持つ）で流し、4 つの不変条件が成り立つことを確かめます。破られる契約（終了マーカーだけが残る記録、送信と読み出しの間の世代の確認）の検証は、kairod に接続する形（段階 4）で行います。
+  - Go と Python の再生では、これらも埋め込みでの写し（再起動で入力を失わない、投入と照合を `submit` で 1 度に行う、旧い形式の記録は入力を持つ）で流し、4 つの不変条件が成り立つことを確かめます。破られる契約（終了マーカーだけが残る記録、送信と読み出しの間の世代の確認）の検証は、kairod に接続する形（段階 4）で行います。
   - `NoKeepStart` の最後の操作（`reach 1`）は、決めた規則では有効になりません。実行は、開始時の入力が求める承認を待ちます。
 - モデルは、同じ ID の実行を 2 つまでに、投入者を 2 つに、環境の操作をそれぞれ 1 回に限っています。
 - **事実のうち、変異で確かめていないもの：** 駆動が自分の実行の呼び出しだけを取ること（`GenerationsApart` の 2 つ目）は、どの変異でも破れません。木の削除が呼び出しを一緒に消すので、モデルの中では起こりません。防御として残しています。
@@ -326,6 +327,141 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、21 本の軌跡を sdk
   - **拒否の範囲：** モデルの W には親がありません。SDK では、外から親を付けた再投入（ADR 0065）で、親の所属が違うために拒む場合も、同じく何も変えません。世代の採用（ADR 0097）も含みます。
   - **未確定のトランザクション：** モデルは、1 つの操作を 1 つの不可分な遷移として扱います。SDK では、確定していないトランザクションの中の状態が、ほかの駆動の判断に影響しないことを確かめます。たとえば、親のリプレイによる到達の印（ADR 0062）は、コミットが成功した後にだけ、ほかの駆動から見えるようにします。
   - **読み取り専用の評価（Replay）：** 読み出しの途中で同じ ID の実行が作り直されても、根の世代を固定し、呼び出しの親の世代まで照合します。違う世代の記録を組み合わせて結果を作りません。
+### 各 SDK の実装の検証（ADR 0099 の段階 3）
+
+4 つの SDK の実装を、同じドメインモデルから、互いに独立に検証します。
+
+**正しさの根拠：** どの SDK の実装も、ほかの SDK の実装を正解にはしません。先に実装した Go にも、まだ見つかっていない誤りがあり得ます。
+
+| 検証の対象 | 正しさの根拠 |
+|---|---|
+| ドメインモデル | ADR 0097・0099 と、4 つの不変条件（`docs/domain-model.ja.md`） |
+| 状態遷移 | `tla/SdkRunIdentity.tla` と TLC |
+| 実装 | 共通の軌跡の再生と、性質テスト |
+| テストの検出力 | 修正を戻す変異 |
+| 言語間の互換性 | 共通の正解データ（`sdk/testdata/`）と、同じ保存先の相互の引き継ぎ |
+
+- **矛盾の扱い：**
+  - **実装と ADR・モデルが食い違うとき：** 実装を直します。
+  - **モデルに誤りがあると考えられるとき：** 実装に合わせてモデルを変えず、レビューに挙げます。
+- **細部の置き場所：** 保存形式（`input_digest_version`・`input_digest` の 2 列と、照合の表）、誤りの種類、照合の場所、到達の公開の順序は、ADR 0099 の「実装で詰めた詳細」にあります。各 SDK は、そこに従います。
+
+#### 受け入れ条件
+
+1. **共通の軌跡の再生：** `sdk/testdata/models/identity/` の軌跡を、その SDK の実装で再生します（`sdk-models.sh`）。
+   - 各操作の後で、4 つの不変条件を保存先の観測で確かめます。
+   - 結果を返すべき時点で返らない実装は、時刻の上限に頼らずに失敗にします。すべての処理が待ちに入ったことを確かめてから判定します（Go は `synctest.Wait`）。
+2. **場面のテスト：** 次の場面を、メモリの保存先と SQLite で確かめます。PostgreSQL は CI で確かめます。
+   - 同時の投入
+   - 承認待ちの迂回
+   - 違う整数による呼び出しの ID の衝突
+   - 世代の入れ替わり
+   - 完了した実の作用の再利用
+   - 前の形式の行と、照合不能の 4 通り
+   - 駆動は開始時の入力だけで動く
+   - 拒否の前後で、実行の木の保存先の状態全体が等しい。状態全体とは、行の全列、イベント、タイマー、駆動を含むリース、子の追加と削除で、トランザクションの境界で比べます
+3. **故障の回帰：** 下の故障の一覧のそれぞれを、その SDK のテストで検出します。
+4. **検出力：** 各修正を戻すと、対応するテストが落ちることを確かめます。故障を入れたときも、テストは止まらずに、理由を付けて落ちます。
+5. **テストの頑健さ：** 最初の駆動が求めた再試行は、`Run` の駆動と並行して、同じ実行を駆動することがあります。そのため、どの駆動が照合・到達したかは、時刻や回数ではなく、保存先に渡る文脈で特定します。
+
+#### 軌跡の再生
+
+表の「再生」と「部分」を区別します。
+
+| 表記 | 意味 |
+|---|---|
+| 再生 | 軌跡の契約を、その SDK でそのまま確かめる。規則を外した実装で、軌跡が落ちる |
+| 部分（埋め込みの写し。契約は段階 4） | kairod に接続する形の契約の反例を、埋め込みの写しで流し、4 つの不変条件が成り立つことだけを確かめる。破られる契約そのもの（終了マーカーだけが残る記録、送信と読み出しの間の世代の確認）は、まだ確かめていない。kairod に接続する形の実装（ADR 0099 の段階 4）で確かめる |
+| 未 | まだ再生をつないでいない |
+
+- **Rust：** 保存先はメモリだけです。SQLite・PostgreSQL の保存先と、ほかの SDK との保存先の共有（相互の引き継ぎ）は、Rust の段階 4（ADR 0098）で確かめます。それまでは、場面のテストと故障の回帰を、メモリの保存先でだけ確かめます。
+- **軌跡の再生では検出しない故障：** モデルは、1 つの操作を不可分な遷移として扱い、Replay の操作を持ちません。また、合流は同じ入力のときだけ起きます。そのため、到達の公開の順序（F3・F6）、Replay の照合と世代の固定（F4・F8）、開始時の入力での駆動は、軌跡の再生では検出しません。故障の一覧のテストで検出します。
+
+| 軌跡 | 内容 | Go | TypeScript | Python | Rust |
+|---|---|---|---|---|---|
+| `sdk-identity-completes.json` | 正の確認：承認・支払い・再起動の後、リプレイが終わった P の結果を使って完了する | 再生 | 未 | 未 | 未 |
+| `sdk-identity-completes-legacy.json` | 正の確認：旧い形式の P の結果を、更新後のリプレイが使う | 部分（埋め込みの写し。契約は段階 4） | 未 | 未 | 未 |
+| `sdk-identity-no-keep-start.json` | `KeepStart` を外した反例 | 再生 | 未 | 未 | 未 |
+| `sdk-identity-no-check-resubmit.json` | `CheckResubmit` を外した反例 | 再生 | 未 | 未 | 未 |
+| `sdk-identity-no-lossless.json` | `Lossless` を外した反例 | 再生 | 未 | 未 | 未 |
+| `sdk-identity-no-version-only-joins.json` | `VersionOnlyJoins` を外した反例 | 再生 | 未 | 未 | 未 |
+| `sdk-identity-no-refuse-leaves-run.json` | `RefuseLeavesRun` を外した反例 | 再生 | 未 | 未 | 未 |
+| `sdk-identity-no-check-call.json` | `CheckCall` を外した反例 | 再生 | 未 | 未 | 未 |
+| `sdk-identity-no-keep-digest.json` | `KeepDigest` を外した反例 | 部分（埋め込みの写し。契約は段階 4） | 未 | 未 | 未 |
+| `sdk-identity-no-same-gen.json` | `SameGen` を外した反例 | 部分（埋め込みの写し。契約は段階 4） | 未 | 未 | 未 |
+| `sdk-identity-no-same-gen-always.json` | `SameGenAlways` を外した反例 | 部分（埋め込みの写し。契約は段階 4） | 未 | 未 | 未 |
+| `sdk-identity-no-same-gen-always-same-input.json` | 同上（開始時の入力だけ） | 部分（埋め込みの写し。契約は段階 4） | 未 | 未 | 未 |
+| `sdk-identity-no-lost-is-unverifiable.json` | `LostIsUnverifiable` を外した反例 | 再生 | 未 | 未 | 未 |
+| `sdk-identity-no-lost-is-unverifiable-own.json` | 同上（外からの実行なし） | 再生 | 未 | 未 | 未 |
+| `sdk-identity-no-legacy-by-format.json` | `LegacyByFormat` を外した反例 | 再生 | 未 | 未 | 未 |
+| `sdk-identity-no-legacy-exception.json` | `LegacyException` を外した反例 | 部分（埋め込みの写し。契約は段階 4） | 未 | 未 | 未 |
+| `sdk-identity-no-stop-unverifiable.json` | `StopUnverifiable` を外した反例 | 再生 | 未 | 未 | 未 |
+| `sdk-identity-no-stop-unverifiable-foreign.json` | 同上（再投入の整合性で判定） | 再生 | 未 | 未 | 未 |
+| `sdk-identity-no-check-gen.json` | `CheckGen` を外した反例 | 再生 | 未 | 未 | 未 |
+| `sdk-identity-no-check-return-gen.json` | `CheckReturnGen` を外した反例 | 再生 | 未 | 未 | 未 |
+| `sdk-identity-no-check-return-gen-same-input.json` | 同上（開始時の入力だけ） | 再生 | 未 | 未 | 未 |
+
+#### 故障の一覧と、検出するテスト
+
+#216 のレビューで見つかった故障です。どれも、修正を戻すと表のテストが落ちることを確かめています。
+
+| | 故障 | 確かめること | Go | TypeScript | Python | Rust |
+|---|---|---|---|---|---|---|
+| F1 | 照合した世代と別の実行の結果を返す | 完了した実行に同じ入力で再投入して合流した直後、実行が消され、別のプロセスが同じ ID・別の入力で実行を完了する。最初の再投入は、別の実行の結果を返してはならない（Wait・Suspend） | kairotest `ResultIsOfTheRunChecked`、`TestCallWaitedForIsTheCallChecked`、軌跡 `no-check-return-gen`（2 本） | 未 | 未 | 未 |
+| F2 | 拒否した再投入が旧形式の親子を変える | 世代のない親と子で、Parent を付けた違う入力の再投入を拒む。親にも子にも何も書かない（世代の採用を含む） | `TestRefusedAttachedChildChangesNoGeneration`、storetest `TestSQLiteRefusalsOfAnOldChildChangeNothing` | 未 | 未 | 未 |
+| F3 | 照合の前に復旧を許可する | **期待：** 照合の直前で止めた時点で、呼び出しの復旧は許されない（`mayAdvance` 相当が false。ほかの駆動の照合がすでにコミットしていれば true でよい）。照合を拒んだトランザクションの中（コミットや巻き戻しの前）でも、到達の印は立たない。拒んだ後も false のまま。照合に成功したか作った呼び出しは、手順が動いている間 true | `TestReachIsPublishedOnceChecked` | 未 | 未 | 未 |
+| F4 | 読み取り専用の評価が違う入力の結果を使う | 記録 9007199254740992 に 9007199254740993 で到達しても、記録の結果を使わずに照合で止まる | `TestReplayChecksTheRecords` | 未 | 未 | 未 |
+| F5 | 同じ入力を何度も JSON にする | 呼ぶたびに値が変わる JSON 化でも、呼び出しの ID・保存した入力・ダイジェスト・ハンドラーの値が、1 回目の JSON テキストに揃う | `TestInputIsMadeJSONOnce` | 未 | 未 | 未 |
+| F6 | 未確定のトランザクションで到達を公開する | **期待：** 作成のトランザクションが確定する前（別の処理が同じ ID の行を先に作り、作成側が巻き戻る前）に、`mayAdvance` 相当は false。作成側は、その後の照合で不一致になる。到達の印は、コミットが成功した後、手順を実行に移す前に立つ | `TestReachIsPublishedAfterCommit` | 未 | 未 | 未 |
+| F7 | 違う親での拒否が旧形式の子を変える | 世代のない子 c が親 p に属するとき、同じ依頼で Parent(q) を付けた再投入、および親が終わった場合を拒み、子に世代を与えない | `TestRefusalsOfAnOldChildChangeNothing`、storetest `TestSQLiteRefusalsOfAnOldChildChangeNothing` | 未 | 未 | 未 |
+| F8 | 読み取り専用の評価が違う世代の記録を組み合わせる | 根を読んだ後に実行が消され、同じ ID・同じ入力で作り直されても、作り直した側の結果を使わない | `TestReplayIsOfTheRunItRead` | 未 | 未 | 未 |
+
+## 呼び出しの ID の規則の判定（ADR 0100・0101）
+
+`tla/SdkCallRule.tla` は、版のない実行（ADR 0100 より前に始まった実行）を、どの呼び出しの ID の規則で駆動するかの判定規則を検査するモデルです。実装より先に、判定規則そのものを確かめるために置いています。
+
+- **状態：** ワークフロー W が、`Date` の呼び出し d と、同じ日付の ISO 文字列の呼び出し s を並列に呼びます。2 つの保存された入力は同じテキストで、ダイジェストでは区別できません。旧い TypeScript の規則では d の ID の正規形が `{}`、JSON の規則では ISO 文字列になります。
+- **環境：** 次のものを、すべての組み合わせで調べます。
+  - 開始した系統（TypeScript か、Go・Python）
+  - 並列の 2 つの呼び出しが番号を得る順序
+  - 更新の前に記録された呼び出しの部分集合（途中で止まった場合を含む）
+  - 更新の後に駆動する SDK の系統
+- **事実と不変条件：** 次の 2 つを不変条件にします。
+  - `NotConfused`：呼び出しは、自分の確定した結果だけを取る。
+  - `OnceEach`：呼び出しの作用は、高々 1 回である。
+
+| 設定 | 判定規則 | 結果 |
+|---|---|---|
+| `SdkCallRule.cfg` | 開始の記録を書いた系統で決める（ADR 0100 の決定項 3） | 112 状態で成り立つ |
+| `SdkCallRuleFinishes.cfg` | 同上 | 正の確認：拒まずに最後まで進む軌跡がある |
+| `SdkCallRulePromote.cfg` | 記録された呼び出しがすべて新しい規則と矛盾しなければ、版 1 として扱う（最初の提案） | 反例：TypeScript で始まり、d が先に番号を得る並列の呼び出しで、s だけが旧い規則の ID で記録された実行。s の記録は新しい規則と矛盾しないので版 1 と判定され、s を作り直す（作用の重複）か、d が s の結果を取る |
+| `SdkCallRuleOwn.cfg` | 判定せず、駆動する SDK の旧い規則で続ける | 反例：TypeScript で始まった実行を Go が引き継ぎ、記録された d に別の ID で到達して作り直す |
+| `SdkCallRuleOwnSameFamily.cfg` | 駆動する SDK のこれまでの規則で続ける。駆動するのは、実行を始めた SDK と同じ規則の SDK（ADR 0101） | 64 状態で成り立つ |
+| `SdkCallRuleAllJSON.cfg` | 版のない実行も、すべて JSON の規則で続ける（TypeScript だけの運用） | 反例：旧い規則で記録された d に、別の ID で到達して作り直す（作用の重複） |
+| `SdkCallRuleMixed.cfg` | 開始の記録の系統で決める。ただし、更新の前に別の系統の SDK が呼び出しを作っていた場合を含める | 反例。呼び出しの記録からは作った系統が分からないので、どの判定規則でも防げない。ADR 0100 の保証の範囲の外 |
+
+```sh
+cd scripts/qualification/tla
+java -cp tla2tools.jar tlc2.TLC -deadlock -workers 1 -config SdkCallRule.cfg SdkCallRule.tla
+```
+
+### 開始の記録の正解データ（`sdk/testdata/start-records.jsonl`）
+
+モデルは、開始の記録を書いた系統を正しく得られることを前提にしています。この前提を実装について確かめるのが、この正解データです。過去に配布した各版（v0.1.0〜v0.6.1 のタグ）の SDK が実際に書いた、ワークフローの実行の行の入力の元のバイト列を、1 行 1 記録で持ちます。各 SDK の判定の単体テストは、全行で、記録から読み取った系統が `family` と一致することを確かめます。
+
+- **行の形：** `{"sdk":"ts|go|python","version":"vX.Y.Z","variant":"…","raw":"…","family":"ts|json"}`。`raw` は保存先にあるバイト列を JSON の文字列にしたもの、`family` は書いた SDK の系統です（TypeScript は `ts`、Go と Python は `json`）。
+- **Go の系統の判定：** `{"input":` か `{"external_parent":` で始まり、コロンの直後が空白でない記録だけを Go の系統とします。配布した Go は空白を書きません。JSONB の列のように、読み直して書き直す保存先へ移した記録は、キーが並べ替わり、コロンの後に空白が入ります。こうした記録を、TypeScript が書いたものでも Go の系統と誤って判定しないよう、「確定できない」にします（ADR 0100 の決定項 5）。
+- **variant：** `<場面>/<入力>` の形です。場面は、最上位（`top`）、版付き（`versioned`）、子のワークフロー（`child`、`child-versioned`）、外から親を付けた実行（`external_parent`、`external_parent-versioned`）です。その版にある機能の場面だけを作ります（版付きは v0.3.0 から、外の親は v0.5.0 から）。入力は、null・空のオブジェクト・オブジェクト・配列・数・文字列・エスケープの要る文字列のほか、TypeScript は `Date` と `toJSON`・NaN・関数を持つ値、Go は `time.Time`・構造体・空白のある `json.RawMessage` です。Python は JSON の値だけを受けるので、日付は ISO 文字列で渡します。
+- **作り方：** `start-records.sh` が、タグごとに 1 つずつ順に、タグを `git worktree` で取り出し、そのタグから kairo.wasm を作り、そのタグの SDK のコードで実行を作ります。TypeScript と Python は埋め込みの実行環境を SQLite で、Go はメモリの保存先で動かし、行の入力を保存先から取り出します（SQLite は `CAST(input AS BLOB)` で読むので、読み直したテキストではありません）。`start-records/` のドライバは、その版の公開 API を呼ぶだけで、記録を自分では書きません。
+- **確認：** `start-records/check.py` が、各行のバイト列を ADR 0100 の決定項 5 の判定の規則で読み、`family` と一致すること、その SDK 自身の書き方であることを確かめます。`start-records.sh` は、書き出す前にこれを流します。
+
+```sh
+KAIRO_PYTHON=<wasmtime 入りの python3> scripts/qualification/start-records.sh   # 全タグ。sdk/testdata/start-records.jsonl を書き直す
+scripts/qualification/start-records.sh -o /tmp/r.jsonl v0.6.1                    # 一部のタグだけ、別のファイルへ
+python3 scripts/qualification/start-records/check.py                             # 正解データの確認だけ
+```
+
+go・node（22.6 以降）・wasmtime 入りの python3 が要ります。古いタグの `go.mod` が求める Go のツールチェーンは、手元になければ go が取得します。
 
 ## 3 つの SDK に共通の検証（`sdk-models.sh`）
 
@@ -341,7 +477,8 @@ KAIRO_SDK_PG_DSN=... KAIRO_SDK_PG_MODULE=... KAIRO_PYTHON=... scripts/qualificat
 - **再生が実行されなければ失敗：** 名前を挙げた（または既定のすべての）SDK が、再生を 1 つも実行しなければ失敗します。テストがすべて飛ばされた場合も、対象のテストが 0 件だった場合も同じです。`KAIRO_SDK_PG_DSN` を付けたときは、TypeScript と Python の PostgreSQL での再生も実行されなければ失敗します。
 - **各 SDK の再生：** 各 SDK が、自分の受け持つモデルの軌跡を再生します。
   - Go と Rust は、復旧・世代・実行の同一性の 3 つのモデルを受け持ちます。
-  - TypeScript と Python は、世代のモデルを受け持ちます。
+  - TypeScript は、世代のモデルを受け持ちます。
+  - Python は、世代と実行の同一性の 2 つのモデルを受け持ちます。
 - **SDK の足し方：** `run_<sdk>` の関数と、受け持つモデルの一覧を 1 つずつ足すだけです。Rust の SDK（ADR 0098）は、この形で足しました（`run_rust`。復旧・世代・実行の同一性の 3 つのモデルを受け持ちます）。
 - **軌跡の置き場所：** 軌跡は言語に依らないので、`sdk/testdata/models/` に置きます。呼び出しの ID の正解（`sdk/testdata/callids.jsonl`）と同じ扱いです。
 
