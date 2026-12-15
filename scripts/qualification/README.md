@@ -392,6 +392,33 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、21 本の軌跡を sdk
 | F7 | 違う親での拒否が旧形式の子を変える | 世代のない子 c が親 p に属するとき、同じ依頼で Parent(q) を付けた再投入、および親が終わった場合を拒み、子に世代を与えない | `TestRefusalsOfAnOldChildChangeNothing`、storetest `TestSQLiteRefusalsOfAnOldChildChangeNothing` | 未 | 未 | 未 |
 | F8 | 読み取り専用の評価が違う世代の記録を組み合わせる | 根を読んだ後に実行が消され、同じ ID・同じ入力で作り直されても、作り直した側の結果を使わない | `TestReplayIsOfTheRunItRead` | 未 | 未 | 未 |
 
+## 呼び出しの ID の規則の判定（ADR 0100）
+
+`tla/SdkCallRule.tla` は、版のない実行（ADR 0100 より前に始まった実行）を、どの呼び出しの ID の規則で駆動するかの判定規則を検査するモデルです。実装より先に、判定規則そのものを確かめるために置いています。
+
+- **状態：** ワークフロー W が、`Date` の呼び出し d と、同じ日付の ISO 文字列の呼び出し s を並列に呼びます。2 つの保存された入力は同じテキストで、ダイジェストでは区別できません。旧い TypeScript の規則では d の ID の正規形が `{}`、JSON の規則では ISO 文字列になります。
+- **環境：** 次のものを、すべての組み合わせで調べます。
+  - 開始した系統（TypeScript か、Go・Python）
+  - 並列の 2 つの呼び出しが番号を得る順序
+  - 更新の前に記録された呼び出しの部分集合（途中で止まった場合を含む）
+  - 更新の後に駆動する SDK の系統
+- **事実と不変条件：** 次の 2 つを不変条件にします。
+  - `NotConfused`：呼び出しは、自分の確定した結果だけを取る。
+  - `OnceEach`：呼び出しの作用は、高々 1 回である。
+
+| 設定 | 判定規則 | 結果 |
+|---|---|---|
+| `SdkCallRule.cfg` | 開始の記録を書いた系統で決める（ADR 0100 の決定項 3） | 112 状態で成り立つ |
+| `SdkCallRuleFinishes.cfg` | 同上 | 正の確認：拒まずに最後まで進む軌跡がある |
+| `SdkCallRulePromote.cfg` | 記録された呼び出しがすべて新しい規則と矛盾しなければ、版 1 として扱う（最初の提案） | 反例：TypeScript で始まり、d が先に番号を得る並列の呼び出しで、s だけが旧い規則の ID で記録された実行。s の記録は新しい規則と矛盾しないので版 1 と判定され、s を作り直す（作用の重複）か、d が s の結果を取る |
+| `SdkCallRuleOwn.cfg` | 判定せず、駆動する SDK の旧い規則で続ける | 反例：TypeScript で始まった実行を Go が引き継ぎ、記録された d に別の ID で到達して作り直す |
+| `SdkCallRuleMixed.cfg` | 開始の記録の系統で決める。ただし、更新の前に別の系統の SDK が呼び出しを作っていた場合を含める | 反例。呼び出しの記録からは作った系統が分からないので、どの判定規則でも防げない。ADR 0100 の保証の範囲の外 |
+
+```sh
+cd scripts/qualification/tla
+java -cp tla2tools.jar tlc2.TLC -deadlock -workers 1 -config SdkCallRule.cfg SdkCallRule.tla
+```
+
 ## 3 つの SDK に共通の検証（`sdk-models.sh`）
 
 ```sh
