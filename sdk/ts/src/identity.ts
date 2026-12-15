@@ -59,6 +59,100 @@ export function refusalOf(e: unknown): RequestMismatchError | RequestUnverifiabl
 	return undefined;
 }
 
+/**
+ * The call-id rule a workflow run's call ids are made with (ADR 0100), kept
+ * in its start record (the row's input, as "call_id_rule"):
+ *
+ *	json   rule version 1, and the Go and Python SDKs' before it: the id is
+ *	       of the input's JSON text (made once, its toJSON used)
+ *	oldTS  this SDK's before ADR 0100 (v0.1.0 to v0.6.1): an object is
+ *	       walked by its own keys, toJSON not called (a Date is {})
+ */
+export type CallIdRule = 'json' | 'oldTS';
+
+/** The rule version a new workflow run keeps in its start record (ADR 0100, decision 1): the same in every SDK. */
+export const CALL_ID_RULE = 1;
+
+/**
+ * The SDK family whose release before ADR 0100 wrote start record raw (its
+ * bytes as kept), by how each wrote it; undefined: none can be told. The
+ * TypeScript SDK's JSON.stringify writes no spaces, with "workflow" first;
+ * Python's json.dumps writes ": " and ", ", "workflow" first; Go's
+ * json.Marshal sorts the keys ("external_parent" or "input" first) and
+ * writes no spaces. A record a store read and wrote again (PostgreSQL's
+ * JSONB sorts the keys and writes ": ") is none of them: not told.
+ */
+export function startFamily(raw: string): 'ts' | 'python' | 'go' | undefined {
+	if (raw.startsWith('{"workflow":"')) return 'ts';
+	if (raw.startsWith('{"workflow": "')) return 'python';
+	for (const head of ['{"external_parent":', '{"input":']) {
+		if (raw.startsWith(head) && raw.length > head.length && !' \t\n\r'.includes(raw[head.length]!)) return 'go';
+	}
+	return undefined;
+}
+
+/**
+ * Workflow run runId cannot be driven or replayed here: its call-id rule is
+ * not one this SDK has (kind call_id_rule_unsupported), or cannot be told:
+ * its start record keeps a rule version unknown here, or none and was
+ * written by no SDK release it can tell (call_id_rule_unknown). Nothing of
+ * the run is changed (ADR 0100). The same kinds in every SDK.
+ */
+export class CallIdRuleError extends Error {
+	override name = 'CallIdRuleError';
+	readonly kind: 'call_id_rule_unsupported' | 'call_id_rule_unknown';
+	readonly runId: string;
+	readonly reason: string;
+	constructor(runId: string, kind: CallIdRuleError['kind'], reason: string) {
+		super(`kairo: workflow ${runId} is not driven: ${reason} (${kind}, ADR 0100)`);
+		this.kind = kind;
+		this.runId = runId;
+		this.reason = reason;
+	}
+}
+
+/**
+ * The call-id rule of workflow run runId, by its start record raw: the
+ * bytes its row keeps, never a record read and written again (the keys'
+ * order and spaces are what tell its family, ADR 0100's decision 5). Rule
+ * version 1 is the JSON rule; no version, the rule of the family that wrote
+ * it (decision 3): this SDK's old rule for its own, the JSON rule for Go's
+ * and Python's. Another version, or a family not told, throws
+ * CallIdRuleError.
+ */
+export function callIdRuleOf(runId: string, raw: string | null | undefined): CallIdRule {
+	if (raw == null) throw new CallIdRuleError(runId, 'call_id_rule_unknown', 'it keeps no start record');
+	const version = rawMember(raw, 'call_id_rule');
+	if (version !== undefined) {
+		if (version === String(CALL_ID_RULE)) return 'json';
+		throw new CallIdRuleError(runId, 'call_id_rule_unknown', `its start record keeps call-id rule ${version}, unknown here`);
+	}
+	switch (startFamily(raw)) {
+		case 'ts':
+			return 'oldTS';
+		case 'python':
+		case 'go':
+			return 'json';
+		default:
+			throw new CallIdRuleError(runId, 'call_id_rule_unknown', 'its start record keeps no call-id rule, and was written by no SDK release it can tell');
+	}
+}
+
+/**
+ * What stops a drive, as one that left its record does (ADR 0084), and
+ * fails nothing: a request refused (ADR 0099), or a call-id rule not
+ * followed here (ADR 0100). e itself, not its causes.
+ */
+export function stopsDrive(e: unknown): e is RequestMismatchError | RequestUnverifiableError | CallIdRuleError {
+	return refused(e) || e instanceof CallIdRuleError;
+}
+
+/** What of e, or of its causes, stopsDrive (undefined: none). */
+export function stopOf(e: unknown): RequestMismatchError | RequestUnverifiableError | CallIdRuleError | undefined {
+	for (let i = 0; i < 64 && e instanceof Error; i++, e = e.cause) if (stopsDrive(e)) return e;
+	return undefined;
+}
+
 /** Kinds of request (ADR 0099): not the call ids' kinds. */
 export const REQUEST_WORKFLOW = 'workflow';
 export const REQUEST_ACTION = 'action';

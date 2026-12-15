@@ -665,13 +665,39 @@ async function drivenWithItsOwnInput(opened: Opener): Promise<void> {
 }
 
 /**
+ * The submission a hook is for: its async context (submission.run with
+ * its token). Node has no task of a submission's own: what it starts runs
+ * in its context too, but none of that reads or locks id before its own
+ * transaction that finds the run and the read that follows it (begin
+ * returns before the drive it starts is begun). Reads elsewhere, as the
+ * process's own wakes on a notification or another process's, are not its.
+ */
+const submission = new AsyncLocalStorage<symbol>();
+
+interface Hook {
+	store: Store;
+	/** Runs then once, by the submission of token (or anyone: by any reader). */
+	arm: (then: () => Promise<void>, token?: symbol) => void;
+	armed: () => boolean;
+	/** Whether a transaction on id found the run since it was armed (by whom it counts). */
+	found: () => boolean;
+	/** Which read or transaction ran then, and in whose context. */
+	by: () => string;
+}
+
+/**
  * Store s runs then once, once armed: right after the first transaction on
  * id that found a run of it, or (afterRead) right after the read of id that
- * follows that transaction.
+ * follows that transaction; both by the submission armed with (its async
+ * context), unless anyone.
  */
-function hooked(s: Store, id: string, afterRead: boolean): { store: Store; arm: (then: () => Promise<void>) => void; armed: () => boolean } {
+function hooked(s: Store, id: string, afterRead: boolean, anyone = false): Hook {
 	let then: (() => Promise<void>) | undefined;
+	let token: symbol | undefined;
 	let found = false;
+	let by = '';
+	const ours = () => anyone || (token !== undefined && submission.getStore() === token);
+	const mark = (what: string) => (by = `${what} in ${token !== undefined && submission.getStore() === token ? 'the submission' : 'another context'}`);
 	const store = new Proxy(s, {
 		get(target, prop) {
 			const value = Reflect.get(target, prop, target) as unknown;
@@ -679,10 +705,11 @@ function hooked(s: Store, id: string, afterRead: boolean): { store: Store; arm: 
 				return async <T>(rid: string, fn: (row: RunRow | undefined) => Changes<T>) => {
 					let saw = false;
 					const r = await target.withRun(rid, (row) => ((saw = !!row), fn(row)));
-					if (saw && rid === id && then) {
+					if (saw && rid === id && then && ours()) {
 						if (!afterRead) {
 							const f = then;
 							then = undefined;
+							mark('the transaction');
 							await f();
 						}
 						found = true;
@@ -693,9 +720,10 @@ function hooked(s: Store, id: string, afterRead: boolean): { store: Store; arm: 
 			if (prop === 'get') {
 				return async (rid: string) => {
 					const row = await target.get(rid);
-					if (rid === id && afterRead && found && then) {
+					if (rid === id && afterRead && found && then && ours()) {
 						const f = then;
 						then = undefined;
+						mark('a read');
 						await f();
 					}
 					return row;
@@ -704,16 +732,24 @@ function hooked(s: Store, id: string, afterRead: boolean): { store: Store; arm: 
 			return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
 		},
 	});
-	return { store, arm: (f) => ((then = f), (found = false)), armed: () => then !== undefined };
+	return {
+		store,
+		arm: (f, t) => ((then = f), (token = t), (found = false)),
+		armed: () => then !== undefined,
+		found: () => found,
+		by: () => by,
+	};
 }
 
 /**
  * A submission checked with a finished run is given that run's result, or
- * none: if, right after its check (or the read after it), the run's tree is
+ * none: if, right after its check (or its read after it), the run's tree is
  * removed and another run of the id finishes with another input, run does
  * not return that run's result (ADR 0097, 0099): the run it was checked with
- * finished, and its result is no longer kept (ResultLostError). #216's
- * review, 1.
+ * finished, and its result is no longer kept. Replaced at the submission's
+ * own transaction or read, before it reads its result, only
+ * ResultLostError of the workflow will do: no result, undefined or null
+ * included. #216's review, 1.
  */
 async function resultIsOfTheRunChecked(opened: Opener, mode: 'wait' | 'suspend', afterRead: boolean): Promise<void> {
 	const id = `checked-${mode}${afterRead ? '-after-read' : ''}`;
@@ -727,14 +763,86 @@ async function resultIsOfTheRunChecked(opened: Opener, mode: 'wait' | 'suspend',
 			await x.start();
 		}
 		assert.equal(await k.run('echo', 'first', { id }), 'echo first');
+		const errors: string[] = [];
+		const token = Symbol('submission');
 		h.arm(async () => {
 			// Run 1's tree removed; run 2 of the id, of another input, made and
 			// finished by another process.
 			await base.removeFinished(Date.now() + 3_600_000, 100);
+			await other.run('echo', 'second', { id }).then(
+				(got) => got !== 'echo second' && errors.push(`run 2: ${got}`),
+				(e) => errors.push(`run 2: ${e}`),
+			);
+		}, token);
+		const got = await submission.run(token, () => k.run('echo', 'first', { id })).then(
+			(v) => ({ v }),
+			(e: unknown) => ({ e }),
+		);
+		assert.ok(!h.armed(), 'the run was not replaced');
+		assert.ok(h.by().endsWith('in the submission'), `replaced at ${h.by()}`);
+		assert.ok(
+			'e' in got && got.e instanceof ResultLostError,
+			`replaced at ${h.by()}, the submission was given ${'v' in got ? JSON.stringify(got.v) : got.e}, not ResultLostError`,
+		);
+		assert.equal(got.e.lost, 'workflow');
+		assert.equal(got.e.runId, id);
+		assert.ok(got.e.message.includes(id), got.e.message);
+		assert.deepEqual(errors, []);
+	} finally {
+		await k.close();
+		await other.close();
+	}
+}
+
+/**
+ * Replaced at a read of the run by another context (a wake on a
+ * notification, PostgreSQL's in #219's CI), right after the submission's
+ * check: the submission may have read its own run's result first. It is
+ * given that (run 1's), or ResultLostError of the workflow; never run 2's
+ * result, nor none (ADR 0097, 0099).
+ */
+async function resultIsNeverOfAnotherRun(opened: Opener, mode: 'wait' | 'suspend'): Promise<void> {
+	const id = `never-another-${mode}`;
+	const base = opened();
+	const h = hooked(base, id, true, true);
+	let background: Promise<unknown> | undefined;
+	// After the submission's transaction that finds the run, another context
+	// reads it first, and replaces it there.
+	const store = new Proxy(h.store, {
+		get(target, prop) {
+			const value = Reflect.get(target, prop, target) as unknown;
+			if (prop === 'withRun')
+				return async <T>(rid: string, fn: (row: RunRow | undefined) => Changes<T>) => {
+					const r = await target.withRun(rid, fn);
+					if (rid === id && h.found() && h.armed() && !background) {
+						background = submission.exit(() => target.get(rid));
+						await new Promise((resolve) => setImmediate(resolve));
+					}
+					return r;
+				};
+			return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+		},
+	});
+	const k = await open(store, { mode });
+	const other = await open(opened(), { mode });
+	try {
+		for (const x of [k, other]) {
+			x.workflow('echo', async (_ctx, input: string) => `echo ${input}`);
+			await x.start();
+		}
+		assert.equal(await k.run('echo', 'first', { id }), 'echo first');
+		h.arm(async () => {
+			await base.removeFinished(Date.now() + 3_600_000, 100);
 			assert.equal(await other.run('echo', 'second', { id }), 'echo second');
 		});
-		await assert.rejects(k.run('echo', 'first', { id }), ResultLostError);
+		const got = await k.run('echo', 'first', { id }).then(
+			(v) => ({ v }),
+			(e: unknown) => ({ e }),
+		);
+		await background;
 		assert.ok(!h.armed(), 'the run was not replaced');
+		if ('v' in got) assert.equal(got.v, 'echo first', `replaced at ${h.by()}: given another run's result`);
+		else assert.ok(got.e instanceof ResultLostError && got.e.lost === 'workflow' && got.e.runId === id, `replaced at ${h.by()}: ${got.e}`);
 	} finally {
 		await k.close();
 		await other.close();
@@ -838,6 +946,8 @@ function suite(label: string, make: (name: string) => Opener, skip: boolean): vo
 		for (const mode of ['wait', 'suspend'] as const)
 			for (const afterRead of [false, true])
 				test(`the result is of the run checked (${mode}${afterRead ? ', after the read' : ''})`, () => resultIsOfTheRunChecked(make(`checked-${mode}-${afterRead}`), mode, afterRead));
+		for (const mode of ['wait', 'suspend'] as const)
+			test(`the result is never of another run (${mode}, replaced at another's read)`, () => resultIsNeverOfAnotherRun(make(`never-${mode}`), mode));
 		test('every run keeps the digest of its request', () => everyRunKeepsItsDigest(make('digests')));
 		test('an input with no canonical form is not submitted', () => inputWithoutCanonicalFormIsRejected(make('canonical')));
 	});
@@ -1282,6 +1392,7 @@ describe("#216's review (ADR 0099)", { skip: !hasGo }, () => {
 		let checkedBy = 0;
 		const pay = callId('w', 'kairo.call/pay', '1');
 		const gave = new Map<number, string>();
+		const errs = new Map<number, unknown>();
 		// The drive a store's transaction is for: the async context it runs in.
 		const drive = new AsyncLocalStorage<number>();
 		const base = new SQLiteStore(join(dir, 'call-checked.db'));
@@ -1315,8 +1426,8 @@ describe("#216's review (ADR 0099)", { skip: !hasGo }, () => {
 			},
 		});
 		k = await open(store, { mode: 'suspend', leaseMs: 60_000, now: () => now });
+		let paid = 0;
 		try {
-			let paid = 0;
 			k.defineAction('pay', { effect: 'unprotected', handler: async () => `paid #${++paid}` });
 			let drives = 0;
 			k.workflow('w', async (ctx) => {
@@ -1328,6 +1439,7 @@ describe("#216's review (ADR 0099)", { skip: !hasGo }, () => {
 						gave.set(d, `"${out}", undefined`);
 					} catch (e) {
 						gave.set(d, `"", ${e}`);
+						errs.set(d, e);
 						if (d !== 1) throw e;
 					}
 					if (d === 1) throw new WorkflowRetryError('replay me');
@@ -1343,6 +1455,18 @@ describe("#216's review (ADR 0099)", { skip: !hasGo }, () => {
 			await waitUntil(() => gave.has(checkedBy), 'the drive that checked the call returned from it');
 			const got = gave.get(checkedBy)!;
 			assert.ok(!got.startsWith('"paid #2"') && !got.endsWith('undefined'), `drive ${checkedBy}, which checked the call, was given ${got} (run: ${res})`);
+			// The call's result is lost (ADR 0100's ResultLostError of a call):
+			// told from the workflow's, with the call's and the workflow's ids.
+			const e = errs.get(checkedBy);
+			assert.ok(e instanceof ResultLostError, `drive ${checkedBy} was given ${got}`);
+			assert.equal(e.lost, 'call');
+			assert.equal(e.runId, pay);
+			assert.equal(e.workflowId, 'w');
+			assert.ok(e.message.includes(pay) && e.message.includes('workflow w'), e.message);
+			// The workflow is not failed for it, and the call is not made again.
+			await rt(k).idle();
+			assert.equal((await base.get('w'))!.status, 'running', `the workflow was failed (run: ${res})`);
+			assert.equal(paid, 2, `the call was made ${paid} times: once by the first drive, once by the other run of its id`);
 		} finally {
 			await k.close();
 		}
