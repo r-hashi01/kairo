@@ -213,7 +213,7 @@ go test -race -tags qualification ./sdk/go -run '^TestSDKGenerationQualification
 ADR 0099 の決定項 4 の 4 つの不変条件を、1 つのモデルで同時に検査します。
 
 ```sh
-scripts/qualification/tlc-sdk-identity.sh   # 検査し、12 本の軌跡を sdk/testdata/models/identity/ に書く
+scripts/qualification/tlc-sdk-identity.sh   # 検査し、17 本の軌跡を sdk/testdata/models/identity/ に書く
 ```
 
 ### 状態
@@ -233,41 +233,60 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、12 本の軌跡を sdk
 
 - **旧い形式からの始まり（`LegacyStart`）：** 実行 1 はダイジェストの前に始まり、P は旧い形式の記録（ダイジェストも入力もない）で終わっています。その後、更新して再起動し、リプレイが P に到達します。
 
+### 決定規則・観測した事実・不変条件
+
+モデルは、次の 3 つを分けています。決定規則を誤らせても、不変条件が事実から独立に違反を見つけられるようにするためです。
+
+| 層 | 中身 |
+|---|---|
+| 決定規則 | 実装がどう判断するか（下の定数） |
+| 観測した事実 | 実際に何が起きたか。合流（`joins`：投入で見た世代、照合した世代、入力）、拒否（`refusals`）、呼び出しの記録の読み（`reads`：読んだ駆動の入力、記録の形式・ダイジェスト・読める入力・作られた入力、取ったか）、支払い（`pays`：版、入力、承認の後か）、結果の適用（`applies`：どの呼び出しの結果を、どの呼び出しに） |
+| 不変条件 | 事実を、真実（各実行の開始時の依頼、各記録が作られた入力）に照らして判定する。決定規則（`Verdict` など）は参照しない |
+
 ### 不変条件
 
 | 不変条件 | 内容 |
 |---|---|
-| `StartInfoKept` | 開始時の情報の不変性。実行は、開始時の入力でだけ支払い、開始時の版と入力が承認を要するなら、承認の後にだけ支払う |
-| `ResubmissionConsistent` | 再投入の整合性。投入者は、自分の入力で始まった実行にだけ合流する。駆動は、自分の入力で作られた呼び出しの結果だけを使う（旧い形式の記録は例外） |
-| `GenerationsApart` | 世代の分離。旧実行の遅れた結果が、新しい実行の呼び出しを変えない |
-| `ConfirmedResultReused` | 確定結果の再利用。実行の支払いは 1 回だけ出る。正しいリプレイは、終わった支払いで止まらない |
+| `StartInfoKept` | 開始時の情報の不変性。実行の支払いは、開始時の版と入力で出て、開始時の版と入力が承認を要するなら、承認の後にだけ出る |
+| `ResubmissionConsistent` | 再投入の整合性。合流は、開始時の入力が同じ実行にだけ起こる。同じ世代で入力も同じ投入は拒まれない。駆動が取る記録は、新しい形式でダイジェストが壊れておらず駆動の入力と同じものか、旧い形式と確認できた記録（読める入力があれば、それが同じもの）だけ |
+| `GenerationsApart` | 世代の分離。合流は、投入で見た世代と照合した世代が同じときだけ起こる。駆動は、自分の実行の呼び出しだけを取る。結果は、それを生んだ呼び出しにだけ適用される |
+| `ConfirmedResultReused` | 確定結果の再利用。実行の支払いは 1 回だけ出る。自分の実行の呼び出しで、自分の入力で作られ、ダイジェストで確かめられる（または旧い形式と確認できた）記録で、駆動は止まらない |
 
 ### 規則と反例
 
-規則は、決めたとおりのとき TRUE です。1 つだけ FALSE にすると、旧い規則か、退けた案に戻ります。
+規則は、決めたとおりのとき TRUE です。1 つだけ FALSE にすると、旧い規則か、退けた案か、誤った実装に戻ります。環境の 2 つの切り替え（`ForeignRun`：外からの実行を含める、`StartInputOnly`：投入者は実行 1 の開始時の入力だけを送る）は、反例が「違う入力」に頼れないようにするためのものです。
 
 | 設定 | 戻す規則 | 結果 |
 |---|---|---|
-| `SdkRunIdentity.cfg` | なし | `TypeOK`・`RunIdentity`（4 つすべて）が 547,507 状態で成り立つ |
-| `SdkRunIdentityLegacy.cfg` | なし（旧い形式からの始まり） | 同じく 38,193 状態で成り立つ |
+| `SdkRunIdentity.cfg` | なし | `TypeOK`・`RunIdentity`（4 つすべて）が 1,011,065 状態で成り立つ |
+| `SdkRunIdentityLegacy.cfg` | なし（旧い形式からの始まり） | 同じく 48,291 状態で成り立つ |
 | `SdkRunIdentityNoKeepStart.cfg` | 再投入が、自分の依頼で実行を駆動する（#211 で見つかった、4 SDK に共通の不具合） | 4 手で `StartInfoKept` を破る。版だけ違う再投入（v2）が合流し、承認を待たずに支払う |
 | `SdkRunIdentityNoCheckResubmit.cfg` | 再投入を照合しない | 2 手で `ResubmissionConsistent` を破る。big2 の再投入が big1 の実行に合流する |
 | `SdkRunIdentityNoLossless.cfg` | 呼び出しの ID の正規形で比べる | 2 手で `ResubmissionConsistent` を破る。big2 が big1 と一致したことになる |
-| `SdkRunIdentityNoCheckCall.cfg` | 既存の呼び出しを、ID だけで使う | 5 手で `ResubmissionConsistent` を破る。外から big2 で作られた P の結果を、big1 の実行が使う |
+| `SdkRunIdentityNoVersionOnlyJoins.cfg` | 版も比べる | 2 手で `ResubmissionConsistent` を破る。版だけ違う同じ入力の再投入が拒まれる |
+| `SdkRunIdentityNoCheckCall.cfg` | 既存の呼び出しを、ID だけで取る | 4 手で `ResubmissionConsistent` を破る。外から big2 で作られた P を、big1 の実行が取る |
 | `SdkRunIdentityNoKeepDigest.cfg` | 未完了の実行の入力だけで照合する（#213 で退けた案） | 8 手で `ConfirmedResultReused` を破る。支払いの後に再起動すると、リプレイが終わった P を照合できずに止まる |
-| `SdkRunIdentityNoSameGen.cfg` | kairod を通した照合で、世代を確かめない | 5 手で `ResubmissionConsistent` を破る。投入が世代 1 を見た後、世代 2 が投入者と同じ入力で作られ、その情報との照合で世代 1 に合流する |
-| `SdkRunIdentityNoLegacyByFormat.cfg` | ダイジェストがなければ、形式によらず旧い記録の例外を当てる | 6 手で `ResubmissionConsistent` を破る。外から作られた P のダイジェストが壊れ、その結果を big1 の実行が使う |
+| `SdkRunIdentityNoSameGen.cfg` | kairod を通した照合で、世代を確かめない | 5 手で `GenerationsApart` を破る。投入が世代 1 を見た後、世代 2 の情報との照合で合流する |
+| `SdkRunIdentityNoSameGenAlways.cfg` | 世代は、入力が違うときだけ確かめる | 5 手で `GenerationsApart` を破る |
+| `SdkRunIdentityNoSameGenAlwaysSameInput.cfg` | 同上（投入者は開始時の入力だけ） | 5 手で `GenerationsApart` を破る。世代 1 と世代 2 がどちらも big1 で、世代 2 の情報で世代 1 への合流を認める（#214 のレビューの P1-1） |
+| `SdkRunIdentityNoLostIsUnverifiable.cfg` | 新しい形式でダイジェストが失われた記録を、矛盾がないとして取る | 6 手で `ResubmissionConsistent` を破る |
+| `SdkRunIdentityNoLostIsUnverifiableOwn.cfg` | 同上（外からの実行なし） | 9 手で `ResubmissionConsistent` を破る。自分の P のダイジェストが壊れ、再起動の後のリプレイが、入力は同じでも照合できない記録を取る（#214 のレビューの P1-2） |
+| `SdkRunIdentityNoLegacyByFormat.cfg` | ダイジェストがなければ、形式によらず旧い記録の例外を当てる | 6 手で `ResubmissionConsistent` を破る |
 | `SdkRunIdentityNoLegacyException.cfg` | 旧い形式の記録を照合不能とする | 3 手で `ConfirmedResultReused` を破る。更新の後のリプレイが、旧い形式の P で止まる |
 | `SdkRunIdentityNoStopUnverifiable.cfg` | 不一致や照合不能のとき、呼び出しを作り直す | 9 手で `ConfirmedResultReused` を破る。P のダイジェストが壊れた後、再起動したリプレイが支払いをもう一度出す |
 | `SdkRunIdentityNoCheckGen.cfg` | ハンドラーの結果を、枠の呼び出しに適用する（ADR 0097 の前の規則） | 7 手で `GenerationsApart` を破る。実行 1 の木のハンドラーが、削除と実行 2 の作成の後に戻り、実行 2 の P を完了させる |
 | `SdkRunIdentityCompletes.cfg` | なし | 正の確認の軌跡（`sdk-identity-completes.json`）。承認、支払い、再起動の後、リプレイが終わった P の結果を使って完了する |
 | `SdkRunIdentityCompletesLegacy.cfg` | なし（旧い形式からの始まり） | 正の確認の軌跡（`sdk-identity-completes-legacy.json`）。更新の後、リプレイが旧い形式の P の結果を使って完了する |
 
+- **不変条件の検出力：** 4ae94e3 の不変条件（合流は入力だけ、取った記録は作られた入力だけで判定）を同じ事実の上に置くと、`NoSameGenAlwaysSameInput`・`NoLostIsUnverifiableOwn`・`NoVersionOnlyJoins` の 3 つは、違反なしで検査を終えます。今の不変条件は、3 つとも反例を出します。
+
 ### 範囲
 
 - 各 SDK での再生は、まだつないでいません（ADR 0099 の実装の後）。`sdk-models.sh` は、TLC の軌跡と、置いてある軌跡が一致することだけを確かめます。
-- 埋め込み SDK は、終わった呼び出しの入力を、木を消すまで持ちます。そのため、`NoKeepDigest`・`NoSameGen` と、旧い形式の記録の 2 本（`NoLegacyException`・`CompletesLegacy`）は、kairod に接続する形の軌跡です。
+- 埋め込み SDK は、終わった呼び出しの入力を木を消すまで持ち、投入と照合は 1 つのトランザクションです。そのため、`NoKeepDigest`・`NoSameGen`・`NoSameGenAlways`（2 本）と、旧い形式の記录の 2 本（`NoLegacyException`・`CompletesLegacy`）は、kairod に接続する形の軌跡です。
 - モデルは、同じ ID の実行を 2 つまでに、投入者を 2 つに、環境の操作をそれぞれ 1 回に限っています。
+- **事実のうち、変異で確かめていないもの：** 駆動が自分の実行の呼び出しだけを取ること（`GenerationsApart` の 2 つ目）は、どの変異でも破れません。木の削除が呼び出しを一緒に消すので、モデルの中では起こりません。防御として残しています。
+- **進行性は検査しない：** 照合できないときに、止まらずに待ち続ける規則は見つけられません。
 ## 3 つの SDK に共通の検証（`sdk-models.sh`）
 
 ```sh

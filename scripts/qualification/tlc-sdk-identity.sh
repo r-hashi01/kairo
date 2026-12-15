@@ -18,13 +18,22 @@ done <<'RULES'
 KeepStart StartInfoKept
 CheckResubmit ResubmissionConsistent
 Lossless ResubmissionConsistent
+VersionOnlyJoins ResubmissionConsistent
 CheckCall ResubmissionConsistent
 KeepDigest ConfirmedResultReused
-SameGen ResubmissionConsistent
+SameGen GenerationsApart
+SameGenAlways GenerationsApart
+LostIsUnverifiable ResubmissionConsistent
 LegacyByFormat ResubmissionConsistent
 LegacyException ConfirmedResultReused
 StopUnverifiable ConfirmedResultReused
 CheckGen GenerationsApart
 RULES
+# With the start input only, both generations have it: the join decided by
+# the other generation must be found by itself.
+"$t" breaks $m SdkRunIdentityNoSameGenAlwaysSameInput GenerationsApart "$out/sdk-identity-no-same-gen-always-same-input.json" drop-init
+# Without the foreign run, the input of every record is W's own: the lost
+# digest must be found by itself.
+"$t" breaks $m SdkRunIdentityNoLostIsUnverifiableOwn ResubmissionConsistent "$out/sdk-identity-no-lost-is-unverifiable-own.json" drop-init
 "$t" breaks $m SdkRunIdentityCompletes NotReusedAndCompleted "$out/sdk-identity-completes.json" drop-init
 "$t" breaks $m SdkRunIdentityCompletesLegacy NotReusedAndCompleted "$out/sdk-identity-completes-legacy.json" drop-init
