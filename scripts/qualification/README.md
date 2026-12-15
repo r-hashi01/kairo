@@ -201,7 +201,7 @@ go test -race -tags qualification ./sdk/go -run '^TestSDKGenerationQualification
 
 ### Rust での再生（ADR 0098 の決定項 7 の 4）
 
-Rust の SDK（`sdk/rust/tests/models.rs`）は、世代と復旧の 2 つのモデルを再生します。軌跡は 7 本（世代 4、復旧 3）で、両方のモデルの固定シードも流します。
+Rust の SDK（`sdk/rust/tests/models.rs`）は、世代と復旧の 2 つのモデルを再生します。軌跡は 7 本（世代 4、復旧 3）で、両方のモデルの固定シードも流します。実行の同一性のモデル（ADR 0099）の再生は、下の「範囲」にあります。
 
 - **流す条件：** `KAIRO_QUALIFICATION=1` のときだけ流れます。
 - **世界：** 世代のモデルは Go の `TestSDKGenerationQualificationModel` と、復旧のモデルは `TestSDKRecoveryQualificationModel` と同じです。
@@ -314,7 +314,7 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、21 本の軌跡を sdk
 
 ### 範囲
 
-- 再生は、Go の SDK（埋め込み）だけがつないでいます（`sdk/go/identity_model_test.go`）。TypeScript と Python は、各 SDK の段階 3 で足します。
+- 再生は、Go の SDK（埋め込み、`sdk/go/identity_model_test.go`）と Rust の SDK（埋め込み、`sdk/rust/tests/models/identity.rs`。Go と同じ写し方で、21 本と固定シード）がつないでいます。TypeScript と Python は、各 SDK の段階 3 で足します。
 - 埋め込み SDK は、終わった呼び出しの入力を木を消すまで持ち、投入と照合は 1 つのトランザクションです。そのため、`NoKeepDigest`・`NoSameGen`・`NoSameGenAlways`（2 本）と、旧い形式の記録の 2 本（`NoLegacyException`・`CompletesLegacy`）は、kairod に接続する形の軌跡です。
   - 世代の入れ替わりのすべてが kairod に固有なのではありません。照合（合流）と結果の返却の間の入れ替わり（`NoCheckReturnGen` の 2 本）は、埋め込み SDK でも起きます。投入と照合が 1 つのトランザクションでも、結果の取得と返却はその後に行うためです。埋め込み SDK の再生でも、この 2 本の契約を検証します。
   - Go の再生では、これらも埋め込みでの写し（再起動で入力を失わない、投入と照合を `submit` で 1 度に行う、旧い形式の記録は入力を持つ）で流し、4 つの不変条件が成り立つことを確かめます。破られる契約（終了マーカーだけが残る記録、送信と読み出しの間の世代の確認）の検証は、kairod に接続する形（段階 4）で行います。
@@ -340,9 +340,9 @@ KAIRO_SDK_PG_DSN=... KAIRO_SDK_PG_MODULE=... KAIRO_PYTHON=... scripts/qualificat
 - **軌跡の書き直し：** 検証とは別の操作です。モデルを変えたら、`tlc-sdk-recovery.sh`・`tlc-sdk-generation.sh`・`tlc-sdk-identity.sh` を引数なしで流して `sdk/testdata/models/` に書き直し、コミットします。
 - **再生が実行されなければ失敗：** 名前を挙げた（または既定のすべての）SDK が、再生を 1 つも実行しなければ失敗します。テストがすべて飛ばされた場合も、対象のテストが 0 件だった場合も同じです。`KAIRO_SDK_PG_DSN` を付けたときは、TypeScript と Python の PostgreSQL での再生も実行されなければ失敗します。
 - **各 SDK の再生：** 各 SDK が、自分の受け持つモデルの軌跡を再生します。
-  - Go は、復旧・世代・実行の同一性の 3 つのモデルを受け持ちます。
+  - Go と Rust は、復旧・世代・実行の同一性の 3 つのモデルを受け持ちます。
   - TypeScript と Python は、世代のモデルを受け持ちます。
-- **SDK の足し方：** `run_<sdk>` の関数と、受け持つモデルの一覧を 1 つずつ足すだけです。Rust の SDK（ADR 0098）は、この形で足しました（`run_rust`。復旧と世代の 2 つのモデルを受け持ちます）。
+- **SDK の足し方：** `run_<sdk>` の関数と、受け持つモデルの一覧を 1 つずつ足すだけです。Rust の SDK（ADR 0098）は、この形で足しました（`run_rust`。復旧・世代・実行の同一性の 3 つのモデルを受け持ちます）。
 - **軌跡の置き場所：** 軌跡は言語に依らないので、`sdk/testdata/models/` に置きます。呼び出しの ID の正解（`sdk/testdata/callids.jsonl`）と同じ扱いです。
 
 ## 入力の照合用ダイジェストを 4 つの SDK でそろえる（`sdk-digests.sh`、ADR 0099）

@@ -33,7 +33,7 @@ sdks=(go ts python rust)
 models_go="recovery generation identity"
 models_ts="generation"
 models_python="generation"
-models_rust="recovery generation"
+models_rust="recovery generation identity"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -103,7 +103,7 @@ run_rust() {
 	local tests=() log=$work/rust.log
 	for m in $models_rust; do
 		case $m in
-		recovery | generation) tests+=("${m}_model") ;;
+		recovery | generation | identity) tests+=("${m}_model") ;;
 		*) fail "rust: no replay of model $m" ;;
 		esac
 	done

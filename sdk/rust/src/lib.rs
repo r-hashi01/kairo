@@ -11,6 +11,8 @@ mod context;
 mod corethread;
 mod divergence;
 mod error;
+mod identity;
+mod json;
 mod kairo;
 mod memstore;
 mod random;
@@ -22,7 +24,10 @@ mod sync;
 pub mod testing;
 
 pub use context::{branch, Branch, Context};
-pub use error::{retryable, unknown, CallError, DivergedError, Error, StepError, WorkflowError};
+pub use error::{
+    retryable, unknown, CallError, DivergedError, Error, RequestMismatchError,
+    RequestUnverifiableError, StepError, WorkflowError,
+};
 pub use kairo::{
     ActionOptions, Effect, Kairo, LoggerFn, Mode, NowFn, Options, RunOptions, SignalOptions,
     SignalReceipt, TaskContext, WakeFn, Wasm, WorkflowOptions, FOREVER,

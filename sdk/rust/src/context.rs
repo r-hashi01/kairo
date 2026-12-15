@@ -1,14 +1,15 @@
 //! What a workflow function calls (sdk/go/context.go).
 
-use crate::canonical::{call_id, canonical};
+use crate::canonical::{call_id, canonical_text};
 use crate::divergence::Divergence;
 use crate::error::{CallError, Error};
+use crate::identity::{call_request, new_request, REQUEST_WORKFLOW};
 use crate::kairo::{
     call_result, called_action, decode, json_obj, wait_root, CancelledFn, Inner, Mode, BUILTIN_NOW,
     BUILTIN_RAND, BUILTIN_SLEEP, PLAN_CALL, PLAN_WAIT,
 };
 use crate::replay::{replay_call_kind, ReplayDrive};
-use crate::runtime::RunSpec;
+use crate::runtime::{ReachGuard, ReachMark, RunSpec};
 use crate::store::BoxFuture;
 use crate::sync::{CancelToken, JoinAll};
 use serde::de::DeserializeOwned;
@@ -77,14 +78,6 @@ where
     Box::new(move |c| Box::pin(f(c)))
 }
 
-/// Unmarks, when dropped, a child's reach.
-struct Unreach(Arc<Inner>, String, String);
-impl Drop for Unreach {
-    fn drop(&mut self) {
-        self.0.reach(&self.1, &self.2, false);
-    }
-}
-
 impl Context {
     pub(crate) fn new(
         k: Arc<Inner>,
@@ -151,6 +144,13 @@ impl Context {
         &self.0.id
     }
 
+    /// The generation of the workflow's run driven (ADR 0097): tests, and the
+    /// models' replay.
+    #[doc(hidden)]
+    pub fn generation(&self) -> &str {
+        &self.0.gen
+    }
+
     pub(crate) fn lane(&self) -> &str {
         &self.0.lane
     }
@@ -212,6 +212,18 @@ impl Context {
         div.check(self, id).await
     }
 
+    /// Fixes err to the drive: a call or child workflow its replay reached
+    /// was made for another request, or cannot be checked (ADR 0099). As a
+    /// replay that left its record (ADR 0084), every later call, and the
+    /// drive's end, report it, even if the workflow caught it: nothing more
+    /// is made, and no outcome is recorded.
+    fn refuse(&self, err: Error) -> Error {
+        match &self.0.div {
+            Some(d) => d.fix(err),
+            None => err,
+        }
+    }
+
     /// Runs action with `input`, once, however often the workflow runs
     /// again.
     pub async fn call<O, I>(&self, action: &str, input: &I) -> Result<O, Error>
@@ -219,8 +231,10 @@ impl Context {
         O: DeserializeOwned,
         I: Serialize + ?Sized,
     {
-        let canon = canonical(input)?;
-        let data = serde_json::to_string(input)?;
+        // The input is made JSON once: its id, digest, row and handler all
+        // have this text (ADR 0099).
+        let data = crate::json::to_text(input)?;
+        let canon = canonical_text(&data)?;
         let plan = format!("{PLAN_CALL}{action}");
         let id = self.next(&plan, &canon);
         let out = self.call_run(&plan, None, data, id).await?;
@@ -289,16 +303,18 @@ impl Context {
         O: DeserializeOwned,
         I: Serialize + ?Sized,
     {
-        let data = serde_json::to_string(input)?;
-        let canon = canonical(input)?;
+        let data = crate::json::to_text(input)?;
+        let canon = canonical_text(&data)?; // of the text made once (ADR 0099)
         let id = self.next(&format!("kairo.workflow/{name}"), &canon);
         let out = if let Some(r) = &self.0.replay {
-            r.call(self, &id, "workflow", name, &data).await?
+            let q = new_request(REQUEST_WORKFLOW, name, None, &data)?;
+            r.call(self, &id, "workflow", name, &q, &data).await?
         } else {
             self.keeps_to_record(&id, true).await?;
             let c = &self.0;
-            Some(
-                c.k.run_as(
+            match c
+                .k
+                .run_as(
                     c.token.clone(),
                     name.to_string(),
                     data,
@@ -309,8 +325,14 @@ impl Context {
                     c.gen.clone(),
                     c.values.clone(),
                 )
-                .await?,
-            )
+                .await
+            {
+                // The child reached was started for another request (ADR
+                // 0099); one its own drive refused comes as a retry of it,
+                // and is its.
+                Err(e) if e.is_refused() && !e.is_retry() => return Err(self.refuse(e)),
+                r => Some(r?),
+            }
         };
         decode(out.as_deref())
     }
@@ -361,7 +383,7 @@ impl Context {
 
     /// Runs one call: a run of its own, found again by its id. Its output
     /// (JSON).
-    async fn call_run(
+    pub(crate) async fn call_run(
         &self,
         plan: &str,
         root: Option<serde_json::Value>,
@@ -372,40 +394,57 @@ impl Context {
         let k = &c.k;
         if let Some(r) = &c.replay {
             let (kind, name) = replay_call_kind(plan);
-            return r.call(self, &run_id, kind, &name, &input).await;
+            let q = call_request(plan, &input, None)?;
+            return r.call(self, &run_id, kind, &name, &q, &input).await;
         }
         let action = plan.strip_prefix(PLAN_CALL);
         self.keeps_to_record(&run_id, action.is_some_and(|a| k.action_has_effect(a)))
             .await?;
-        k.reach(&run_id, &c.gen, true);
-        let _unreach = Unreach(k.clone(), run_id.clone(), c.gen.clone());
         if let Some(root) = root {
             k.k_plan(plan, root, None)?;
         }
+        // Made for this request, or found and checked with it: call ids do
+        // not tell all inputs apart (ADR 0099). Reached by this replay once
+        // it is checked, or made: not before, so that a call made for another
+        // request is not recovered (ADR 0062, 0099).
+        let q = Arc::new(call_request(plan, &input, None)?);
+        let reach = ReachMark::new(&c.gen);
+        let _unreach = ReachGuard(k.clone(), run_id.clone(), reach.clone());
         // Kept and removed with the workflow that makes it (ADR 0054).
         let run_input = json_obj(vec![("in", input)]);
         let spec = RunSpec {
             parent: c.id.clone(),
             parent_gen: c.gen.clone(),
+            request: Some(q),
+            check: true,
+            reach: Some(reach),
             ..Default::default()
         };
-        let (existing, made) = k.run(plan, run_input, &run_id, spec).await?;
+        let (existing, made) = match k.run(plan, run_input, &run_id, spec).await {
+            // A call this replay reached was made for another request:
+            // neither it goes on nor its result is used, and the drive stops
+            // with it, as one that left its record (ADR 0084, 0099).
+            Err(e) if e.is_refused() => return Err(self.refuse(e)),
+            r => r?,
+        };
         // One made before is resumed only if made under this run; and only
         // what is of the run checked (ADR 0097).
         let parent_gen = if existing { c.gen.as_str() } else { "" };
         k.resume_reached(&run_id, parent_gen, &made).await?;
+        // The outcome of the call made or checked, not of another run of its
+        // id (ADR 0097, 0099).
         let r = if k.mode == Mode::Suspend {
             // Whatever this process can do for the call is done once it is
             // idle; a call still going then waits for a timer or a signal.
             k.idle().await;
-            let r = k.get_info(&run_id).await?;
+            let r = k.get_gen(&run_id, &made).await?;
             if !r.finished() {
                 // Waiting, or stopped for review until it is resolved.
                 return Err(Error::Suspended(String::new()));
             }
             r
         } else {
-            match k.wait_done(&run_id, &c.token).await {
+            match k.wait_done_gen(&run_id, &made, &c.token).await {
                 Ok(r) => r,
                 Err(e) => {
                     if c.token.is_cancelled() {

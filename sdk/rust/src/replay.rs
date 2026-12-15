@@ -4,8 +4,10 @@
 
 use crate::context::Context;
 use crate::error::{CallError, Error};
+use crate::identity::{verify_request, Request};
 use crate::kairo::{called_action, done, workflow_of, Kairo, PLAN_CALL, PLAN_WAIT, PLAN_WORKFLOW};
-use crate::runtime::RunInfo;
+use crate::runtime::{info, RunInfo};
+use crate::store::Store;
 use crate::sync::{CancelToken, CatchUnwind};
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +22,10 @@ pub enum ReplayOutcome {
     Boundary,
 }
 
-/// One call reached while replaying saved records.
+/// One call reached while replaying saved records. `status` is the record's,
+/// or why the replay stopped at it: "missing", or (ADR 0099) "mismatch" (it
+/// was made for another request) and "unverifiable" (its request cannot be
+/// checked).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayCall {
     pub run_id: String,
@@ -49,11 +54,16 @@ pub struct ReplayResult {
 struct State {
     calls: Vec<ReplayCall>,
     boundary: Option<ReplayCall>,
+    /// Why it stopped at boundary, if refused (ADR 0099).
+    cause: Option<Box<Error>>,
     fatal: Option<Error>,
 }
 
 pub(crate) struct ReplayDrive {
     root: String,
+    /// The generation of the run of root read first: the records used are
+    /// of that run only, not of one of the id made since (ADR 0097, 0099).
+    root_gen: String,
     st: Mutex<State>,
 }
 
@@ -72,25 +82,35 @@ impl ReplayDrive {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn stop(&self, call: ReplayCall) -> Error {
+    fn stop(&self, call: ReplayCall, cause: Option<Error>) -> Error {
+        let cause = cause.map(Box::new);
         let mut s = self.lock();
         s.calls.push(call.clone());
         if s.boundary.is_none() {
             s.boundary = Some(call.clone());
+            s.cause = cause.clone();
         }
-        Error::ReplayBoundary(Box::new(call))
+        Error::ReplayBoundary(Box::new(call), cause)
     }
 
+    /// Reaches the record of call id, made for request q with input (its
+    /// JSON text). A record made for another request, or that cannot be
+    /// checked, is not used: the evaluation stops at it (ADR 0099). Nothing
+    /// is written.
     pub(crate) async fn call(
         &self,
         c: &Context,
         id: &str,
         kind: &str,
         name: &str,
+        q: &Request,
         input: &str,
     ) -> Result<Option<String>, Error> {
-        if let Some(b) = self.lock().boundary.clone() {
-            return Err(Error::ReplayBoundary(Box::new(b)));
+        {
+            let s = self.lock();
+            if let Some(b) = &s.boundary {
+                return Err(Error::ReplayBoundary(Box::new(b.clone()), s.cause.clone()));
+            }
         }
         let mut call = ReplayCall {
             run_id: id.to_string(),
@@ -101,9 +121,9 @@ impl ReplayDrive {
             output: None,
             error: String::new(),
         };
-        let ri = match c.inner().get_info(id).await {
-            Ok(ri) => ri,
-            Err(e) if e.is_unknown_run() => return Err(self.stop(call)),
+        let row = match c.inner().store.get(id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return Err(self.stop(call, None)),
             Err(e) => {
                 let mut s = self.lock();
                 if s.fatal.is_none() {
@@ -112,14 +132,27 @@ impl ReplayDrive {
                 return Err(e);
             }
         };
-        if ri.parent != self.root {
-            return Err(self.stop(call));
+        let ri = info(&row);
+        if ri.parent != self.root || row.parent_generation != self.root_gen {
+            // Not a record of the run replayed: of another parent, or made
+            // under another run of its id (one made again since it was
+            // read).
+            return Err(self.stop(call, None));
+        }
+        if let Err(e) = verify_request(id, &row, q) {
+            call.status = if e.is_request_unverifiable() {
+                "unverifiable".into()
+            } else {
+                "mismatch".into()
+            };
+            call.error = e.to_string();
+            return Err(self.stop(call, Some(e)));
         }
         call.status = ri.status.clone();
         call.output = ri.output.clone();
         call.error = ri.error.clone();
         if !ri.finished() {
-            return Err(self.stop(call));
+            return Err(self.stop(call, None));
         }
         self.lock().calls.push(call);
         if kind == "workflow" {
@@ -159,6 +192,7 @@ impl Kairo {
         };
         let drive = Arc::new(ReplayDrive {
             root: id.to_string(),
+            root_gen: ri.generation.clone(),
             st: Mutex::default(),
         });
         let ctx = Context::new(
@@ -188,7 +222,7 @@ impl Kairo {
         };
         if let Some(b) = s.boundary {
             result.outcome = ReplayOutcome::Boundary;
-            result.err = Some(Error::ReplayBoundary(Box::new(b.clone())));
+            result.err = Some(Error::ReplayBoundary(Box::new(b.clone()), s.cause));
             result.boundary = Some(b);
             return Ok(result);
         }

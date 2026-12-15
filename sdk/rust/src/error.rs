@@ -41,8 +41,28 @@ pub enum Error {
     Call(CallError),
     /// A workflow's replay left its record (ADR 0084).
     Diverged(DivergedError),
-    /// A diagnostic replay reached a call its records cannot reproduce.
-    ReplayBoundary(Box<crate::replay::ReplayCall>),
+    /// A diagnostic replay reached a call its records cannot reproduce. The
+    /// second, if any, is why: a request mismatch or unverifiable (ADR 0099).
+    ReplayBoundary(Box<crate::replay::ReplayCall>, Option<Box<Error>>),
+    /// A run of the id was started for another request: another workflow,
+    /// action, wait or destination, or another input (compared without
+    /// losing numbers). Nothing of the run changed (ADR 0099). Its kind,
+    /// in every SDK: `request_mismatch`.
+    RequestMismatch(RequestMismatchError),
+    /// A run of the id exists, but the request it was started with cannot be
+    /// read to check another against it: its digest is malformed, or, a row
+    /// written before the digest, its input cannot be read. Nothing of the
+    /// run changed (ADR 0099); `get` still reads it. Its kind, in every SDK:
+    /// `request_unverifiable`.
+    RequestUnverifiable(RequestUnverifiableError),
+    /// An input with no canonical form (ADR 0099, decision 3): not submitted
+    /// or called, nothing made.
+    Input(crate::digest::InputError),
+    /// In suspend mode, the drive stopped, waiting until what made it stop
+    /// is resolved: a call or child workflow its replay reached was started
+    /// for another request (ADR 0099). Both `is_suspended` and what it
+    /// wraps (`is_request_mismatch`, `is_request_unverifiable`) tell it.
+    SuspendedBy(Box<Error>),
     /// Asks the workflow's drive to stop without recording an outcome, to be
     /// replayed later (ADR 0063). Not a step's retry (see `retryable`).
     Retry(Box<Error>),
@@ -77,6 +97,10 @@ pub(crate) enum Internal {
     DrivenElsewhere,
     /// The store's creation order is exhausted (ADR 0083).
     CreationOrderExhausted,
+    /// The run is to be made under a parent made before generations, which
+    /// is given one first (ADR 0097), then the start tried again. Nothing
+    /// was written.
+    ParentGenNeeded,
 }
 
 /// A call that did not complete: it failed (its action's failure, after its
@@ -99,6 +123,31 @@ pub struct WorkflowError {
     pub id: String,
     pub message: String,
     pub err: Option<Box<Error>>,
+}
+
+/// A run started for another request (ADR 0099): which, and what of it
+/// differs: "kind", "name", "destination", "input".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestMismatchError {
+    pub run_id: String,
+    pub differs: Vec<String>,
+}
+
+impl RequestMismatchError {
+    /// The kind of the error, as every SDK names it.
+    pub const KIND: &'static str = "request_mismatch";
+}
+
+/// A run whose start request cannot be checked (ADR 0099): which, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestUnverifiableError {
+    pub run_id: String,
+    pub reason: String,
+}
+
+impl RequestUnverifiableError {
+    /// The kind of the error, as every SDK names it.
+    pub const KIND: &'static str = "request_unverifiable";
 }
 
 /// Where a replay left its record (ADR 0084).
@@ -158,11 +207,29 @@ impl fmt::Display for Error {
                 e.new,
                 e.unreached.join(", ")
             ),
-            Error::ReplayBoundary(c) => write!(
+            Error::ReplayBoundary(c, None) => write!(
                 f,
                 "record-only replay stopped at {} ({}: {})",
                 c.run_id, c.kind, c.status
             ),
+            Error::ReplayBoundary(c, Some(cause)) => write!(
+                f,
+                "record-only replay stopped at {} ({}: {}): {cause}",
+                c.run_id, c.kind, c.status
+            ),
+            Error::RequestMismatch(e) => write!(
+                f,
+                "kairo: run {} was started for another request: its {} differs (ADR 0099)",
+                e.run_id,
+                e.differs.join(", ")
+            ),
+            Error::RequestUnverifiable(e) => write!(
+                f,
+                "kairo: run {} cannot be checked against the request: {} (ADR 0099)",
+                e.run_id, e.reason
+            ),
+            Error::Input(e) => e.fmt(f),
+            Error::SuspendedBy(e) => write!(f, "kairo: the workflow waits: {e}"),
             Error::Retry(e) => e.fmt(f),
             Error::Store(m) => write!(f, "kairo: store: {m}"),
             Error::Core(m) | Error::Json(m) | Error::Other(m) => f.write_str(m),
@@ -182,6 +249,9 @@ impl fmt::Display for Error {
                     f.write_str("kairo: the workflow is driven by another process")
                 }
                 Internal::CreationOrderExhausted => f.write_str("kairo: creation order exhausted"),
+                Internal::ParentGenNeeded => {
+                    f.write_str("kairo: the parent is given a generation first")
+                }
             },
         }
     }
@@ -236,6 +306,8 @@ impl Error {
             match cur {
                 Error::Retry(e) => cur = e,
                 Error::Workflow(WorkflowError { err: Some(e), .. }) => cur = e,
+                Error::SuspendedBy(e) => cur = e,
+                Error::ReplayBoundary(_, Some(e)) => cur = e,
                 _ => return out,
             }
             out.push(cur);
@@ -254,7 +326,50 @@ impl Error {
     pub fn is_suspended(&self) -> bool {
         self.chain()
             .iter()
-            .any(|e| matches!(e, Error::Suspended(_)))
+            .any(|e| matches!(e, Error::Suspended(_) | Error::SuspendedBy(_)))
+    }
+
+    /// Whether this is, or wraps, a request a run of its id was not started
+    /// for (ADR 0099).
+    pub fn is_request_mismatch(&self) -> bool {
+        self.request_mismatch().is_some()
+    }
+
+    /// The request mismatch this is or wraps.
+    pub fn request_mismatch(&self) -> Option<&RequestMismatchError> {
+        self.chain().into_iter().find_map(|e| match e {
+            Error::RequestMismatch(m) => Some(m),
+            _ => None,
+        })
+    }
+
+    /// Whether this is, or wraps, a request a run of its id cannot be
+    /// checked against (ADR 0099).
+    pub fn is_request_unverifiable(&self) -> bool {
+        self.request_unverifiable().is_some()
+    }
+
+    /// The unverifiable request this is or wraps.
+    pub fn request_unverifiable(&self) -> Option<&RequestUnverifiableError> {
+        self.chain().into_iter().find_map(|e| match e {
+            Error::RequestUnverifiable(u) => Some(u),
+            _ => None,
+        })
+    }
+
+    /// A request refused: a run of its id was not started for it, or cannot
+    /// be checked against it (ADR 0099).
+    pub(crate) fn is_refused(&self) -> bool {
+        self.is_request_mismatch() || self.is_request_unverifiable()
+    }
+
+    /// Whether this is, or wraps, a result no longer kept: of a run that
+    /// finished and whose tree was removed, the run a request made or was
+    /// checked with (ADR 0099).
+    pub fn is_result_lost(&self) -> bool {
+        self.chain()
+            .iter()
+            .any(|e| matches!(e, Error::ResultLost(_)))
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -318,6 +433,10 @@ impl Error {
 
     pub(crate) fn is_parent_not_reached(&self) -> bool {
         self.has_internal(|i| matches!(i, Internal::ParentNotReached))
+    }
+
+    pub(crate) fn is_parent_gen_needed(&self) -> bool {
+        self.has_internal(|i| matches!(i, Internal::ParentGenNeeded))
     }
 
     pub(crate) fn is_driven_elsewhere(&self) -> bool {
