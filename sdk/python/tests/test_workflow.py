@@ -713,50 +713,160 @@ class WorkflowTest(unittest.TestCase):
         asyncio.run(main())
 
     def test_call_id_rule_over_kairod(self) -> None:
-        """ADR 0100 over kairod: a new run keeps call-id rule version 1 and is
-        driven; a run without a version is not (kairod gives its start record
-        as a value only, not the text to tell its family by: it may be the
-        TypeScript SDK's), and one of an unknown version is not either.
-        Nothing of them is made; they are not failed."""
+        """ADR 0101 over kairod: a new run keeps call-id rule version 1 and is
+        driven; a run without a version (started before ADR 0101) is driven
+        with the JSON rule, as before; run and submit of one of a version
+        unknown here raise CallIdRuleError at once, in either mode: nothing
+        of it is made, and it is not failed."""
 
         async def main() -> None:
             if await self.backend() is not None:
                 self.skipTest("kairod only")
-            from kairo_sdk.callrule import CALL_ID_RULE_UNKNOWN, CallIdRuleError
-            from kairo_sdk.workflow import PLAN_WORKFLOW
+            from kairo_sdk.callrule import CALL_ID_RULE_KEY, CALL_ID_RULE_UNKNOWN, CallIdRuleError
+            from kairo_sdk.workflow import PLAN_CALL, PLAN_WORKFLOW, _call_id
 
-            calls = 0
+            calls: list[str] = []
             for mode in ("wait", "suspend"):
                 k = Kairo(self.url, worker=self.sock, mode=mode)
 
                 @k.action("rule-echo", effect="unprotected")
                 def echo(value, ctx):
-                    nonlocal calls
-                    calls += 1
+                    calls.append(value)
                     return value
 
                 @k.workflow("rule-job")
                 async def job(ctx, value):
                     return await ctx.call("rule-echo", value)
 
+                @k.workflow("rule-hold")
+                async def hold(ctx, value):
+                    return await ctx.wait_for("go")
+
                 await k.start()
                 try:
-                    new = f"python-kairod-rule-new-{mode}"
-                    # Driven: only a start record of version 1 is, over kairod.
-                    self.assertEqual(await k.run("rule-job", "x", id=new), "x")
-                    before = calls
-                    for case, start in (("none", {"workflow": "rule-job", "input": "y"}),
-                                        ("v2", {"workflow": "rule-job", "input": "y", "call_id_rule": 2})):
-                        id = f"python-kairod-rule-{case}-{mode}"
-                        await k.backend.run(PLAN_WORKFLOW, start, run_id=id, vars={"started_at": int(time.time() * 1000)}, workflow="rule-job")
+                    self.assertEqual(await k.run("rule-job", "x", id=f"python-kairod-rule-run-{mode}"), "x")
+                    # (kairod gives the input of a run that has not finished.)
+                    new = await k.submit("rule-hold", None, id=f"python-kairod-rule-new-{mode}")
+                    self.assertEqual((await k.backend.get(new, input=True))["input"][CALL_ID_RULE_KEY], 1)
+                    await k.cancel(new)
+
+                    old = f"python-kairod-rule-none-{mode}"
+                    await k.backend.run(PLAN_WORKFLOW, {"workflow": "rule-job", "input": "y"}, run_id=old,
+                                        vars={"started_at": int(time.time() * 1000)}, workflow="rule-job")
+                    self.assertEqual(await asyncio.wait_for(k.run("rule-job", "y", id=old), 30), "y")
+                    self.assertEqual([c["run_id"] for c in await k.children(old)], [_call_id(old, PLAN_CALL + "rule-echo", "y", 0)])
+
+                    before = list(calls)
+                    unknown = f"python-kairod-rule-v2-{mode}"
+                    await k.backend.run(PLAN_WORKFLOW, {"workflow": "rule-job", "input": "z", CALL_ID_RULE_KEY: 2}, run_id=unknown,
+                                        vars={"started_at": int(time.time() * 1000)}, workflow="rule-job")
+                    for join in (k.run, k.submit):
                         with self.assertRaises(CallIdRuleError) as e:
-                            await asyncio.wait_for(k.run("rule-job", "y", id=id), 30)
-                        self.assertEqual((e.exception.run_id, e.exception.kind), (id, CALL_ID_RULE_UNKNOWN), str(e.exception))
-                        self.assertEqual((await k.backend.get(id))["status"], "running")
-                        self.assertEqual(await k.children(id), [])
+                            await asyncio.wait_for(join("rule-job", "z", id=unknown), 30)
+                        self.assertEqual((e.exception.run_id, e.exception.kind), (unknown, CALL_ID_RULE_UNKNOWN), str(e.exception))
+                    self.assertEqual((await k.backend.get(unknown))["status"], "running")
+                    self.assertEqual(await k.children(unknown), [])
                     self.assertEqual(calls, before)
                 finally:
                     await k.close()
+
+        asyncio.run(main())
+
+    def test_lost_results_over_kairod(self) -> None:
+        """ResultLostError over kairod, which reports a run it no longer
+        keeps as trimmed (ADR 0099). A call's lost result (an action call,
+        whether or not the workflow catches the error; a child workflow's)
+        stops the drive with a ResultLostError of the call, its id and its
+        workflow's, in suspend mode also a Suspended: the workflow is not
+        failed, the call is not made again, and the stop is reported
+        (run.stuck) with the workflow's id, the call's id, why and that it is
+        not made again. A workflow's own lost result is of no call."""
+
+        async def main() -> None:
+            if await self.backend() is not None:
+                self.skipTest("kairod only")
+            from kairo_sdk.observe import RUN_STUCK
+            from kairo_sdk.workflow import PLAN_CALL, ResultLostError, _call_id
+
+            stuck: list[str] = []
+            k = Kairo(self.url, worker=self.sock, mode="suspend",
+                      observe=lambda o: stuck.append(o.error or "") if o.kind == RUN_STUCK else None)
+            made: list[str] = []
+
+            @k.action("lost-pay")
+            def pay(x, ctx):
+                made.append(f"pay {x}")
+                return "paid"
+
+            @k.workflow("lost-call")
+            async def call(ctx, catches):
+                try:
+                    a = await ctx.call("lost-pay", catches)
+                except ResultLostError:
+                    if not catches:
+                        raise
+                    return "caught"
+                await ctx.wait_for("go")
+                return a
+
+            @k.workflow("lost-kid")
+            async def kid(ctx, _):
+                made.append("kid")
+                return "kid"
+
+            @k.workflow("lost-parent")
+            async def parent(ctx, _):
+                c = await ctx.workflow("lost-kid", None)
+                await ctx.wait_for("go")
+                return c
+
+            await k.start()
+            get, quiescent = k.backend.get, k.backend.wait_quiescent
+            lost: set[str] = set()
+
+            async def get_lost(run_id, **kw):
+                r = await get(run_id, **kw)
+                return dict(r, trimmed=True, output=None) if run_id in lost else r
+
+            async def quiescent_lost(run_id):
+                r = await quiescent(run_id)
+                return dict(r, trimmed=True, output=None) if run_id in lost else r
+
+            k.backend.get, k.backend.wait_quiescent = get_lost, quiescent_lost
+            try:
+                cases = [(f"python-lost-call-{catches}", "lost-call", catches,
+                          lambda id, catches=catches: _call_id(id, PLAN_CALL + "lost-pay", catches, 0), "call")
+                         for catches in (False, True)]
+                cases.append(("python-lost-child", "lost-parent", None,
+                              lambda id: _call_id(id, "kairo.workflow/lost-kid", None, 0), "child workflow"))
+                for id, name, input, call_of, what in cases:
+                    with self.subTest(id=id):
+                        with self.assertRaises(Suspended):
+                            await k.run(name, input, id=id)
+                        before, children = list(made), await k.children(id)
+                        lost.add(call_of(id))
+                        with self.assertRaises(ResultLostError) as e:
+                            await k.run(name, input, id=id)
+                        err = e.exception
+                        self.assertIsInstance(err, Suspended)
+                        self.assertEqual((err.of_call, err.run_id, err.workflow), (True, call_of(id), id), str(err))
+                        self.assertIn(f"{what} {call_of(id)} of workflow {id}: its result is lost", str(err))
+                        self.assertEqual((await get(id))["status"], "running", "the workflow was failed for a lost result")
+                        self.assertEqual(made, before, "the call was made again")
+                        self.assertEqual(await k.children(id), children)
+                        reports = [x for x in stuck if call_of(id) in x]
+                        self.assertTrue(reports, stuck)
+                        for want in (f"workflow {id}", call_of(id), "kairo no longer keeps its result", "not made again", "not failed"):
+                            self.assertIn(want, reports[-1])
+                        await k.cancel(id)
+                own = "python-lost-own"
+                self.assertEqual(await k.run("lost-kid", None, id=own), "kid")
+                lost.add(own)
+                with self.assertRaises(ResultLostError) as e:
+                    await k.result(own)
+                self.assertEqual((e.exception.of_call, e.exception.run_id, e.exception.workflow), (False, own, None))
+            finally:
+                await k.close()
 
         asyncio.run(main())
 

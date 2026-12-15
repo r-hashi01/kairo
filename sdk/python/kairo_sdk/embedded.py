@@ -32,7 +32,6 @@ from typing import Any
 
 from .client import KairoError
 from .core import Core
-from .callrule import CallIdRuleError, check_start_record
 from .identity import INPUT_DIGEST_VERSION, ReachMark, Request, RequestRefusedError, verify_request
 from .observe import LOGGER, RUN_SETTLED, RUN_STARTED, RUN_STUCK, STEP_FINISHED, STEP_STARTED, Observation, Observer, observe, step_status
 from .protocol import Result
@@ -426,7 +425,7 @@ class Embedded:
         events = [ev] + [dict(e, at=at) for e in then or ()]
         try:
             out = await self._process_report(run_id, ANY_RUN, events, begin=begin)
-        except (StaleRunError, RequestRefusedError, CallIdRuleError):
+        except (StaleRunError, RequestRefusedError):
             raise  # not a race lost: a run found now would be another's, or is refused
         except Exception:
             # Two processes starting one id at once: the one that lost finds
@@ -609,21 +608,6 @@ class Embedded:
 
         return await self.store.with_run(run_id, adopt)
 
-    async def _may_adopt(self, lease: LeaseRow) -> bool:
-        """Whether lease's run, made before generations, may be given one by
-        a sweep: not the drive of a workflow run whose call-id rule this SDK
-        does not have (ADR 0100)."""
-        if lease.act:
-            return True
-        row = await self.store.get(lease.run)
-        if row is None or row.plan != PLAN_WORKFLOW or row.status in DONE:
-            return True
-        try:
-            check_start_record(lease.run, row.input)
-        except CallIdRuleError:
-            return False
-        return True
-
     async def _adopt_runs(self, runs: list[str]) -> bool:
         """Gives runs made before generations theirs, with their leases and
         timers (ADR 0097): whether there were any (what was read of them is
@@ -746,10 +730,8 @@ class Embedded:
         self._last_sweep = self.now()
         leases = await self.store.expired_leases(self.now(), 1000)
         # Read for runs made before generations: given theirs first, and read
-        # again (ADR 0097). Not a workflow whose call-id rule is not this
-        # SDK's: it is not driven here, and nothing of it is written (ADR
-        # 0100); its drive lease is taken up as it is, and refused.
-        if await self._adopt_runs([x.run for x in leases if not x.generation and await self._may_adopt(x)]):
+        # again (ADR 0097).
+        if await self._adopt_runs([x.run for x in leases if not x.generation]):
             leases = await self.store.expired_leases(self.now(), 1000)
         for lease in leases:
             if self._closed:
@@ -1081,13 +1063,6 @@ class Embedded:
                     # The run found was made for this request, or nothing of
                     # it changes (ADR 0099).
                     verify_request(run_id, row, begin["request"])
-                    if start["name"] == PLAN_WORKFLOW and row.status not in DONE:
-                        # A workflow run joined to be driven (a submission of
-                        # its id, a child its parent's replay reached) runs
-                        # with the call-id rule it started with: with none
-                        # here, nothing of it changes (ADR 0100). A finished
-                        # one's result is taken as it is.
-                        check_start_record(run_id, row.input)
                     if begin["submitted"] and begin["parent"] and row.parent != begin["parent"]:
                         # Under another parent: refused as the request is,
                         # before anything is written (ADR 0065, 0099).
