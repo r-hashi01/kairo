@@ -217,6 +217,45 @@ KAIRO_SDK_PG_DSN=... KAIRO_SDK_PG_MODULE=... KAIRO_PYTHON=... scripts/qualificat
 - **SDK の足し方：** `run_<sdk>` の関数と、受け持つモデルの一覧を 1 つずつ足すだけです（ADR 0098 の Rust の SDK も、この形で足します）。
 - **軌跡の置き場所：** 軌跡は言語に依らないので、`sdk/testdata/models/` に置きます。呼び出しの ID の正解（`sdk/testdata/callids.jsonl`）と同じ扱いです。
 
+## 入力の照合用ダイジェストを 4 つの SDK でそろえる（`sdk-digests.sh`、ADR 0099）
+
+入力の正規形と照合用ダイジェスト（ADR 0099 の決定項 3・6）が、Go・TypeScript・Python・Rust の SDK で一致することを確かめます。
+
+```sh
+scripts/qualification/sdk-digests.sh                 # 既定：シード 1、5000 件、4 つの SDK
+scripts/qualification/sdk-digests.sh go rust         # 一部の SDK だけ
+KAIRO_DIGEST_SEED=7 KAIRO_DIGEST_COUNT=20000 scripts/qualification/sdk-digests.sh
+```
+
+- **確かめること：**
+  - 同じ JSON テキストと依頼に対して、各 SDK が返す正規形とダイジェスト、または拒むときの誤りの種類が、すべての SDK で一致する。
+  - 答えが値から決まる例では、各 SDK の答えがその答えと一致する。
+- **例の作り方：** `sdk-digests-cases.py` が、固定のシードから例を作ります。
+  - JSON の値を作り、いろいろな書き方で書きます。書き方は、空白、キーの順、文字のエスケープ、数の小数点と指数の位置（末尾の 0、指数への移し替え）を変えます。2^53 を超える整数、±10^15 の境界の指数も含めます。
+  - 一部の例は、わざと壊します。
+    - 重複キー、対になっていないサロゲートのエスケープ、範囲外の指数：誤りの種類も決まるので、答えと照合します。
+    - でたらめな編集（文字を消す・足す・置き換える、途中で切る）：JSON かどうかも決まらないので、すべての SDK の答えが同じであることだけを確かめます。
+  - 依頼（kind・name・destination）も乱数で作ります。kind は `workflow`・`action`・`wait` とそれ以外の文字列、name と destination には NUL・引用符・BMP 外の文字を含めます。destination は `null` か文字列（空文字列を含む）です。
+- **件数とシード：** `KAIRO_DIGEST_COUNT`（既定 5000）と `KAIRO_DIGEST_SEED`（既定 1）で変えます。Python は `KAIRO_PYTHON`（既定 `python3`）で選びます。
+- **各 SDK の答え：** 各 SDK のテストの中にある driver（環境変数 `KAIRO_DIGEST_CASES` と `KAIRO_DIGEST_OUT` があるときだけ動く）が、1 例 1 行で書きます。答えは `ok <ダイジェスト> <正規形>` か `error <誤りの種類>` です。名前を挙げた SDK の driver が動かなかったとき、答えの行数が例の数と違うときは失敗します。
+- **SDK の足し方：** `run_<sdk>` の関数と、`sdks` の名前を 1 つずつ足します。
+
+### 正解データ（`sdk/testdata/digests.jsonl`）
+
+各 SDK の単体テストは、言語共通の正解データ `sdk/testdata/digests.jsonl` の全行を読み、正規形・ダイジェスト・誤りの種類を照合します。行の形は次の 2 つです。
+
+```json
+{"kind":"workflow","name":"order","destination":null,"input":"{\"b\":1,\"a\":2}","canonical":"{\"a\":2,\"b\":1}","digest":"…"}
+{"input":"{\"a\":1,\"a\":2}","error":"duplicate_key"}
+```
+
+- `input` は、JSON のテキストを文字列として持ちます。
+- 誤りの種類は `invalid_json`・`duplicate_key`・`lone_surrogate`・`exponent_out_of_range` の 4 つで、すべての SDK で同じ名前です。
+- ダイジェストは、JSON の配列のテキスト `[<kind>,<name>,<destination>,<正規形>]` の SHA-256 で、小文字 16 進の 64 文字です。
+  - kind・name・destination は、`JSON.stringify` と同じ書き方の文字列にします。destination は、宛先がなければ `null` です。
+  - 区切りの空白は入れません。
+  - 呼び出しの ID（`sdk/testdata/callids.jsonl`）とは別のものです。
+
 ## 複数 process の qualification
 
 ```sh
