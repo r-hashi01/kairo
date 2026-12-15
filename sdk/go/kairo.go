@@ -1177,7 +1177,7 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 		// A generated id found taken is another's: tried again, not checked.
 		spec := runSpec{
 			vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: o.parent, guardParent: o.parent != "", parentGen: parentGen, workflow: name, meta: meta, drive: token, genOut: &gen,
-			request: q, check: !generated, needParentGen: needParentGen}
+			request: q, check: !generated, needParentGen: needParentGen, submitted: true}
 		existing, runErr := k.runs.run(ctx, planWorkflow, workflowIn, o.id, spec)
 		if errors.Is(runErr, errParentGenNeeded) {
 			// No run of the id: the parent is given its generation, and the

@@ -67,6 +67,10 @@ func (e *ReplayBoundaryError) Unwrap() error { return e.Cause }
 type replayDrive struct {
 	k    *Kairo
 	root string
+	// rootGen is the generation of the run of root read first: the
+	// records used are of that run only, not of one of the id made since
+	// (ADR 0097, 0099).
+	rootGen string
 
 	mu       sync.Mutex
 	calls    []ReplayCall
@@ -98,7 +102,7 @@ func (k *Kairo) Replay(ctx context.Context, id string) (ReplayResult, error) {
 		return ReplayResult{}, notHere(name, version)
 	}
 
-	drive := &replayDrive{k: k, root: id}
+	drive := &replayDrive{k: k, root: id, rootGen: ri.generation}
 	c := &Context{Context: ctx, k: k, id: id, replay: drive, seen: map[string]int{}, cancelled: func() bool { return false }}
 	value, localErr := callWorkflow(fn, c, in)
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -181,7 +185,9 @@ func (d *replayDrive) call(ctx context.Context, id, kind, name string, q *reques
 	}
 	ri := info(row)
 	call := ReplayCall{RunID: id, Kind: kind, Name: name, Status: ri.Status, Input: input, Output: ri.Output, Error: ri.Error}
-	if ri.Parent != d.root {
+	if ri.Parent != d.root || row.ParentGeneration != d.rootGen {
+		// Not a record of the run replayed: of another parent, or made
+		// under another run of its id (one made again since it was read).
 		call.Status = "missing"
 		call.Output = nil
 		call.Error = ""

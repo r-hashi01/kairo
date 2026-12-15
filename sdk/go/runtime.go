@@ -396,17 +396,26 @@ type runSpec struct {
 	request *request
 	check   bool
 	// reach, if set, is the reach of this run by its parent's replay (ADR
-	// 0062), published in the transaction once the run is checked with
-	// request or made, not before; withdrawn if the transaction fails.
+	// 0062): published once the transaction that checked the run with
+	// request, or made it, has committed; not before, and not if it did
+	// not. In that transaction the start itself says the parent's replay
+	// reached it.
 	reach *reachMark
+	// submitted: a submission from outside a drive (Run, Submit). A run it
+	// finds is refused, before anything of it is written, if it is under
+	// another parent than spec.parent (when one is given); and a run made
+	// before generations it joins is given one only if its parent, while
+	// it runs, can still have it (GuardParent): every refusal of the
+	// submission leaves it as it was (ADR 0065, 0099).
+	submitted bool
 	// needParentGen: the parent has no generation yet; a run is not made
 	// under it here (errParentGenNeeded), but one there is checked.
 	needParentGen bool
 }
 
-// reachMark is a reach a transaction publishes (runSpec.reach): of the
-// child run by a replay of the parent run of generation gen; on, once it
-// did.
+// reachMark is a reach a start publishes after its transaction committed
+// (runSpec.reach): of the child run by a replay of the parent run of
+// generation gen; on, once it did.
 type reachMark struct {
 	gen string
 	on  bool
@@ -1105,15 +1114,6 @@ func (r *runtime) reach(runID, parentGen string, on bool) {
 	r.mu.Unlock()
 }
 
-// publishReach publishes start's reach of run runID, once (a transaction's
-// function may be called again).
-func (r *runtime) publishReach(runID string, start *startInfo) {
-	if start.reach != nil && !start.reach.on {
-		r.reach(runID, start.reach.gen, true)
-		start.reach.on = true
-	}
-}
-
 // reachedBy: whether a replay of the parent run of generation parentGen
 // reached child run runID.
 func (r *runtime) reachedBy(runID, parentGen string) bool {
@@ -1376,8 +1376,9 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 	// Steps admitted at once, in any try of the transaction below: given
 	// back unless carried out.
 	admitted := map[string]func(*result){}
+	reached := false // the start is checked, or made: its reach is published once committed
 	err := r.store.WithRun(ctx, runID, func(row *RunRow) (*Changes, error) {
-		existing, settled, stale, commands, newRow, runGen = false, false, false, nil, nil, ""
+		existing, settled, stale, commands, newRow, runGen, reached = false, false, false, nil, nil, "", false
 		withIntent = map[string]bool{}
 		// A step's outcome ends its lease; a stale one only if no attempt
 		// of its step is out now, as the lease then is a newer attempt's
@@ -1401,6 +1402,11 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 				if err := verifyRequest(runID, row, start.request); err != nil {
 					return nil, err
 				}
+				if start.submitted && start.parent != "" && row.Parent != start.parent {
+					// Under another parent: refused as the request is, before
+					// anything is written (ADR 0065, 0099).
+					return nil, fmt.Errorf("%w: %s: run %s already belongs to parent %q", ErrParentUnavailable, start.parent, runID, row.Parent)
+				}
 				if found == "" {
 					// Joined, a run made before generations is given its own
 					// in the same transaction (ADR 0097): what the request
@@ -1412,13 +1418,19 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 					}
 					found = g
 					ch = &Changes{Row: adopted(row, g), AdoptGeneration: true, Generation: g}
+					if start.submitted && row.Parent != "" && !doneStatus[row.Status] {
+						// Only if its parent can still have it: the
+						// submission is refused otherwise (ADR 0065), and
+						// this is not written.
+						ch.GuardParent = row.Parent
+					}
 				}
 			}
 			existing = true
 			if start.genOut != nil {
 				*start.genOut = found
 			}
-			r.publishReach(runID, start)
+			reached = true
 			return ch, nil
 		}
 		if row == nil && start != nil && start.request == nil {
@@ -1607,9 +1619,11 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 		settled = settledStatus(status) && status != was
 		ch.Notify = settled
 		if start != nil {
-			r.publishReach(runID, start) // made: reached by the replay that made it
+			reached = true // made: reached by the replay that made it
 		}
-		parentIsDriving := r.reachedBy(runID, next.ParentGeneration)
+		// The parent's replay reached it: published, or (a run made now, its
+		// reach published once this commits) the start says so.
+		parentIsDriving := r.reachedBy(runID, next.ParentGeneration) || start != nil && start.reach != nil
 		if settled && next.Parent != "" && r.leaseParents && !parentIsDriving {
 			// Its workflow is to be driven on: by this process, or, if it
 			// stops first, by whichever takes the lease up (ADR 0059).
@@ -1625,10 +1639,11 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 		}
 		return ch, nil
 	})
-	if err != nil && start != nil && start.reach != nil && start.reach.on {
-		// Not checked, or not made: the reach is withdrawn.
-		r.reach(runID, start.reach.gen, false)
-		start.reach.on = false
+	if err == nil && !stale && reached && start != nil && start.reach != nil && !start.reach.on {
+		// Committed: the reach is published, before what the run does next
+		// (its step, carried out below) can settle it or be recovered.
+		r.reach(runID, start.reach.gen, true)
+		start.reach.on = true
 	}
 	closed := r.isClosed()
 	for k, finish := range admitted {

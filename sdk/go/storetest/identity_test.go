@@ -38,44 +38,63 @@ func dumpTables(t *testing.T, db *sql.DB) string {
 	return b.String()
 }
 
-// SQLite: a submission with Parent that a child made before generations
-// refuses changes nothing, its parent's generation included (ADR 0097,
+// SQLite: every refusal of a submission of a child made before
+// generations leaves the store as it was: of another input, under another
+// parent, under a parent that can no longer have it (ADR 0065, 0097,
 // 0099).
-func TestSQLiteRefusedAttachedChildChangesNoGeneration(t *testing.T) {
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "kairo.db")
-	store := openSQLite(t, path)
-	k, err := kairo.Open(ctx, kairo.Options{Store: store, Mode: kairo.Suspend})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer k.Close()
-	kairo.Workflow(k, "hold", func(ctx *kairo.Context, _ any) (string, error) { return kairo.WaitFor[string](ctx, "go") })
-	if err := k.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := k.Submit(ctx, "hold", nil, kairo.WithID("parent")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := k.Submit(ctx, "hold", "a", kairo.WithID("child"), kairo.Parent("parent")); err != nil {
-		t.Fatal(err)
-	}
-	db := store.(*kairo.SQLStore).DB()
-	for _, q := range []string{
-		`UPDATE kairo_run SET generation = NULL, parent_generation = NULL`,
-		`UPDATE kairo_timer SET generation = NULL`,
-		`UPDATE kairo_lease SET generation = NULL`,
+func TestSQLiteRefusalsOfAnOldChildChangeNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		in      string
+		opts    []kairo.RunOption
+		prepare string
+		want    error
+	}{
+		{"another input", "b", []kairo.RunOption{kairo.WithID("c"), kairo.Parent("p")}, "", kairo.ErrRequestMismatch},
+		{"another parent", "a", []kairo.RunOption{kairo.WithID("c"), kairo.Parent("q")}, "", kairo.ErrParentUnavailable},
+		{"its parent finished", "a", []kairo.RunOption{kairo.WithID("c")}, `UPDATE kairo_run SET status = 'completed' WHERE id = 'p'`, kairo.ErrParentUnavailable},
 	} {
-		if _, err := db.Exec(q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	before := dumpTables(t, db)
-	_, err = k.Submit(ctx, "hold", "b", kairo.WithID("child"), kairo.Parent("parent"))
-	if !errors.Is(err, kairo.ErrRequestMismatch) {
-		t.Fatalf("another input: %v", err)
-	}
-	if after := dumpTables(t, db); after != before {
-		t.Fatalf("the refusal changed the store:\nbefore\n%s\nafter\n%s", before, after)
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := openSQLite(t, filepath.Join(t.TempDir(), "kairo.db"))
+			k, err := kairo.Open(ctx, kairo.Options{Store: store, Mode: kairo.Suspend})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k.Close()
+			kairo.Workflow(k, "hold", func(ctx *kairo.Context, _ string) (string, error) { return kairo.WaitFor[string](ctx, "go") })
+			if err := k.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"p", "q"} {
+				if _, err := k.Submit(ctx, "hold", "x", kairo.WithID(id)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := k.Submit(ctx, "hold", "a", kairo.WithID("c"), kairo.Parent("p")); err != nil {
+				t.Fatal(err)
+			}
+			db := store.(*kairo.SQLStore).DB()
+			for _, q := range []string{
+				`UPDATE kairo_run SET generation = NULL, parent_generation = NULL WHERE id IN ('p', 'q', 'c')`,
+				`UPDATE kairo_timer SET generation = NULL WHERE run IN ('p', 'q', 'c')`,
+				`UPDATE kairo_lease SET generation = NULL WHERE run IN ('p', 'q', 'c')`,
+				tc.prepare,
+			} {
+				if q == "" {
+					continue
+				}
+				if _, err := db.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := dumpTables(t, db)
+			if _, err := k.Submit(ctx, "hold", tc.in, tc.opts...); !errors.Is(err, tc.want) {
+				t.Fatalf("want %v: %v", tc.want, err)
+			}
+			if after := dumpTables(t, db); after != before {
+				t.Fatalf("the refusal changed the store:\nbefore\n%s\nafter\n%s", before, after)
+			}
+		})
 	}
 }
