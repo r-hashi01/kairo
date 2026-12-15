@@ -420,6 +420,24 @@ cd scripts/qualification/tla
 java -cp tla2tools.jar tlc2.TLC -deadlock -workers 1 -config SdkCallRule.cfg SdkCallRule.tla
 ```
 
+### 開始の記録の正解データ（`sdk/testdata/start-records.jsonl`）
+
+モデルは、開始の記録を書いた系統を正しく得られることを前提にしています。この前提を実装について確かめるのが、この正解データです。過去に配布した各版（v0.1.0〜v0.6.1 のタグ）の SDK が実際に書いた、ワークフローの実行の行の入力の元のバイト列を、1 行 1 記録で持ちます。各 SDK の判定の単体テストは、全行で、記録から読み取った系統が `family` と一致することを確かめます。
+
+- **行の形：** `{"sdk":"ts|go|python","version":"vX.Y.Z","variant":"…","raw":"…","family":"ts|json"}`。`raw` は保存先にあるバイト列を JSON の文字列にしたもの、`family` は書いた SDK の系統です（TypeScript は `ts`、Go と Python は `json`）。
+- **Go の系統の判定：** `{"input":` か `{"external_parent":` で始まり、コロンの直後が空白でない記録だけを Go の系統とします。配布した Go は空白を書きません。JSONB の列のように、読み直して書き直す保存先へ移した記録は、キーが並べ替わり、コロンの後に空白が入ります。こうした記録を、TypeScript が書いたものでも Go の系統と誤って判定しないよう、「確定できない」にします（ADR 0100 の決定項 5）。
+- **variant：** `<場面>/<入力>` の形です。場面は、最上位（`top`）、版付き（`versioned`）、子のワークフロー（`child`、`child-versioned`）、外から親を付けた実行（`external_parent`、`external_parent-versioned`）です。その版にある機能の場面だけを作ります（版付きは v0.3.0 から、外の親は v0.5.0 から）。入力は、null・空のオブジェクト・オブジェクト・配列・数・文字列・エスケープの要る文字列のほか、TypeScript は `Date` と `toJSON`・NaN・関数を持つ値、Go は `time.Time`・構造体・空白のある `json.RawMessage` です。Python は JSON の値だけを受けるので、日付は ISO 文字列で渡します。
+- **作り方：** `start-records.sh` が、タグごとに 1 つずつ順に、タグを `git worktree` で取り出し、そのタグから kairo.wasm を作り、そのタグの SDK のコードで実行を作ります。TypeScript と Python は埋め込みの実行環境を SQLite で、Go はメモリの保存先で動かし、行の入力を保存先から取り出します（SQLite は `CAST(input AS BLOB)` で読むので、読み直したテキストではありません）。`start-records/` のドライバは、その版の公開 API を呼ぶだけで、記録を自分では書きません。
+- **確認：** `start-records/check.py` が、各行のバイト列を ADR 0100 の決定項 5 の判定の規則で読み、`family` と一致すること、その SDK 自身の書き方であることを確かめます。`start-records.sh` は、書き出す前にこれを流します。
+
+```sh
+KAIRO_PYTHON=<wasmtime 入りの python3> scripts/qualification/start-records.sh   # 全タグ。sdk/testdata/start-records.jsonl を書き直す
+scripts/qualification/start-records.sh -o /tmp/r.jsonl v0.6.1                    # 一部のタグだけ、別のファイルへ
+python3 scripts/qualification/start-records/check.py                             # 正解データの確認だけ
+```
+
+go・node（22.6 以降）・wasmtime 入りの python3 が要ります。古いタグの `go.mod` が求める Go のツールチェーンは、手元になければ go が取得します。
+
 ## 3 つの SDK に共通の検証（`sdk-models.sh`）
 
 ```sh
