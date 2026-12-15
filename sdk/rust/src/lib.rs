@@ -7,6 +7,7 @@ pub mod canonical;
 pub mod core;
 pub mod digest;
 
+mod callrule;
 mod context;
 mod corethread;
 mod divergence;
@@ -25,8 +26,8 @@ pub mod testing;
 
 pub use context::{branch, Branch, Context};
 pub use error::{
-    retryable, unknown, CallError, DivergedError, Error, RequestMismatchError,
-    RequestUnverifiableError, StepError, WorkflowError,
+    retryable, unknown, CallError, CallIdRuleError, DivergedError, Error, RequestMismatchError,
+    RequestUnverifiableError, ResultLostError, StepError, WorkflowError,
 };
 pub use kairo::{
     ActionOptions, Effect, Kairo, LoggerFn, Mode, NowFn, Options, RunOptions, SignalOptions,

@@ -3,7 +3,7 @@
 //! actions or child workflows, or advance waits.
 
 use crate::context::Context;
-use crate::error::{CallError, Error};
+use crate::error::{CallError, CallIdRuleError, Error};
 use crate::identity::{verify_request, Request};
 use crate::kairo::{called_action, done, workflow_of, Kairo, PLAN_CALL, PLAN_WAIT, PLAN_WORKFLOW};
 use crate::runtime::{info, RunInfo};
@@ -185,6 +185,30 @@ impl Kairo {
                 "kairo: workflow {id} has no saved workflow input"
             )));
         };
+        if let Err(e) = crate::callrule::check(id, ri.input.as_deref()) {
+            // Its call ids are of a rule not known here (ADR 0101): nothing
+            // is evaluated; the replay stops at its start.
+            let b = ReplayCall {
+                run_id: id.to_string(),
+                kind: "workflow".into(),
+                name,
+                status: CallIdRuleError::KIND.into(),
+                input: Some(input),
+                output: ri.output.clone(),
+                error: e.to_string(),
+            };
+            return Ok(ReplayResult {
+                run: ri,
+                calls: vec![b.clone()],
+                outcome: ReplayOutcome::Boundary,
+                output: None,
+                err: Some(Error::ReplayBoundary(
+                    Box::new(b.clone()),
+                    Some(Box::new(e)),
+                )),
+                boundary: Some(b),
+            });
+        }
         let Some(f) = inner.fn_for_replay(&name, &version) else {
             return Err(Error::unknown_plan(format!(
                 "workflow {name} version {version:?}"

@@ -1330,7 +1330,8 @@ impl World {
                 self.gen_of.get(gen).copied().unwrap_or(0)
             }
             Err(e) if e.is_cancelled() => 1, // only run 1 is cancelled
-            Err(e) if e.is_result_lost() => 0,
+            // The workflow's own result lost, not a call's.
+            Err(e) if e.result_lost().is_some_and(|l| l.call.is_none()) => 0,
             Err(e) => return Err(format!("the result: {e}")),
         };
         if from == 0 {

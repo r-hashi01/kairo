@@ -51,6 +51,14 @@ tokio::task_local! {
     /// Marks the reads of the Replay under test: told apart from the reads
     /// of the drives that run beside it.
     static REPLAY_READ: bool;
+    /// Marks the transactions and reads of the submission under test: told
+    /// apart from what another process, or a drive or a waiter of this one,
+    /// does on the id meanwhile.
+    static SUBMISSION: bool;
+}
+
+fn in_submission() -> bool {
+    SUBMISSION.try_with(|v| *v).unwrap_or(false)
 }
 
 /// What a TestStore checks of the refused transactions (ADR 0099): the
@@ -84,8 +92,9 @@ struct TestStore {
     /// Once: the transaction on an id reads no run; then another process's
     /// run of the id is committed (then runs), and the transaction fails.
     lose: Mutex<Option<(String, Then)>>,
-    /// Once: right after the first committed transaction on an id that
-    /// found a run, or (true) right after the read of it that follows.
+    /// Once: right after the first committed transaction of the submission
+    /// under test (SUBMISSION) on an id that found a run, or (true) right
+    /// after its read of it that follows.
     after_found: Mutex<Option<(String, bool, Then)>>,
     found: AtomicBool,
     /// Once: right after the Replay's read of an id.
@@ -213,7 +222,7 @@ impl Store for TestStore {
                 }
             }
             drop(serial);
-            if res.is_ok() && found {
+            if res.is_ok() && found && in_submission() {
                 if let Some((_, _, then)) = take_if(&self.after_found, |h| h.0 == id && !h.1) {
                     then().await;
                 } else if lock(&self.after_found).as_ref().is_some_and(|h| h.0 == id) {
@@ -226,7 +235,7 @@ impl Store for TestStore {
     fn get<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<RunRow>, Error>> {
         Box::pin(async move {
             let r = self.mem.get(id).await;
-            if self.found.load(Ordering::SeqCst) {
+            if self.found.load(Ordering::SeqCst) && in_submission() {
                 if let Some((_, _, then)) = take_if(&self.after_found, |h| h.0 == id && h.1) {
                     then().await;
                 }
@@ -1177,17 +1186,24 @@ async fn driven_with_its_own_input() {
 /// or none: if, right after its check (or the read that follows it), the
 /// run's tree is removed and another run of the id finishes with another
 /// input, run does not return that run's result: the run it was checked
-/// with finished, and its result is no longer kept (ResultLost).
+/// with finished, and its result is no longer kept (ResultLost, of the
+/// workflow's own result). The swap follows the submission under test
+/// only: with `others_first`, other submissions and reads of the id come
+/// before it, and the swap waits for it.
 #[tokio::test(start_paused = true)]
 async fn result_is_of_the_run_checked() {
     let mut failed = Vec::new();
-    for (mode, after_read) in [
-        (Mode::Wait, false),
-        (Mode::Suspend, false),
-        (Mode::Wait, true),
-        (Mode::Suspend, true),
+    for (mode, after_read, others_first) in [
+        (Mode::Wait, false, false),
+        (Mode::Suspend, false, false),
+        (Mode::Wait, true, false),
+        (Mode::Suspend, true, false),
+        (Mode::Wait, false, true),
+        (Mode::Suspend, false, true),
+        (Mode::Wait, true, true),
+        (Mode::Suspend, true, true),
     ] {
-        let rid = format!("checked-{mode:?}-{after_read}");
+        let rid = format!("checked-{mode:?}-{after_read}-{others_first}");
         let mem = Arc::new(MemStore::new());
         let s = TestStore::new(&mem);
         let (now, _) = paused_clock();
@@ -1229,12 +1245,35 @@ async fn result_is_of_the_run_checked() {
             })
         };
         *lock(&s.after_found) = Some((rid.clone(), after_read, then));
-        let out = k.run::<String, _>("echo", "first", id(&rid)).await;
+        if others_first {
+            // Another process's submission and reads, and this one's, of the
+            // id: each finds run 1, and is given its result.
+            let joined = other.run::<String, _>("echo", "first", id(&rid)).await;
+            let read = k.get(&rid).await.map(|r| r.status);
+            let mine = k.run::<String, _>("echo", "first", id(&rid)).await;
+            if replaced.load(Ordering::SeqCst) {
+                failed.push(format!("{rid}: replaced before the submission under test"));
+            }
+            if joined.as_deref().ok() != Some("echo first")
+                || mine.as_deref().ok() != Some("echo first")
+                || read.as_deref().ok() != Some("completed")
+            {
+                failed.push(format!(
+                    "{rid}: before the swap: {joined:?}, {mine:?}, {read:?}"
+                ));
+            }
+        }
+        let out = SUBMISSION
+            .scope(true, k.run::<String, _>("echo", "first", id(&rid)))
+            .await;
         // Each case is judged, and all are reported.
         if !replaced.load(Ordering::SeqCst) {
             failed.push(format!("{rid}: the run was not replaced"));
-        } else if !matches!(&out, Err(e) if e.is_result_lost()) {
-            failed.push(format!("{rid}: the submission checked with run 1: {out:?}"));
+        } else {
+            match &out {
+                Err(Error::ResultLost(l)) if l.workflow == rid && l.call.is_none() => {}
+                _ => failed.push(format!("{rid}: the submission checked with run 1: {out:?}")),
+            }
         }
         k.close().await.unwrap();
         other.close().await.unwrap();
@@ -1244,12 +1283,14 @@ async fn result_is_of_the_run_checked() {
 
 /// 1, of a call: waiting for a call, a drive takes its outcome only:
 /// another run of the call's id, made while it waited, is not it (ADR 0097,
-/// 0099).
+/// 0099). The call's result is lost, told apart from the workflow's own: the
+/// call is not made again, the workflow is not failed, and the drive stops
+/// as one that left its record, logged once, and is replayed only a lease
+/// period later (ADR 0084).
 #[tokio::test(start_paused = true)]
 async fn call_waited_for_is_the_call_checked() {
-    let mem = Arc::new(MemStore::new());
-    let (now, _) = paused_clock();
-    let k = open_with(mem.clone(), &now, |_| {}).await;
+    let r = Replayed::open().await;
+    let k = &r.k;
     let gate = CancelToken::new();
     let paid = Arc::new(AtomicI32::new(0));
     let (g, p) = (gate.clone(), paid.clone());
@@ -1287,19 +1328,115 @@ async fn call_waited_for_is_the_call_checked() {
     let p2 = paid.clone();
     wait_until(move || p2.load(Ordering::SeqCst) == 1).await;
     // The call's run made again while the drive waits for it, and finished.
-    let w = mem.get("w").await.unwrap().unwrap();
-    mem.remove_run(&pay);
+    let w = r.mem.get("w").await.unwrap().unwrap();
+    r.mem.remove_run(&pay);
     k.hooks()
         .make_call("pay", "1", &pay, "w", &w.generation)
         .await
         .unwrap();
     let g3 = got.clone();
     wait_until(move || lock(&g3).is_some()).await;
-    let r = lock(&got).take().unwrap();
-    assert!(
-        matches!(&r, Err(e) if e.is_stale_run()),
-        "the call gave {r:?}, not the call checked's outcome"
+    let out = lock(&got).take().unwrap();
+    match &out {
+        Err(Error::ResultLost(l))
+            if l.workflow == "w" && l.call.as_deref() == Some(pay.as_str()) => {}
+        _ => panic!("the call gave {out:?}, not its result lost"),
+    }
+    let msg = out.unwrap_err().to_string();
+    for part in [pay.as_str(), "workflow w", "not made again"] {
+        assert!(msg.contains(part), "{msg}: no {part:?}");
+    }
+    // The drive stopped, logged with the call and why, and was handed over
+    // for a lease period: the workflow is not failed, and the call is not
+    // made again.
+    r.handed("w").await;
+    // Observed once (run.stuck: "a run cannot go on"), with the workflow,
+    // the call and why.
+    let lost = format!("a run cannot go on run=w err=kairo: call {pay} of workflow w");
+    assert_eq!(r.logged.count(&lost), 1, "{:?}", r.logged.all());
+    let ri = k.get("w").await.unwrap();
+    assert!(!ri.finished(), "the workflow: {ri:?}");
+    // Within the lease period (the clock held), nothing more: no drive, no
+    // log, however long the process goes on sweeping.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(r.logged.count(&lost), 1, "{:?}", r.logged.all());
+    assert!(!k.get("w").await.unwrap().finished());
+    assert_eq!(paid.load(Ordering::SeqCst), 2, "the call was made again");
+    // A lease period later, the replay checks the run of the call's id there
+    // now (ADR 0099): it is of the same request, and its result is used.
+    r.expire();
+    let out: String = k.await_("w").await.unwrap();
+    assert_eq!(out, "paid #2");
+    assert_eq!(paid.load(Ordering::SeqCst), 2, "the call was made again");
+    assert_eq!(r.logged.count(&lost), 1, "{:?}", r.logged.all());
+    gate.cancel();
+    k.close().await.unwrap();
+}
+
+/// 1, of a call, when the workflow's own run is gone too (its tree removed
+/// while its drive waits for a call): the drive is of an earlier run, and
+/// ends as one; it is not the call's result lost. Nothing is logged as
+/// stuck, and no drive lease is handed over for it (ADR 0097).
+#[tokio::test(start_paused = true)]
+async fn call_of_a_removed_run_is_not_lost() {
+    let r = Replayed::open().await;
+    let k = &r.k;
+    let gate = CancelToken::new();
+    let started = Arc::new(AtomicI32::new(0));
+    let (g, st) = (gate.clone(), started.clone());
+    k.action(
+        "pay",
+        Effect::Unprotected,
+        move |_t, _: u64| {
+            let (g, n) = (g.clone(), st.fetch_add(1, Ordering::SeqCst) + 1);
+            async move {
+                if n == 1 {
+                    g.cancelled().await;
+                }
+                ok(format!("paid #{n}"))
+            }
+        },
+        ActionOptions::default(),
     );
+    let got = Arc::new(Mutex::new(None::<Result<String, Error>>));
+    let g2 = got.clone();
+    k.workflow(
+        "w",
+        move |ctx: Context, _: ()| {
+            let g2 = g2.clone();
+            async move {
+                let r = ctx.call::<String, _>("pay", &1).await;
+                *lock(&g2) = Some(r.clone());
+                r
+            }
+        },
+        WorkflowOptions::default(),
+    );
+    k.start().await.unwrap();
+    k.submit("w", &(), id("w")).await.unwrap();
+    let s2 = started.clone();
+    wait_until(move || s2.load(Ordering::SeqCst) == 1).await;
+    let pay = call_id("w", "kairo.call/pay", "1", 0);
+    // The tree removed, the workflow first: whenever the drive finds the
+    // call gone, its own run is gone too.
+    r.mem.remove_run("w");
+    r.mem.remove_run(&pay);
+    // Another run of the call's id settles: the drive's wait for the call
+    // reads it.
+    k.hooks().make_call("pay", "1", &pay, "", "").await.unwrap();
+    let g3 = got.clone();
+    wait_until(move || lock(&g3).is_some()).await;
+    let out = lock(&got).take().unwrap();
+    assert!(
+        matches!(&out, Err(e) if e.is_stale_run() && !e.is_result_lost()),
+        "the call gave {out:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(
+        !r.store.handed_over("w"),
+        "the earlier run's drive was handed over"
+    );
+    assert_eq!(r.logged.count("cannot go on"), 0, "{:?}", r.logged.all());
     gate.cancel();
     k.close().await.unwrap();
 }

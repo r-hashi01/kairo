@@ -4,11 +4,12 @@
 //! `kairo.wait/<signal>`) and contracts, so processes of any SDK may share
 //! one database.
 
+use crate::callrule;
 use crate::canonical::call_id;
 use crate::context::{Context, Values};
 use crate::core::Event;
 use crate::corethread::{CoreThread, Source};
-use crate::error::{Error, Internal, StepError, WorkflowError};
+use crate::error::{Error, Internal, ResultLostError, StepError, WorkflowError};
 use crate::identity::{call_request, new_request, REQUEST_WORKFLOW};
 use crate::random::{RandomFn, RandomSource, GENERATED_ID_ATTEMPTS};
 use crate::runtime::{
@@ -327,12 +328,14 @@ pub(crate) fn json_obj(mut pairs: Vec<(&str, String)>) -> String {
     s
 }
 
-/// A workflow run's input: the workflow, its version (when it has one) and
-/// the input it was given.
+/// A workflow run's input, its start record: the workflow, its version
+/// (when it has one), the input it was given, and the call-id rule it
+/// starts with (ADR 0101), whatever makes it.
 fn workflow_input(name: &str, version: &str, input: &str, external_parent: bool) -> String {
     let mut pairs = vec![
         ("workflow", serde_json::to_string(name).expect("a string")),
         ("input", input.to_string()),
+        (callrule::KEY, callrule::VERSION.to_string()),
     ];
     if !version.is_empty() {
         pairs.push(("version", serde_json::to_string(version).expect("a string")));
@@ -448,7 +451,12 @@ pub(crate) fn done(id: &str, ri: &RunInfo) -> Result<String, Error> {
 /// for it (ADR 0099).
 pub(crate) fn lost_run(id: &str, err: Error) -> Error {
     if err.is_stale_run() {
-        return Error::ResultLost(format!("workflow {id}"));
+        return Error::ResultLost(ResultLostError {
+            workflow: id.to_string(),
+            call: None,
+            reason: "the run finished and was removed (another run of its id may be there now)"
+                .into(),
+        });
     }
     err
 }
@@ -1274,6 +1282,12 @@ impl Inner {
                     .get_gen(&id, &gen)
                     .await
                     .map_err(|e| lost_run(&id, e))?;
+                if !ri.finished() {
+                    // Not driven here, by the rule it started with (ADR
+                    // 0101): told now, not left to a drive that cannot be.
+                    // Nothing of it was written.
+                    callrule::check(&id, ri.input.as_deref())?;
+                }
                 parent = ri.parent.clone();
                 if !o_parent.is_empty() && o_parent != parent {
                     return Err(Error::ParentUnavailable(format!(
@@ -1401,6 +1415,12 @@ impl Inner {
                     return Err(not_here(&wname, &version)); // not claimed: another process's
                 }
             }
+            // Not claimed, nothing written, if its call-id rule is not known
+            // here (ADR 0101): every drive of a run found (a sweep's, one
+            // woken by a call that settled or a signal) is claimed here; its
+            // lease is left as it is, for a process that knows the rule, as
+            // one of a version not here.
+            callrule::check(id, ri.input.as_deref())?;
             token = self.random.token()?;
             let now = self.now();
             let l = LeaseRow {
@@ -1454,9 +1474,11 @@ impl Inner {
                     "kairo: retrying a workflow after a transient error workflow={id} err={err} retry_at={retry_at}"
                 ));
                 if self.mode == Mode::Suspend {
-                    if err.is_refused() {
+                    if err.stops_drive() {
                         // Stopped at a call or child made for another
-                        // request (ADR 0099): the caller can tell why.
+                        // request (ADR 0099), at a child of a call-id rule
+                        // not known here (ADR 0101), or at a call whose
+                        // result is lost: the caller can tell why.
                         let cause = match err {
                             Error::Retry(e) => (**e).clone(),
                             e => e.clone(),
@@ -1521,6 +1543,7 @@ impl Inner {
         if let Some(e) = err {
             if !e.is_driven_elsewhere()
                 && !e.is_unknown_plan()
+                && !e.is_call_id_rule_unknown()
                 && !e.is_retry()
                 && !e.is_stopped()
                 && !e.is_cancelled()
@@ -1680,6 +1703,12 @@ impl Inner {
         let ri = self.get_info(&id).await?;
         if ri.generation != gen || (!parent_gen.is_empty() && ri.parent_generation != parent_gen) {
             return Err(Error::stale(format!("workflow {id}")));
+        }
+        if !ri.finished() {
+            // Driven only by a rule known here, a child by its own start
+            // record's (ADR 0101): nothing of it is run. Its result, once it
+            // has one, is read below.
+            callrule::check(&id, ri.input.as_deref())?;
         }
         let _unreach_drive = if !parent.is_empty() && reach.is_none() {
             // A drive of a child run: reached, as a child of the parent run

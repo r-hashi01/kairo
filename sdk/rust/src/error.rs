@@ -20,8 +20,13 @@ pub enum Error {
     Stopped(String),
     /// No such run.
     UnknownRun(String),
-    /// The run finished, but its result is no longer kept.
-    ResultLost(String),
+    /// A result no longer kept: of the workflow's own run (it finished and
+    /// was removed, another run of its id maybe in its place), or of a call
+    /// its drive made or checked (an action's call, a wait or a child
+    /// workflow; ADR 0099). Neither is made again automatically; a call's
+    /// stops the drive, as a replay that left its record does (ADR 0084),
+    /// without failing the workflow.
+    ResultLost(ResultLostError),
     /// A wait's timeout came before its signal.
     TimedOut(String),
     /// Cancel did not change the workflow: it had already completed or
@@ -55,6 +60,11 @@ pub enum Error {
     /// run changed (ADR 0099); `get` still reads it. Its kind, in every SDK:
     /// `request_unverifiable`.
     RequestUnverifiable(RequestUnverifiableError),
+    /// A workflow run that keeps a call-id rule this SDK does not know (ADR
+    /// 0101): it is not driven or replayed here, and nothing of it is
+    /// written; its result can still be read. Its kind, in every SDK:
+    /// `call_id_rule_unknown`.
+    CallIdRuleUnknown(CallIdRuleError),
     /// An input with no canonical form (ADR 0099, decision 3): not submitted
     /// or called, nothing made.
     Input(crate::digest::InputError),
@@ -150,6 +160,48 @@ impl RequestUnverifiableError {
     pub const KIND: &'static str = "request_unverifiable";
 }
 
+/// A run whose call-id rule is not known here (ADR 0101): which, and the
+/// rule its start record keeps (its JSON text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallIdRuleError {
+    pub run_id: String,
+    pub rule: String,
+}
+
+impl CallIdRuleError {
+    /// The kind of the error, as every SDK names it.
+    pub const KIND: &'static str = "call_id_rule_unknown";
+}
+
+/// A result no longer kept (ADR 0099).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultLostError {
+    /// The workflow's run: the one whose result is lost, or the one whose
+    /// drive made or checked the call.
+    pub workflow: String,
+    /// The call (its run id) whose result is lost; None: the workflow's own.
+    pub call: Option<String>,
+    /// Why it is lost.
+    pub reason: String,
+}
+
+impl fmt::Display for ResultLostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.call {
+            None => write!(
+                f,
+                "kairo: workflow {}: its result is no longer kept: {}; it is not run again automatically",
+                self.workflow, self.reason
+            ),
+            Some(call) => write!(
+                f,
+                "kairo: call {call} of workflow {}: its result is no longer kept: {}; the drive stops, the workflow is not failed for it, and the call is not made again automatically",
+                self.workflow, self.reason
+            ),
+        }
+    }
+}
+
 /// Where a replay left its record (ADR 0084).
 #[derive(Debug, Clone)]
 pub struct DivergedError {
@@ -176,7 +228,7 @@ impl fmt::Display for Error {
             Error::Suspended(w) => prefixed(f, w, "kairo: the workflow waits"),
             Error::Stopped(w) => prefixed(f, w, "kairo: stopped waiting for the workflow"),
             Error::UnknownRun(id) => write!(f, "kairo: no such run: {id}"),
-            Error::ResultLost(w) => prefixed(f, w, "kairo: the run's result is no longer kept"),
+            Error::ResultLost(e) => e.fmt(f),
             Error::TimedOut(w) => prefixed(f, w, "kairo: the wait timed out"),
             Error::RunSettled(w) => prefixed(f, w, "kairo: the workflow had already settled"),
             Error::NotWaiting(w) => prefixed(f, w, "kairo: workflow is not waiting for the signal"),
@@ -227,6 +279,11 @@ impl fmt::Display for Error {
                 f,
                 "kairo: run {} cannot be checked against the request: {} (ADR 0099)",
                 e.run_id, e.reason
+            ),
+            Error::CallIdRuleUnknown(e) => write!(
+                f,
+                "kairo: workflow {} keeps call-id rule {}, which this SDK does not know: it is not driven here (ADR 0101)",
+                e.run_id, e.rule
             ),
             Error::Input(e) => e.fmt(f),
             Error::SuspendedBy(e) => write!(f, "kairo: the workflow waits: {e}"),
@@ -363,13 +420,40 @@ impl Error {
         self.is_request_mismatch() || self.is_request_unverifiable()
     }
 
-    /// Whether this is, or wraps, a result no longer kept: of a run that
-    /// finished and whose tree was removed, the run a request made or was
-    /// checked with (ADR 0099).
+    /// What stops a drive as a replay that left its record does (ADR 0084),
+    /// the workflow not failed: a request refused (ADR 0099), a child of a
+    /// call-id rule not known here (ADR 0101), a call's result lost.
+    pub(crate) fn stops_drive(&self) -> bool {
+        self.is_refused() || self.is_call_id_rule_unknown() || self.is_result_lost()
+    }
+
+    /// Whether this is, or wraps, a workflow run of a call-id rule this SDK
+    /// does not know (ADR 0101).
+    pub fn is_call_id_rule_unknown(&self) -> bool {
+        self.call_id_rule_unknown().is_some()
+    }
+
+    /// The unknown call-id rule this is or wraps.
+    pub fn call_id_rule_unknown(&self) -> Option<&CallIdRuleError> {
+        self.chain().into_iter().find_map(|e| match e {
+            Error::CallIdRuleUnknown(r) => Some(r),
+            _ => None,
+        })
+    }
+
+    /// Whether this is, or wraps, a result no longer kept: of the run a
+    /// request made or was checked with, or of a call (ADR 0099).
     pub fn is_result_lost(&self) -> bool {
-        self.chain()
-            .iter()
-            .any(|e| matches!(e, Error::ResultLost(_)))
+        self.result_lost().is_some()
+    }
+
+    /// The lost result this is or wraps: `call` tells a call's from the
+    /// workflow's own.
+    pub fn result_lost(&self) -> Option<&ResultLostError> {
+        self.chain().into_iter().find_map(|e| match e {
+            Error::ResultLost(l) => Some(l),
+            _ => None,
+        })
     }
 
     pub fn is_stopped(&self) -> bool {

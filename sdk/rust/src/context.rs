@@ -2,7 +2,7 @@
 
 use crate::canonical::{call_id, canonical_text};
 use crate::divergence::Divergence;
-use crate::error::{CallError, Error};
+use crate::error::{CallError, Error, ResultLostError};
 use crate::identity::{call_request, new_request, REQUEST_WORKFLOW};
 use crate::kairo::{
     call_result, called_action, decode, json_obj, wait_root, CancelledFn, Inner, Mode, BUILTIN_NOW,
@@ -224,6 +224,29 @@ impl Context {
         }
     }
 
+    /// err, of call run_id (an action's call, a wait or a child workflow),
+    /// as this drive takes it. The call's run gone, or another run of its
+    /// id in its place (a stale run), is the call's result lost, unless the
+    /// workflow's own run is gone too (its drive is then of an earlier run:
+    /// err). The call is not made again, and the workflow is not failed for
+    /// it: the drive stops, as one that left its record (ADR 0084, 0099).
+    async fn lost_call(&self, run_id: &str, err: Error) -> Error {
+        if !err.is_stale_run() || err.is_retry() {
+            return err;
+        }
+        let c = &self.0;
+        match c.k.get_gen(&c.id, &c.gen).await {
+            Ok(_) => {}
+            Err(e) if e.is_stale_run() => return err, // the workflow's own run is gone
+            Err(e) => return e,
+        }
+        self.refuse(Error::ResultLost(ResultLostError {
+            workflow: c.id.clone(),
+            call: Some(run_id.to_string()),
+            reason: "the call's run is gone, or another run of its id took its place".into(),
+        }))
+    }
+
     /// Runs action with `input`, once, however often the workflow runs
     /// again.
     pub async fn call<O, I>(&self, action: &str, input: &I) -> Result<O, Error>
@@ -318,7 +341,7 @@ impl Context {
                     c.token.clone(),
                     name.to_string(),
                     data,
-                    id,
+                    id.clone(),
                     c.id.clone(),
                     Some(c.cancelled.clone()),
                     String::new(),
@@ -328,10 +351,12 @@ impl Context {
                 .await
             {
                 // The child reached was started for another request (ADR
-                // 0099); one its own drive refused comes as a retry of it,
-                // and is its.
-                Err(e) if e.is_refused() && !e.is_retry() => return Err(self.refuse(e)),
-                r => Some(r?),
+                // 0099), or keeps a call-id rule not known here (ADR 0101);
+                // one its own drive refused comes as a retry of it, and is
+                // its.
+                Err(e) if e.stops_drive() && !e.is_retry() => return Err(self.refuse(e)),
+                Err(e) => return Err(self.lost_call(&id, e).await),
+                Ok(r) => Some(r),
             }
         };
         decode(out.as_deref())
@@ -430,14 +455,19 @@ impl Context {
         // One made before is resumed only if made under this run; and only
         // what is of the run checked (ADR 0097).
         let parent_gen = if existing { c.gen.as_str() } else { "" };
-        k.resume_reached(&run_id, parent_gen, &made).await?;
+        if let Err(e) = k.resume_reached(&run_id, parent_gen, &made).await {
+            return Err(self.lost_call(&run_id, e).await);
+        }
         // The outcome of the call made or checked, not of another run of its
         // id (ADR 0097, 0099).
         let r = if k.mode == Mode::Suspend {
             // Whatever this process can do for the call is done once it is
             // idle; a call still going then waits for a timer or a signal.
             k.idle().await;
-            let r = k.get_gen(&run_id, &made).await?;
+            let r = match k.get_gen(&run_id, &made).await {
+                Ok(r) => r,
+                Err(e) => return Err(self.lost_call(&run_id, e).await),
+            };
             if !r.finished() {
                 // Waiting, or stopped for review until it is resolved.
                 return Err(Error::Suspended(String::new()));
@@ -462,7 +492,7 @@ impl Context {
                         }
                         return Err(Error::Stopped(format!("call {run_id}")));
                     }
-                    return Err(e);
+                    return Err(self.lost_call(&run_id, e).await);
                 }
             }
         };
