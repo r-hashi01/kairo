@@ -29,7 +29,10 @@ import (
 var ErrNeedsEmbedded = errors.New("kairo: this needs the embedded runtime (Open), not kairod (Connect)")
 
 // ErrResultLost: the run finished, but kairod no longer keeps its result
-// (its marker outlived it, ADR 0027).
+// (its marker outlived it, ADR 0027); or, embedded, the run a Run made or
+// joined finished and its tree was removed before its result was taken,
+// another run of the id there now (ADR 0099): its result is not returned
+// for this one.
 var ErrResultLost = errors.New("kairo: the run finished, but its result is no longer kept")
 
 // CodeRunAbandoned is kairod's error_code of a run an operator abandoned

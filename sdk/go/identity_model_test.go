@@ -47,6 +47,13 @@ import (
 //	             decision 2): it happens here, and joins, is refused, or
 //	             makes the run
 //	check s      what s's transaction decided is recorded (nothing runs)
+//	return s     s takes its result as Run does (runResult, of the run its
+//	             start made or joined): Run is start, the drive in the
+//	             background, then runResult, and the model's operations
+//	             may come between the two (a cancel, a remove, another
+//	             run of the id). A result tells the run it is of (W's
+//	             output carries its generation); ErrCancelled is run 1's
+//	             (the only one cancelled); ErrResultLost is no result
 //	foreign      another process makes a P call row at P's call id, under
 //	             run 1, with big2 (as a replay of W with another input
 //	             would: the call-id collision); its handler runs
@@ -83,7 +90,8 @@ import (
 //   - A submission and its check are one transaction: what a submitter
 //     finds is what it is checked with (GenerationsApart's first fact holds
 //     by construction; kairod's generation check between the two, SameGen,
-//     is stage 4's).
+//     is stage 4's). Generations still swap between the check and the
+//     result (return): the result is that of the run checked, or none.
 //   - LegacyStart: run 1 and P are rows of the form before the digest
 //     (form 0, no digest) that keep their input; the replay checks P by it.
 //     kairod's done marker without input, where the legacy exception takes
@@ -132,9 +140,10 @@ type mCall struct {
 type mDrive struct{ pc, ver, in string }
 
 type mSub struct {
-	st      string // ready created submitted joined rejected
+	st      string // ready created submitted joined rejected returned lost
 	verdict string
 	seen    int
+	ver     string
 }
 
 type idModel struct {
@@ -215,6 +224,10 @@ func (m *idModel) enabled(op []any) bool {
 		return m.w.gen != 0 || m.lastGen < 2
 	case "check":
 		return m.subs[arg(1).(string)].st == "submitted"
+	case "return":
+		sb := m.subs[arg(1).(string)]
+		return (sb.st == "created" || sb.st == "joined") &&
+			(m.w.status == "done" || m.w.status == "cancelled" || m.w.gen != sb.seen)
 	case "foreign":
 		return !m.foreign && m.w.status == "running" && m.calls["big"].status == "none"
 	case "corrupt":
@@ -320,7 +333,8 @@ type idWorld struct {
 	genOf    map[string]int // W row generation -> model gen
 	cgGen    map[int]string // model cg -> call row generation
 	foreign  map[string]bool
-	regsAt   int // the drives registered before it are of closed processes
+	regsAt   int               // the drives registered before it are of closed processes
+	subGen   map[string]string // the generation each submitter's start made or joined
 	facts    idFacts
 }
 
@@ -441,7 +455,7 @@ func (w *idWorld) fn(version string) func(*Context, json.Number) (string, error)
 			return "", err
 		}
 		w.set(d, "done")
-		return r, nil
+		return r + "@" + ctx.gen, nil // the result tells the run it is of
 	}
 }
 
@@ -542,7 +556,7 @@ func (w *idWorld) handlersOut() []string {
 
 func newIDWorld(t *testing.T, legacy bool) *idWorld {
 	w := &idWorld{t: t, ctx: context.Background(), store: &idStore{MemStore: NewMemStore()}, m: newIDModel(false),
-		handlers: map[string]chan struct{}{}, genOf: map[string]int{}, cgGen: map[int]string{}, foreign: map[string]bool{}}
+		handlers: map[string]chan struct{}{}, genOf: map[string]int{}, subGen: map[string]string{}, cgGen: map[int]string{}, foreign: map[string]bool{}}
 	w.a = w.open("a", "v1", "v2")
 	w.b = w.open("b", "v2", "v1")
 	if _, err := w.a.Submit(w.ctx, "W", json.Number(modelInputs["big1"]), WithID(modelRunID)); err != nil {
@@ -643,6 +657,7 @@ type idFacts struct {
 	}
 	reads   []idRead
 	applies []struct{ of, to int }
+	returns []struct{ of, from int }
 }
 
 // modelIn is the model's name of an SDK input.
@@ -715,6 +730,11 @@ func (w *idWorld) checkInvariants(op string) {
 	for _, a := range f.applies {
 		if a.of != a.to {
 			w.t.Fatalf("%s: GenerationsApart: an outcome of call %d applied to call %d", op, a.of, a.to)
+		}
+	}
+	for _, r := range f.returns {
+		if r.from != r.of {
+			w.t.Fatalf("%s: GenerationsApart: a submitter of run %d was given run %d's result", op, r.of, r.from)
 		}
 	}
 }
@@ -807,6 +827,8 @@ func (w *idWorld) step(op []any) error {
 			s.st = "rejected"
 		}
 		m.subs[op[1].(string)] = s
+	case "return":
+		return w.giveResult(op[1].(string))
 	case "foreign":
 		return w.foreignRun()
 	case "corrupt":
@@ -895,7 +917,7 @@ func (w *idWorld) reach(g int) error {
 	x := idRead{g: g, din: dr.in, pgen: w.genOf[rowBefore.ParentGeneration], orig: r.orig, took: took,
 		changed: !reflect.DeepEqual(before.record(id), after.record(id))}
 	x.legacy = rowBefore.InputDigestVersion == 0 && rowBefore.InputDigest == ""
-	if q, err := callRequest(planCall+"pay", json.Number(modelInputs[r.orig]), ""); err == nil {
+	if q, err := callRequest(planCall+"pay", json.RawMessage(modelInputs[r.orig]), ""); err == nil {
 		x.tells = rowBefore.InputDigestVersion == 1 && rowBefore.InputDigest == q.digest
 	}
 	if _, _, _, in, ok := rowRequest(&rowBefore); ok {
@@ -974,7 +996,14 @@ func (w *idWorld) submit(s, ver, in string) error {
 	m := w.m
 	k := w.process(ver)
 	before, drives, handlers, n := w.snapshot(), w.nDrives(), w.handlersOut(), w.store.nFound()
-	_, err := k.Submit(w.ctx, "W", json.Number(modelInputs[in]), WithID(modelRunID))
+	// What Run does up to its result (wait mode): start (the submission and
+	// its check, one transaction), and the drive in the background. Its
+	// result is taken at return.
+	id, token, raw, parent, gen, err := k.start(w.ctx, "W", json.Number(modelInputs[in]), []RunOption{WithID(modelRunID)})
+	if err == nil {
+		k.driveBackground(id, gen, "W", raw, parent, token)
+		w.subGen[s] = gen
+	}
 	synctest.Wait()
 	found := w.store.foundSince(n)
 	if m.w.gen == 0 {
@@ -987,7 +1016,7 @@ func (w *idWorld) submit(s, ver, in string) error {
 		m.w = mRun{gen: g, status: "running", ver: ver, in: in, dg: in}
 		m.startOf[g] = mReq{ver, in}
 		m.drives[g] = mDrive{pc: "begin", ver: ver, in: in}
-		m.subs[s] = mSub{st: "created", seen: g}
+		m.subs[s] = mSub{st: "created", seen: g, ver: ver}
 		return nil
 	}
 	// The transaction found W's row: seen, and checked, in one.
@@ -999,7 +1028,10 @@ func (w *idWorld) submit(s, ver, in string) error {
 	if m.w.in == in {
 		verdict = "match"
 	}
-	m.subs[s] = mSub{st: "submitted", verdict: verdict, seen: seen}
+	m.subs[s] = mSub{st: "submitted", verdict: verdict, seen: seen, ver: ver}
+	if err == nil && w.genOf[gen] != seen {
+		return fmt.Errorf("joined run %d, found run %d", w.genOf[gen], seen)
+	}
 	if verdict == "match" {
 		if err != nil {
 			return fmt.Errorf("the same input was refused: %v", err)
@@ -1022,10 +1054,71 @@ func (w *idWorld) submit(s, ver, in string) error {
 	return nil
 }
 
+// giveResult: submitter s is given its Run's result (runResult, what Run
+// returns in wait mode), by the process of its version now.
+func (w *idWorld) giveResult(s string) error {
+	m := w.m
+	sb := m.subs[s]
+	same := m.w.gen == sb.seen
+	// The model gives the result now (the run there has finished, or is
+	// another): Run returns without any other step. One still waiting once
+	// every goroutine is blocked waits for something the model does not do.
+	type given struct {
+		res json.RawMessage
+		err error
+	}
+	done := make(chan given, 1)
+	k := w.process(sb.ver)
+	go func() {
+		res, err := k.runResult(w.ctx, modelRunID, w.subGen[s])
+		done <- given{res, err}
+	}()
+	synctest.Wait()
+	var g given
+	select {
+	case g = <-done:
+	default:
+		return fmt.Errorf("the submitter of run %d is not given a result, though run %d is there (%s)", sb.seen, m.w.gen, m.w.status)
+	}
+	res, err := g.res, g.err
+	from := 0
+	switch {
+	case err == nil:
+		var out string
+		if jerr := json.Unmarshal(res, &out); jerr != nil {
+			return jerr
+		}
+		_, gen, _ := strings.Cut(out, "@")
+		from = w.genOf[gen]
+	case errors.Is(err, ErrCancelled):
+		from = 1 // only run 1 is cancelled
+	case errors.Is(err, ErrResultLost):
+	default:
+		return fmt.Errorf("the result: %v", err)
+	}
+	if from == 0 {
+		if same {
+			return fmt.Errorf("run %d is there, but its result was lost: %v", sb.seen, err)
+		}
+		sb.st = "lost"
+		m.subs[s] = sb
+		return nil
+	}
+	if !same {
+		// The model gives an error: the run of seen is gone.
+		w.facts.returns = append(w.facts.returns, struct{ of, from int }{sb.seen, from})
+		return fmt.Errorf("GenerationsApart: the submitter of run %d was given run %d's result", sb.seen, from)
+	}
+	w.facts.returns = append(w.facts.returns, struct{ of, from int }{sb.seen, from})
+	sb.st = "returned"
+	m.subs[s] = sb
+	return nil
+}
+
 func (w *idWorld) foreignRun() error {
 	m := w.m
 	row := w.wRow()
-	q, err := callRequest(planCall+"pay", json.Number(modelInputs["big2"]), "")
+	q, err := callRequest(planCall+"pay", json.RawMessage(modelInputs["big2"]), "")
 	if err != nil {
 		return err
 	}
@@ -1090,6 +1183,8 @@ var identityTraces = []struct {
 	{"sdk-identity-no-stop-unverifiable.json", false, -1},
 	{"sdk-identity-no-stop-unverifiable-foreign.json", false, -1},
 	{"sdk-identity-no-check-gen.json", false, -1},
+	{"sdk-identity-no-check-return-gen.json", false, -1},
+	{"sdk-identity-no-check-return-gen-same-input.json", false, -1},
 }
 
 func TestSDKIdentityQualificationModel(t *testing.T) {
@@ -1159,7 +1254,7 @@ func TestSDKIdentityQualificationModel(t *testing.T) {
 			for _, q := range [][2]string{{"v1", "big1"}, {"v2", "big1"}, {"v1", "big2"}, {"v1", "small"}} {
 				ops = append(ops, []any{"submit", s, q[0], q[1]})
 			}
-			ops = append(ops, []any{"check", s})
+			ops = append(ops, []any{"check", s}, []any{"return", s})
 		}
 		ops = append(ops, []any{"complete", 3.0}, []any{"foreign"}, []any{"corrupt", "big"}, []any{"corrupt", "small"},
 			[]any{"restart"}, []any{"cancel"}, []any{"remove"})

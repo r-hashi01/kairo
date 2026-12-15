@@ -134,12 +134,19 @@ func Call[O any](ctx *Context, action string, in any, opts ...CallOption) (O, er
 	for _, option := range opts {
 		option(&o)
 	}
-	canon, err := canonical(in)
+	// The input is made JSON once: its id, digest, row and handler all
+	// have this text (ADR 0099).
+	raw, err := json.Marshal(in)
 	if err != nil {
 		var zero O
 		return zero, err
 	}
-	out, err := ctx.k.callRunTo(ctx, planCall+action, nil, in, ctx.next(callKind(action, o.destination), canon), o.destination)
+	canon, err := canonicalText(raw)
+	if err != nil {
+		var zero O
+		return zero, err
+	}
+	out, err := ctx.k.callRunTo(ctx, planCall+action, nil, raw, ctx.next(callKind(action, o.destination), canon), o.destination)
 	if err != nil {
 		var zero O
 		return zero, err
@@ -169,7 +176,7 @@ func WaitFor[P any](ctx *Context, name string, opts ...WaitOption) (P, error) {
 	if ms := o.timeout.Milliseconds(); ms > 0 {
 		plan, root = plan+"@"+strconv.FormatInt(ms, 10), waitRoot(name, ms)
 	}
-	out, err := ctx.k.callRun(ctx, plan, root, nil, ctx.next(planWait+name, "null"))
+	out, err := ctx.k.callRun(ctx, plan, root, json.RawMessage("null"), ctx.next(planWait+name, "null"))
 	if err != nil {
 		return zero, err
 	}
@@ -209,14 +216,17 @@ func Child[O any](ctx *Context, name string, in any) (O, error) {
 	if err != nil {
 		return zero, err
 	}
-	canon, err := canonical(in)
+	canon, err := canonicalText(raw) // of the text made once (ADR 0099)
 	if err != nil {
 		return zero, err
 	}
 	id := ctx.next("kairo.workflow/"+name, canon)
 	var out json.RawMessage
 	if ctx.replay != nil {
-		out, err = ctx.replay.call(ctx, id, "workflow", name, raw)
+		var q *request
+		if q, err = newRequest(requestWorkflow, name, nil, raw); err == nil {
+			out, err = ctx.replay.call(ctx, id, "workflow", name, q, raw)
+		}
 	} else if err = ctx.keepsToRecord(id, true); err == nil {
 		out, err = ctx.k.runChildAs(ctx, name, raw, id, ctx.id, ctx.gen, ctx.cancelled)
 		if refused(err) && !retryWorkflow(err) {

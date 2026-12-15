@@ -91,12 +91,9 @@ func newRequest(kind, name string, destination *string, input []byte) (*request,
 }
 
 // callRequest is the request of a call of plan (an action's or a wait's)
-// with input in: as the call's row keeps it ({"in", "destination"}).
-func callRequest(plan string, in any, destination string) (*request, error) {
-	text, err := json.Marshal(in)
-	if err != nil {
-		return nil, err
-	}
+// with input text (the JSON text its row keeps as {"in"}, and its handler
+// gets).
+func callRequest(plan string, text json.RawMessage, destination string) (*request, error) {
 	kind, name, ok := planRequest(plan)
 	if !ok {
 		return nil, fmt.Errorf("kairo: plan %s makes no call", plan)

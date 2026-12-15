@@ -874,7 +874,12 @@ func testDrivenWithItsOwnInput(t *testing.T, open Opener) {
 	}
 	defer k.Close()
 	var drives atomic.Int32
+	var mu sync.Mutex
+	var inputs []string // what each drive was given
 	kairo.Workflow(k, "raw", func(_ *kairo.Context, in json.RawMessage) (string, error) {
+		mu.Lock()
+		inputs = append(inputs, string(in))
+		mu.Unlock()
 		if drives.Add(1) == 1 {
 			return "", kairo.RetryWorkflow(errors.New("drive me again"))
 		}
@@ -894,5 +899,105 @@ func testDrivenWithItsOwnInput(t *testing.T, open Opener) {
 	// have begun meanwhile (the retry the first asked for).
 	if err != nil || out != string(started) || drives.Load() < 2 {
 		t.Fatalf("driven by the submission that joined: %q (%d drives), %v", out, drives.Load(), err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for i, in := range inputs {
+		if in != string(started) {
+			t.Fatalf("drive %d was given %s, not the start input %s", i+1, in, started)
+		}
+	}
+}
+
+// hookStore runs then once, once armed: right after the first transaction
+// on id that found a run of it, or (afterRead) right after the read of id
+// that follows that transaction.
+type hookStore struct {
+	kairo.Store
+	id        string
+	afterRead bool
+	armed     atomic.Bool
+	found     atomic.Bool
+	then      func()
+}
+
+func (s *hookStore) WithRun(ctx context.Context, id string, fn func(*kairo.RunRow) (*kairo.Changes, error)) error {
+	found := false
+	err := s.Store.WithRun(ctx, id, func(row *kairo.RunRow) (*kairo.Changes, error) {
+		found = row != nil
+		return fn(row)
+	})
+	if err == nil && found && id == s.id && s.armed.Load() {
+		if !s.afterRead && s.armed.CompareAndSwap(true, false) {
+			s.then()
+		}
+		s.found.Store(true)
+	}
+	return err
+}
+
+func (s *hookStore) Get(ctx context.Context, id string) (*kairo.RunRow, error) {
+	row, err := s.Store.Get(ctx, id)
+	if id == s.id && s.afterRead && s.found.Load() && s.armed.CompareAndSwap(true, false) {
+		s.then()
+	}
+	return row, err
+}
+
+// A submission checked with a finished run is given that run's result, or
+// none: if, right after its check, the run's tree is removed and another
+// run of the id finishes with another input, Run does not return that
+// run's result (ADR 0097, 0099): the run it was checked with finished, and
+// its result is no longer kept (ErrResultLost).
+func testResultIsOfTheRunChecked(t *testing.T, open Opener) {
+	for _, tc := range []struct {
+		mode      kairo.Mode
+		afterRead bool // replaced after the check and the read that Run makes then
+	}{{kairo.Wait, false}, {kairo.Suspend, false}, {kairo.Wait, true}, {kairo.Suspend, true}} {
+		mode := tc.mode
+		name := map[kairo.Mode]string{kairo.Wait: "wait", kairo.Suspend: "suspend"}[mode]
+		if tc.afterRead {
+			name += "-after-read"
+		}
+		t.Run(name, func(t *testing.T) {
+			id := "checked-" + name
+			ctx := context.Background()
+			hooked := &hookStore{Store: open(), id: id, afterRead: tc.afterRead}
+			define := func(store kairo.Store) *kairo.Kairo {
+				k, err := kairo.Open(ctx, kairo.Options{Store: store, Mode: mode})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { k.Close() })
+				kairo.Workflow(k, "echo", func(_ *kairo.Context, in string) (string, error) { return "echo " + in, nil })
+				if err := k.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return k
+			}
+			k := define(hooked)
+			other := define(open())
+			if out, err := kairo.Run[string](ctx, k, "echo", "first", kairo.WithID(id)); err != nil || out != "echo first" {
+				t.Fatalf("run 1: %q, %v", out, err)
+			}
+			hooked.then = func() {
+				// Run 1's tree removed; run 2 of the id, of another input,
+				// made and finished by another process.
+				if _, err := hooked.Store.RemoveFinished(ctx, time.Now().Add(time.Hour).UnixMilli(), 100); err != nil {
+					t.Error(err)
+				}
+				if out, err := kairo.Run[string](ctx, other, "echo", "second", kairo.WithID(id)); err != nil || out != "echo second" {
+					t.Errorf("run 2: %q, %v", out, err)
+				}
+			}
+			hooked.armed.Store(true)
+			out, err := kairo.Run[string](ctx, k, "echo", "first", kairo.WithID(id))
+			if !errors.Is(err, kairo.ErrResultLost) {
+				t.Fatalf("the submission checked with run 1: %q, %v", out, err)
+			}
+			if hooked.armed.Load() {
+				t.Fatal("the run was not replaced")
+			}
+		})
 	}
 }

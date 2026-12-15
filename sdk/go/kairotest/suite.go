@@ -79,6 +79,7 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 		"ConfirmedResultReused":              testConfirmedResultReused,
 		"RowsWithoutDigest":                  testRowsWithoutDigest,
 		"DrivenWithItsOwnInput":              testDrivenWithItsOwnInput,
+		"ResultIsOfTheRunChecked":            testResultIsOfTheRunChecked,
 	} {
 		t.Run(name, func(t *testing.T) { test(t, fresh(t)) })
 	}

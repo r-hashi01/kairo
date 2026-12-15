@@ -130,11 +130,11 @@ func TestCallIDCollidesDigestDoesNot(t *testing.T) {
 	if callID("w", planCall+"pay", c1, 0) != callID("w", planCall+"pay", c2, 0) {
 		t.Fatal("the call ids differ: the call-id rules changed")
 	}
-	q1, err := callRequest(planCall+"pay", int64(9007199254740992), "")
+	q1, err := callRequest(planCall+"pay", json.RawMessage("9007199254740992"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	q2, err := callRequest(planCall+"pay", int64(9007199254740993), "")
+	q2, err := callRequest(planCall+"pay", json.RawMessage("9007199254740993"), "")
 	if err != nil {
 		t.Fatal(err)
 	}

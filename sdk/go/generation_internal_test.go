@@ -345,7 +345,7 @@ func TestDriveOfAnEarlierRunChangesNothing(t *testing.T) {
 		if err := k.runs.cancelGen(ctx, reusedID, oldGen); !errors.Is(err, errStaleRun) {
 			t.Fatalf("cancelling for the earlier run: %v", err)
 		}
-		q, err := callRequest(planCall+"a", "earlier", "")
+		q, err := callRequest(planCall+"a", json.RawMessage(`"earlier"`), "")
 		if err != nil {
 			t.Fatal(err)
 		}
