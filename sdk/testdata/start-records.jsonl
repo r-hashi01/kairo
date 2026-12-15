@@ -1,0 +1,502 @@
+{"sdk":"ts","version":"v0.1.0","variant":"top/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.1.0","variant":"top/null","raw":"{\"workflow\":\"w\",\"input\":null}","family":"ts"}
+{"sdk":"ts","version":"v0.1.0","variant":"top/empty","raw":"{\"workflow\":\"w\",\"input\":{}}","family":"ts"}
+{"sdk":"ts","version":"v0.1.0","variant":"top/string","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.1.0","variant":"top/number","raw":"{\"workflow\":\"w\",\"input\":42}","family":"ts"}
+{"sdk":"ts","version":"v0.1.0","variant":"top/array","raw":"{\"workflow\":\"w\",\"input\":[1,\"two\",{\"three\":3}]}","family":"ts"}
+{"sdk":"ts","version":"v0.1.0","variant":"top/escape","raw":"{\"workflow\":\"w\",\"input\":{\"s\":\"<&>\\\"\\\\ \u2028 日本語 😀\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.1.0","variant":"top/date","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.1.0","variant":"top/special","raw":"{\"workflow\":\"w\",\"input\":{\"d\":\"1970-01-01T00:00:00.000Z\",\"n\":null,\"j\":\"mine\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.1.0","variant":"top/unicode-name","raw":"{\"workflow\":\"注文.処理\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.1.0","variant":"child/object","raw":"{\"workflow\":\"child\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.1.0","variant":"child/date","raw":"{\"workflow\":\"child\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.1.1","variant":"top/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.1.1","variant":"top/null","raw":"{\"workflow\":\"w\",\"input\":null}","family":"ts"}
+{"sdk":"ts","version":"v0.1.1","variant":"top/empty","raw":"{\"workflow\":\"w\",\"input\":{}}","family":"ts"}
+{"sdk":"ts","version":"v0.1.1","variant":"top/string","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.1.1","variant":"top/number","raw":"{\"workflow\":\"w\",\"input\":42}","family":"ts"}
+{"sdk":"ts","version":"v0.1.1","variant":"top/array","raw":"{\"workflow\":\"w\",\"input\":[1,\"two\",{\"three\":3}]}","family":"ts"}
+{"sdk":"ts","version":"v0.1.1","variant":"top/escape","raw":"{\"workflow\":\"w\",\"input\":{\"s\":\"<&>\\\"\\\\ \u2028 日本語 😀\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.1.1","variant":"top/date","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.1.1","variant":"top/special","raw":"{\"workflow\":\"w\",\"input\":{\"d\":\"1970-01-01T00:00:00.000Z\",\"n\":null,\"j\":\"mine\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.1.1","variant":"top/unicode-name","raw":"{\"workflow\":\"注文.処理\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.1.1","variant":"child/object","raw":"{\"workflow\":\"child\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.1.1","variant":"child/date","raw":"{\"workflow\":\"child\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.2.0","variant":"top/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.2.0","variant":"top/null","raw":"{\"workflow\":\"w\",\"input\":null}","family":"ts"}
+{"sdk":"ts","version":"v0.2.0","variant":"top/empty","raw":"{\"workflow\":\"w\",\"input\":{}}","family":"ts"}
+{"sdk":"ts","version":"v0.2.0","variant":"top/string","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.2.0","variant":"top/number","raw":"{\"workflow\":\"w\",\"input\":42}","family":"ts"}
+{"sdk":"ts","version":"v0.2.0","variant":"top/array","raw":"{\"workflow\":\"w\",\"input\":[1,\"two\",{\"three\":3}]}","family":"ts"}
+{"sdk":"ts","version":"v0.2.0","variant":"top/escape","raw":"{\"workflow\":\"w\",\"input\":{\"s\":\"<&>\\\"\\\\ \u2028 日本語 😀\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.2.0","variant":"top/date","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.2.0","variant":"top/special","raw":"{\"workflow\":\"w\",\"input\":{\"d\":\"1970-01-01T00:00:00.000Z\",\"n\":null,\"j\":\"mine\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.2.0","variant":"top/unicode-name","raw":"{\"workflow\":\"注文.処理\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.2.0","variant":"child/object","raw":"{\"workflow\":\"child\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.2.0","variant":"child/date","raw":"{\"workflow\":\"child\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"top/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"top/null","raw":"{\"workflow\":\"w\",\"input\":null}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"top/empty","raw":"{\"workflow\":\"w\",\"input\":{}}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"top/string","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"top/number","raw":"{\"workflow\":\"w\",\"input\":42}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"top/array","raw":"{\"workflow\":\"w\",\"input\":[1,\"two\",{\"three\":3}]}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"top/escape","raw":"{\"workflow\":\"w\",\"input\":{\"s\":\"<&>\\\"\\\\ \u2028 日本語 😀\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"top/date","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"top/special","raw":"{\"workflow\":\"w\",\"input\":{\"d\":\"1970-01-01T00:00:00.000Z\",\"n\":null,\"j\":\"mine\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"top/unicode-name","raw":"{\"workflow\":\"注文.処理\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"child/object","raw":"{\"workflow\":\"child\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"child/date","raw":"{\"workflow\":\"child\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.3.0","variant":"child-versioned/object","raw":"{\"workflow\":\"child-v\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"top/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"top/null","raw":"{\"workflow\":\"w\",\"input\":null}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"top/empty","raw":"{\"workflow\":\"w\",\"input\":{}}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"top/string","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"top/number","raw":"{\"workflow\":\"w\",\"input\":42}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"top/array","raw":"{\"workflow\":\"w\",\"input\":[1,\"two\",{\"three\":3}]}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"top/escape","raw":"{\"workflow\":\"w\",\"input\":{\"s\":\"<&>\\\"\\\\ \u2028 日本語 😀\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"top/date","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"top/special","raw":"{\"workflow\":\"w\",\"input\":{\"d\":\"1970-01-01T00:00:00.000Z\",\"n\":null,\"j\":\"mine\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"top/unicode-name","raw":"{\"workflow\":\"注文.処理\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"child/object","raw":"{\"workflow\":\"child\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"child/date","raw":"{\"workflow\":\"child\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.4.0","variant":"child-versioned/object","raw":"{\"workflow\":\"child-v\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"top/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"top/null","raw":"{\"workflow\":\"w\",\"input\":null}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"top/empty","raw":"{\"workflow\":\"w\",\"input\":{}}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"top/string","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"top/number","raw":"{\"workflow\":\"w\",\"input\":42}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"top/array","raw":"{\"workflow\":\"w\",\"input\":[1,\"two\",{\"three\":3}]}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"top/escape","raw":"{\"workflow\":\"w\",\"input\":{\"s\":\"<&>\\\"\\\\ \u2028 日本語 😀\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"top/date","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"top/special","raw":"{\"workflow\":\"w\",\"input\":{\"d\":\"1970-01-01T00:00:00.000Z\",\"n\":null,\"j\":\"mine\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"top/unicode-name","raw":"{\"workflow\":\"注文.処理\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"child/object","raw":"{\"workflow\":\"child\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"child/date","raw":"{\"workflow\":\"child\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.4.1","variant":"child-versioned/object","raw":"{\"workflow\":\"child-v\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"top/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"top/null","raw":"{\"workflow\":\"w\",\"input\":null}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"top/empty","raw":"{\"workflow\":\"w\",\"input\":{}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"top/string","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"top/number","raw":"{\"workflow\":\"w\",\"input\":42}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"top/array","raw":"{\"workflow\":\"w\",\"input\":[1,\"two\",{\"three\":3}]}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"top/escape","raw":"{\"workflow\":\"w\",\"input\":{\"s\":\"<&>\\\"\\\\ \u2028 日本語 😀\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"top/date","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"top/special","raw":"{\"workflow\":\"w\",\"input\":{\"d\":\"1970-01-01T00:00:00.000Z\",\"n\":null,\"j\":\"mine\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"top/unicode-name","raw":"{\"workflow\":\"注文.処理\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"child/object","raw":"{\"workflow\":\"child\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"child/date","raw":"{\"workflow\":\"child\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"child-versioned/object","raw":"{\"workflow\":\"child-v\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"external_parent/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"external_parent-versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\",\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.5.0","variant":"external_parent/null","raw":"{\"workflow\":\"w\",\"input\":null,\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"top/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"top/null","raw":"{\"workflow\":\"w\",\"input\":null}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"top/empty","raw":"{\"workflow\":\"w\",\"input\":{}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"top/string","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"top/number","raw":"{\"workflow\":\"w\",\"input\":42}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"top/array","raw":"{\"workflow\":\"w\",\"input\":[1,\"two\",{\"three\":3}]}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"top/escape","raw":"{\"workflow\":\"w\",\"input\":{\"s\":\"<&>\\\"\\\\ \u2028 日本語 😀\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"top/date","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"top/special","raw":"{\"workflow\":\"w\",\"input\":{\"d\":\"1970-01-01T00:00:00.000Z\",\"n\":null,\"j\":\"mine\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"top/unicode-name","raw":"{\"workflow\":\"注文.処理\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"child/object","raw":"{\"workflow\":\"child\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"child/date","raw":"{\"workflow\":\"child\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"child-versioned/object","raw":"{\"workflow\":\"child-v\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"external_parent/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"external_parent-versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\",\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.5.1","variant":"external_parent/null","raw":"{\"workflow\":\"w\",\"input\":null,\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"top/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"top/null","raw":"{\"workflow\":\"w\",\"input\":null}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"top/empty","raw":"{\"workflow\":\"w\",\"input\":{}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"top/string","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"top/number","raw":"{\"workflow\":\"w\",\"input\":42}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"top/array","raw":"{\"workflow\":\"w\",\"input\":[1,\"two\",{\"three\":3}]}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"top/escape","raw":"{\"workflow\":\"w\",\"input\":{\"s\":\"<&>\\\"\\\\ \u2028 日本語 😀\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"top/date","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"top/special","raw":"{\"workflow\":\"w\",\"input\":{\"d\":\"1970-01-01T00:00:00.000Z\",\"n\":null,\"j\":\"mine\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"top/unicode-name","raw":"{\"workflow\":\"注文.処理\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"child/object","raw":"{\"workflow\":\"child\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"child/date","raw":"{\"workflow\":\"child\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"child-versioned/object","raw":"{\"workflow\":\"child-v\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"external_parent/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"external_parent-versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\",\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.5.2","variant":"external_parent/null","raw":"{\"workflow\":\"w\",\"input\":null,\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"top/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"top/null","raw":"{\"workflow\":\"w\",\"input\":null}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"top/empty","raw":"{\"workflow\":\"w\",\"input\":{}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"top/string","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"top/number","raw":"{\"workflow\":\"w\",\"input\":42}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"top/array","raw":"{\"workflow\":\"w\",\"input\":[1,\"two\",{\"three\":3}]}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"top/escape","raw":"{\"workflow\":\"w\",\"input\":{\"s\":\"<&>\\\"\\\\ \u2028 日本語 😀\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"top/date","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"top/special","raw":"{\"workflow\":\"w\",\"input\":{\"d\":\"1970-01-01T00:00:00.000Z\",\"n\":null,\"j\":\"mine\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"top/unicode-name","raw":"{\"workflow\":\"注文.処理\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"child/object","raw":"{\"workflow\":\"child\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"child/date","raw":"{\"workflow\":\"child\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"child-versioned/object","raw":"{\"workflow\":\"child-v\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"external_parent/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"external_parent-versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\",\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.5.3","variant":"external_parent/null","raw":"{\"workflow\":\"w\",\"input\":null,\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"top/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"top/null","raw":"{\"workflow\":\"w\",\"input\":null}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"top/empty","raw":"{\"workflow\":\"w\",\"input\":{}}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"top/string","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"top/number","raw":"{\"workflow\":\"w\",\"input\":42}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"top/array","raw":"{\"workflow\":\"w\",\"input\":[1,\"two\",{\"three\":3}]}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"top/escape","raw":"{\"workflow\":\"w\",\"input\":{\"s\":\"<&>\\\"\\\\ \u2028 日本語 😀\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"top/date","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"top/special","raw":"{\"workflow\":\"w\",\"input\":{\"d\":\"1970-01-01T00:00:00.000Z\",\"n\":null,\"j\":\"mine\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"top/unicode-name","raw":"{\"workflow\":\"注文.処理\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"child/object","raw":"{\"workflow\":\"child\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"child/date","raw":"{\"workflow\":\"child\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"child-versioned/object","raw":"{\"workflow\":\"child-v\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"external_parent/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"external_parent-versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\",\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.6.0","variant":"external_parent/null","raw":"{\"workflow\":\"w\",\"input\":null,\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"top/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"top/null","raw":"{\"workflow\":\"w\",\"input\":null}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"top/empty","raw":"{\"workflow\":\"w\",\"input\":{}}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"top/string","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"top/number","raw":"{\"workflow\":\"w\",\"input\":42}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"top/array","raw":"{\"workflow\":\"w\",\"input\":[1,\"two\",{\"three\":3}]}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"top/escape","raw":"{\"workflow\":\"w\",\"input\":{\"s\":\"<&>\\\"\\\\ \u2028 日本語 😀\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"top/date","raw":"{\"workflow\":\"w\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"top/special","raw":"{\"workflow\":\"w\",\"input\":{\"d\":\"1970-01-01T00:00:00.000Z\",\"n\":null,\"j\":\"mine\"}}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"top/unicode-name","raw":"{\"workflow\":\"注文.処理\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"child/object","raw":"{\"workflow\":\"child\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}}}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"child/date","raw":"{\"workflow\":\"child\",\"input\":\"1970-01-01T00:00:00.000Z\"}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"child-versioned/object","raw":"{\"workflow\":\"child-v\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\"}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"external_parent/object","raw":"{\"workflow\":\"w\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"external_parent-versioned/object","raw":"{\"workflow\":\"wv\",\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"version\":\"2026-01\",\"external_parent\":true}","family":"ts"}
+{"sdk":"ts","version":"v0.6.1","variant":"external_parent/null","raw":"{\"workflow\":\"w\",\"input\":null,\"external_parent\":true}","family":"ts"}
+{"sdk":"go","version":"v0.2.0","variant":"top/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.2.0","variant":"top/null","raw":"{\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.2.0","variant":"top/empty","raw":"{\"input\":{},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.2.0","variant":"top/string","raw":"{\"input\":\"1970-01-01T00:00:00.000Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.2.0","variant":"top/number","raw":"{\"input\":42,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.2.0","variant":"top/array","raw":"{\"input\":[1,\"two\",{\"three\":3}],\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.2.0","variant":"top/escape","raw":"{\"input\":{\"s\":\"\\u003c\\u0026\\u003e\\\"\\\\ \\u2028 日本語 😀\"},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.2.0","variant":"top/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.2.0","variant":"top/struct","raw":"{\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.2.0","variant":"top/raw-message","raw":"{\"input\":{\"z\":1,\"a\":[1,2]},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.2.0","variant":"top/unicode-name","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"注文.処理\"}","family":"json"}
+{"sdk":"go","version":"v0.2.0","variant":"child/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.2.0","variant":"child/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"top/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"top/null","raw":"{\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"top/empty","raw":"{\"input\":{},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"top/string","raw":"{\"input\":\"1970-01-01T00:00:00.000Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"top/number","raw":"{\"input\":42,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"top/array","raw":"{\"input\":[1,\"two\",{\"three\":3}],\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"top/escape","raw":"{\"input\":{\"s\":\"\\u003c\\u0026\\u003e\\\"\\\\ \\u2028 日本語 😀\"},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"top/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"top/struct","raw":"{\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"top/raw-message","raw":"{\"input\":{\"z\":1,\"a\":[1,2]},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"top/unicode-name","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"注文.処理\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"child/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"child/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.3.0","variant":"child-versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"child-v\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"top/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"top/null","raw":"{\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"top/empty","raw":"{\"input\":{},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"top/string","raw":"{\"input\":\"1970-01-01T00:00:00.000Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"top/number","raw":"{\"input\":42,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"top/array","raw":"{\"input\":[1,\"two\",{\"three\":3}],\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"top/escape","raw":"{\"input\":{\"s\":\"\\u003c\\u0026\\u003e\\\"\\\\ \\u2028 日本語 😀\"},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"top/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"top/struct","raw":"{\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"top/raw-message","raw":"{\"input\":{\"z\":1,\"a\":[1,2]},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"top/unicode-name","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"注文.処理\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"child/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"child/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.4.0","variant":"child-versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"child-v\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"top/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"top/null","raw":"{\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"top/empty","raw":"{\"input\":{},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"top/string","raw":"{\"input\":\"1970-01-01T00:00:00.000Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"top/number","raw":"{\"input\":42,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"top/array","raw":"{\"input\":[1,\"two\",{\"three\":3}],\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"top/escape","raw":"{\"input\":{\"s\":\"\\u003c\\u0026\\u003e\\\"\\\\ \\u2028 日本語 😀\"},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"top/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"top/struct","raw":"{\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"top/raw-message","raw":"{\"input\":{\"z\":1,\"a\":[1,2]},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"top/unicode-name","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"注文.処理\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"child/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"child/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.4.1","variant":"child-versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"child-v\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"top/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"top/null","raw":"{\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"top/empty","raw":"{\"input\":{},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"top/string","raw":"{\"input\":\"1970-01-01T00:00:00.000Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"top/number","raw":"{\"input\":42,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"top/array","raw":"{\"input\":[1,\"two\",{\"three\":3}],\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"top/escape","raw":"{\"input\":{\"s\":\"\\u003c\\u0026\\u003e\\\"\\\\ \\u2028 日本語 😀\"},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"top/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"top/struct","raw":"{\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"top/raw-message","raw":"{\"input\":{\"z\":1,\"a\":[1,2]},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"top/unicode-name","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"注文.処理\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"child/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"child/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"child-versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"child-v\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"external_parent/object","raw":"{\"external_parent\":true,\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"external_parent-versioned/object","raw":"{\"external_parent\":true,\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.5.0","variant":"external_parent/null","raw":"{\"external_parent\":true,\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"top/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"top/null","raw":"{\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"top/empty","raw":"{\"input\":{},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"top/string","raw":"{\"input\":\"1970-01-01T00:00:00.000Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"top/number","raw":"{\"input\":42,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"top/array","raw":"{\"input\":[1,\"two\",{\"three\":3}],\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"top/escape","raw":"{\"input\":{\"s\":\"\\u003c\\u0026\\u003e\\\"\\\\ \\u2028 日本語 😀\"},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"top/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"top/struct","raw":"{\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"top/raw-message","raw":"{\"input\":{\"z\":1,\"a\":[1,2]},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"top/unicode-name","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"注文.処理\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"child/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"child/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"child-versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"child-v\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"external_parent/object","raw":"{\"external_parent\":true,\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"external_parent-versioned/object","raw":"{\"external_parent\":true,\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.5.1","variant":"external_parent/null","raw":"{\"external_parent\":true,\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"top/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"top/null","raw":"{\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"top/empty","raw":"{\"input\":{},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"top/string","raw":"{\"input\":\"1970-01-01T00:00:00.000Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"top/number","raw":"{\"input\":42,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"top/array","raw":"{\"input\":[1,\"two\",{\"three\":3}],\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"top/escape","raw":"{\"input\":{\"s\":\"\\u003c\\u0026\\u003e\\\"\\\\ \\u2028 日本語 😀\"},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"top/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"top/struct","raw":"{\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"top/raw-message","raw":"{\"input\":{\"z\":1,\"a\":[1,2]},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"top/unicode-name","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"注文.処理\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"child/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"child/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"child-versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"child-v\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"external_parent/object","raw":"{\"external_parent\":true,\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"external_parent-versioned/object","raw":"{\"external_parent\":true,\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.5.2","variant":"external_parent/null","raw":"{\"external_parent\":true,\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"top/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"top/null","raw":"{\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"top/empty","raw":"{\"input\":{},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"top/string","raw":"{\"input\":\"1970-01-01T00:00:00.000Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"top/number","raw":"{\"input\":42,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"top/array","raw":"{\"input\":[1,\"two\",{\"three\":3}],\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"top/escape","raw":"{\"input\":{\"s\":\"\\u003c\\u0026\\u003e\\\"\\\\ \\u2028 日本語 😀\"},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"top/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"top/struct","raw":"{\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"top/raw-message","raw":"{\"input\":{\"z\":1,\"a\":[1,2]},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"top/unicode-name","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"注文.処理\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"child/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"child/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"child-versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"child-v\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"external_parent/object","raw":"{\"external_parent\":true,\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"external_parent-versioned/object","raw":"{\"external_parent\":true,\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.5.3","variant":"external_parent/null","raw":"{\"external_parent\":true,\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"top/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"top/null","raw":"{\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"top/empty","raw":"{\"input\":{},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"top/string","raw":"{\"input\":\"1970-01-01T00:00:00.000Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"top/number","raw":"{\"input\":42,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"top/array","raw":"{\"input\":[1,\"two\",{\"three\":3}],\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"top/escape","raw":"{\"input\":{\"s\":\"\\u003c\\u0026\\u003e\\\"\\\\ \\u2028 日本語 😀\"},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"top/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"top/struct","raw":"{\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"top/raw-message","raw":"{\"input\":{\"z\":1,\"a\":[1,2]},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"top/unicode-name","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"注文.処理\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"child/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"child/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"child-versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"child-v\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"external_parent/object","raw":"{\"external_parent\":true,\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"external_parent-versioned/object","raw":"{\"external_parent\":true,\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.6.0","variant":"external_parent/null","raw":"{\"external_parent\":true,\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"top/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"top/null","raw":"{\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"top/empty","raw":"{\"input\":{},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"top/string","raw":"{\"input\":\"1970-01-01T00:00:00.000Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"top/number","raw":"{\"input\":42,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"top/array","raw":"{\"input\":[1,\"two\",{\"three\":3}],\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"top/escape","raw":"{\"input\":{\"s\":\"\\u003c\\u0026\\u003e\\\"\\\\ \\u2028 日本語 😀\"},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"top/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"top/struct","raw":"{\"input\":{\"b\":1,\"a\":\"x\",\"nested\":{\"z\":[1,2.5,null,true],\"y\":\"é\"}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"top/raw-message","raw":"{\"input\":{\"z\":1,\"a\":[1,2]},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"top/unicode-name","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"注文.処理\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"child/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"child/date","raw":"{\"input\":\"1970-01-01T00:00:00Z\",\"workflow\":\"child\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"child-versioned/object","raw":"{\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"child-v\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"external_parent/object","raw":"{\"external_parent\":true,\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"workflow\":\"w\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"external_parent-versioned/object","raw":"{\"external_parent\":true,\"input\":{\"a\":\"x\",\"b\":1,\"nested\":{\"y\":\"é\",\"z\":[1,2.5,null,true]}},\"version\":\"2026-01\",\"workflow\":\"wv\"}","family":"json"}
+{"sdk":"go","version":"v0.6.1","variant":"external_parent/null","raw":"{\"external_parent\":true,\"input\":null,\"workflow\":\"w\"}","family":"json"}
+{"sdk":"python","version":"v0.1.0","variant":"top/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.1.0","variant":"top/null","raw":"{\"workflow\": \"w\", \"input\": null}","family":"json"}
+{"sdk":"python","version":"v0.1.0","variant":"top/empty","raw":"{\"workflow\": \"w\", \"input\": {}}","family":"json"}
+{"sdk":"python","version":"v0.1.0","variant":"top/string","raw":"{\"workflow\": \"w\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.1.0","variant":"top/number","raw":"{\"workflow\": \"w\", \"input\": 42}","family":"json"}
+{"sdk":"python","version":"v0.1.0","variant":"top/array","raw":"{\"workflow\": \"w\", \"input\": [1, \"two\", {\"three\": 3}]}","family":"json"}
+{"sdk":"python","version":"v0.1.0","variant":"top/escape","raw":"{\"workflow\": \"w\", \"input\": {\"s\": \"<&>\\\"\\\\ \\u2028 \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}","family":"json"}
+{"sdk":"python","version":"v0.1.0","variant":"top/unicode-name","raw":"{\"workflow\": \"\\u6ce8\\u6587.\\u51e6\\u7406\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.1.0","variant":"child/object","raw":"{\"workflow\": \"child\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.1.0","variant":"child/string","raw":"{\"workflow\": \"child\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.1.1","variant":"top/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.1.1","variant":"top/null","raw":"{\"workflow\": \"w\", \"input\": null}","family":"json"}
+{"sdk":"python","version":"v0.1.1","variant":"top/empty","raw":"{\"workflow\": \"w\", \"input\": {}}","family":"json"}
+{"sdk":"python","version":"v0.1.1","variant":"top/string","raw":"{\"workflow\": \"w\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.1.1","variant":"top/number","raw":"{\"workflow\": \"w\", \"input\": 42}","family":"json"}
+{"sdk":"python","version":"v0.1.1","variant":"top/array","raw":"{\"workflow\": \"w\", \"input\": [1, \"two\", {\"three\": 3}]}","family":"json"}
+{"sdk":"python","version":"v0.1.1","variant":"top/escape","raw":"{\"workflow\": \"w\", \"input\": {\"s\": \"<&>\\\"\\\\ \\u2028 \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}","family":"json"}
+{"sdk":"python","version":"v0.1.1","variant":"top/unicode-name","raw":"{\"workflow\": \"\\u6ce8\\u6587.\\u51e6\\u7406\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.1.1","variant":"child/object","raw":"{\"workflow\": \"child\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.1.1","variant":"child/string","raw":"{\"workflow\": \"child\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.2.0","variant":"top/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.2.0","variant":"top/null","raw":"{\"workflow\": \"w\", \"input\": null}","family":"json"}
+{"sdk":"python","version":"v0.2.0","variant":"top/empty","raw":"{\"workflow\": \"w\", \"input\": {}}","family":"json"}
+{"sdk":"python","version":"v0.2.0","variant":"top/string","raw":"{\"workflow\": \"w\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.2.0","variant":"top/number","raw":"{\"workflow\": \"w\", \"input\": 42}","family":"json"}
+{"sdk":"python","version":"v0.2.0","variant":"top/array","raw":"{\"workflow\": \"w\", \"input\": [1, \"two\", {\"three\": 3}]}","family":"json"}
+{"sdk":"python","version":"v0.2.0","variant":"top/escape","raw":"{\"workflow\": \"w\", \"input\": {\"s\": \"<&>\\\"\\\\ \\u2028 \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}","family":"json"}
+{"sdk":"python","version":"v0.2.0","variant":"top/unicode-name","raw":"{\"workflow\": \"\\u6ce8\\u6587.\\u51e6\\u7406\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.2.0","variant":"child/object","raw":"{\"workflow\": \"child\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.2.0","variant":"child/string","raw":"{\"workflow\": \"child\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.3.0","variant":"top/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.3.0","variant":"top/null","raw":"{\"workflow\": \"w\", \"input\": null}","family":"json"}
+{"sdk":"python","version":"v0.3.0","variant":"top/empty","raw":"{\"workflow\": \"w\", \"input\": {}}","family":"json"}
+{"sdk":"python","version":"v0.3.0","variant":"top/string","raw":"{\"workflow\": \"w\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.3.0","variant":"top/number","raw":"{\"workflow\": \"w\", \"input\": 42}","family":"json"}
+{"sdk":"python","version":"v0.3.0","variant":"top/array","raw":"{\"workflow\": \"w\", \"input\": [1, \"two\", {\"three\": 3}]}","family":"json"}
+{"sdk":"python","version":"v0.3.0","variant":"top/escape","raw":"{\"workflow\": \"w\", \"input\": {\"s\": \"<&>\\\"\\\\ \\u2028 \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}","family":"json"}
+{"sdk":"python","version":"v0.3.0","variant":"top/unicode-name","raw":"{\"workflow\": \"\\u6ce8\\u6587.\\u51e6\\u7406\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.3.0","variant":"versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.3.0","variant":"child/object","raw":"{\"workflow\": \"child\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.3.0","variant":"child/string","raw":"{\"workflow\": \"child\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.3.0","variant":"child-versioned/object","raw":"{\"workflow\": \"child-v\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.4.0","variant":"top/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.4.0","variant":"top/null","raw":"{\"workflow\": \"w\", \"input\": null}","family":"json"}
+{"sdk":"python","version":"v0.4.0","variant":"top/empty","raw":"{\"workflow\": \"w\", \"input\": {}}","family":"json"}
+{"sdk":"python","version":"v0.4.0","variant":"top/string","raw":"{\"workflow\": \"w\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.4.0","variant":"top/number","raw":"{\"workflow\": \"w\", \"input\": 42}","family":"json"}
+{"sdk":"python","version":"v0.4.0","variant":"top/array","raw":"{\"workflow\": \"w\", \"input\": [1, \"two\", {\"three\": 3}]}","family":"json"}
+{"sdk":"python","version":"v0.4.0","variant":"top/escape","raw":"{\"workflow\": \"w\", \"input\": {\"s\": \"<&>\\\"\\\\ \\u2028 \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}","family":"json"}
+{"sdk":"python","version":"v0.4.0","variant":"top/unicode-name","raw":"{\"workflow\": \"\\u6ce8\\u6587.\\u51e6\\u7406\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.4.0","variant":"versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.4.0","variant":"child/object","raw":"{\"workflow\": \"child\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.4.0","variant":"child/string","raw":"{\"workflow\": \"child\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.4.0","variant":"child-versioned/object","raw":"{\"workflow\": \"child-v\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.4.1","variant":"top/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.4.1","variant":"top/null","raw":"{\"workflow\": \"w\", \"input\": null}","family":"json"}
+{"sdk":"python","version":"v0.4.1","variant":"top/empty","raw":"{\"workflow\": \"w\", \"input\": {}}","family":"json"}
+{"sdk":"python","version":"v0.4.1","variant":"top/string","raw":"{\"workflow\": \"w\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.4.1","variant":"top/number","raw":"{\"workflow\": \"w\", \"input\": 42}","family":"json"}
+{"sdk":"python","version":"v0.4.1","variant":"top/array","raw":"{\"workflow\": \"w\", \"input\": [1, \"two\", {\"three\": 3}]}","family":"json"}
+{"sdk":"python","version":"v0.4.1","variant":"top/escape","raw":"{\"workflow\": \"w\", \"input\": {\"s\": \"<&>\\\"\\\\ \\u2028 \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}","family":"json"}
+{"sdk":"python","version":"v0.4.1","variant":"top/unicode-name","raw":"{\"workflow\": \"\\u6ce8\\u6587.\\u51e6\\u7406\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.4.1","variant":"versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.4.1","variant":"child/object","raw":"{\"workflow\": \"child\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.4.1","variant":"child/string","raw":"{\"workflow\": \"child\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.4.1","variant":"child-versioned/object","raw":"{\"workflow\": \"child-v\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"top/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"top/null","raw":"{\"workflow\": \"w\", \"input\": null}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"top/empty","raw":"{\"workflow\": \"w\", \"input\": {}}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"top/string","raw":"{\"workflow\": \"w\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"top/number","raw":"{\"workflow\": \"w\", \"input\": 42}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"top/array","raw":"{\"workflow\": \"w\", \"input\": [1, \"two\", {\"three\": 3}]}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"top/escape","raw":"{\"workflow\": \"w\", \"input\": {\"s\": \"<&>\\\"\\\\ \\u2028 \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"top/unicode-name","raw":"{\"workflow\": \"\\u6ce8\\u6587.\\u51e6\\u7406\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"child/object","raw":"{\"workflow\": \"child\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"child/string","raw":"{\"workflow\": \"child\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"child-versioned/object","raw":"{\"workflow\": \"child-v\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"external_parent/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"external_parent-versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\", \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.5.0","variant":"external_parent/null","raw":"{\"workflow\": \"w\", \"input\": null, \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"top/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"top/null","raw":"{\"workflow\": \"w\", \"input\": null}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"top/empty","raw":"{\"workflow\": \"w\", \"input\": {}}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"top/string","raw":"{\"workflow\": \"w\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"top/number","raw":"{\"workflow\": \"w\", \"input\": 42}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"top/array","raw":"{\"workflow\": \"w\", \"input\": [1, \"two\", {\"three\": 3}]}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"top/escape","raw":"{\"workflow\": \"w\", \"input\": {\"s\": \"<&>\\\"\\\\ \\u2028 \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"top/unicode-name","raw":"{\"workflow\": \"\\u6ce8\\u6587.\\u51e6\\u7406\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"child/object","raw":"{\"workflow\": \"child\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"child/string","raw":"{\"workflow\": \"child\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"child-versioned/object","raw":"{\"workflow\": \"child-v\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"external_parent/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"external_parent-versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\", \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.5.1","variant":"external_parent/null","raw":"{\"workflow\": \"w\", \"input\": null, \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"top/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"top/null","raw":"{\"workflow\": \"w\", \"input\": null}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"top/empty","raw":"{\"workflow\": \"w\", \"input\": {}}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"top/string","raw":"{\"workflow\": \"w\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"top/number","raw":"{\"workflow\": \"w\", \"input\": 42}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"top/array","raw":"{\"workflow\": \"w\", \"input\": [1, \"two\", {\"three\": 3}]}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"top/escape","raw":"{\"workflow\": \"w\", \"input\": {\"s\": \"<&>\\\"\\\\ \\u2028 \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"top/unicode-name","raw":"{\"workflow\": \"\\u6ce8\\u6587.\\u51e6\\u7406\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"child/object","raw":"{\"workflow\": \"child\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"child/string","raw":"{\"workflow\": \"child\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"child-versioned/object","raw":"{\"workflow\": \"child-v\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"external_parent/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"external_parent-versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\", \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.5.2","variant":"external_parent/null","raw":"{\"workflow\": \"w\", \"input\": null, \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"top/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"top/null","raw":"{\"workflow\": \"w\", \"input\": null}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"top/empty","raw":"{\"workflow\": \"w\", \"input\": {}}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"top/string","raw":"{\"workflow\": \"w\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"top/number","raw":"{\"workflow\": \"w\", \"input\": 42}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"top/array","raw":"{\"workflow\": \"w\", \"input\": [1, \"two\", {\"three\": 3}]}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"top/escape","raw":"{\"workflow\": \"w\", \"input\": {\"s\": \"<&>\\\"\\\\ \\u2028 \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"top/unicode-name","raw":"{\"workflow\": \"\\u6ce8\\u6587.\\u51e6\\u7406\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"child/object","raw":"{\"workflow\": \"child\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"child/string","raw":"{\"workflow\": \"child\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"child-versioned/object","raw":"{\"workflow\": \"child-v\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"external_parent/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"external_parent-versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\", \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.5.3","variant":"external_parent/null","raw":"{\"workflow\": \"w\", \"input\": null, \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"top/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"top/null","raw":"{\"workflow\": \"w\", \"input\": null}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"top/empty","raw":"{\"workflow\": \"w\", \"input\": {}}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"top/string","raw":"{\"workflow\": \"w\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"top/number","raw":"{\"workflow\": \"w\", \"input\": 42}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"top/array","raw":"{\"workflow\": \"w\", \"input\": [1, \"two\", {\"three\": 3}]}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"top/escape","raw":"{\"workflow\": \"w\", \"input\": {\"s\": \"<&>\\\"\\\\ \\u2028 \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"top/unicode-name","raw":"{\"workflow\": \"\\u6ce8\\u6587.\\u51e6\\u7406\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"child/object","raw":"{\"workflow\": \"child\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"child/string","raw":"{\"workflow\": \"child\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"child-versioned/object","raw":"{\"workflow\": \"child-v\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"external_parent/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"external_parent-versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\", \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.6.0","variant":"external_parent/null","raw":"{\"workflow\": \"w\", \"input\": null, \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"top/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"top/null","raw":"{\"workflow\": \"w\", \"input\": null}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"top/empty","raw":"{\"workflow\": \"w\", \"input\": {}}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"top/string","raw":"{\"workflow\": \"w\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"top/number","raw":"{\"workflow\": \"w\", \"input\": 42}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"top/array","raw":"{\"workflow\": \"w\", \"input\": [1, \"two\", {\"three\": 3}]}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"top/escape","raw":"{\"workflow\": \"w\", \"input\": {\"s\": \"<&>\\\"\\\\ \\u2028 \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"top/unicode-name","raw":"{\"workflow\": \"\\u6ce8\\u6587.\\u51e6\\u7406\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"child/object","raw":"{\"workflow\": \"child\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"child/string","raw":"{\"workflow\": \"child\", \"input\": \"1970-01-01T00:00:00.000Z\"}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"child-versioned/object","raw":"{\"workflow\": \"child-v\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\"}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"external_parent/object","raw":"{\"workflow\": \"w\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"external_parent-versioned/object","raw":"{\"workflow\": \"wv\", \"input\": {\"b\": 1, \"a\": \"x\", \"nested\": {\"z\": [1, 2.5, null, true], \"y\": \"\\u00e9\"}}, \"version\": \"2026-01\", \"external_parent\": true}","family":"json"}
+{"sdk":"python","version":"v0.6.1","variant":"external_parent/null","raw":"{\"workflow\": \"w\", \"input\": null, \"external_parent\": true}","family":"json"}
