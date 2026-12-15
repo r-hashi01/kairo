@@ -837,17 +837,20 @@ class IdentityCases:
             hooked.armed = True
 
             async def submission() -> Any:
-                SUBMISSION.set(True)  # this task, and what it starts, only
+                SUBMISSION.set(True)
+                hooked.task = asyncio.current_task()  # this task itself, not those it starts
                 return await k.run("echo", "first", id=id)
 
+            # Replaced by the submission's own transaction or read, after which
+            # its result is read: of the run it was checked with, gone. Only
+            # ResultLostError will do: no result, None included.
             try:
                 got = await asyncio.ensure_future(submission())
             except ResultLostError:
-                got = None
+                pass
+            else:
+                self.fail(f"replaced at {hooked.by}, the submission was given {got!r}, not ResultLostError")  # type: ignore[attr-defined]
             self.assertFalse(hooked.armed, "the run was not replaced")  # type: ignore[attr-defined]
-            # Replaced by the submission's own transaction or read, after which
-            # its result is read: of the run it was checked with, gone.
-            self.assertIsNone(got, f"replaced at {hooked.by}, the submission was given {got!r}")  # type: ignore[attr-defined]
             self.assertEqual(errors, [])  # type: ignore[attr-defined]
         finally:
             await k.close()
@@ -897,14 +900,17 @@ class IdentityCases:
 
             hooked.then = then
             hooked.armed = True
+            lost = False
             try:
                 got: Any = await k.run("echo", "first", id=id)
             except ResultLostError:
-                got = None
+                lost, got = True, None
             for b in background:
                 await b
             self.assertFalse(hooked.armed, "the run was not replaced")  # type: ignore[attr-defined]
-            self.assertIn(got, ("echo first", None), f"replaced at {hooked.by}")  # type: ignore[attr-defined]
+            # Run 1's result (read before the replacement), or ResultLostError;
+            # nothing else, None included.
+            self.assertTrue(lost or got == "echo first", f"replaced at {hooked.by}, the submission was given {got!r}")  # type: ignore[attr-defined]
         finally:
             await k.close()
             await other.close()
@@ -1663,13 +1669,16 @@ class Hooked:
         self.id = id
         self.after_read = after_read
         self.anyone = anyone
+        # The submission's task itself: SUBMISSION is copied into the tasks
+        # it starts, which are not it.
+        self.task: asyncio.Task[Any] | None = None
         self.armed = False
         self.found = False
         self.by = ""
         self.then: Callable[[], Any] = lambda: None
 
     def _ours(self) -> bool:
-        return self.anyone or SUBMISSION.get()
+        return self.anyone or (SUBMISSION.get() and asyncio.current_task() is self.task)
 
     def _mark(self, what: str) -> None:
         t = asyncio.current_task()
