@@ -22,7 +22,7 @@ import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 
 import { consoleLogger, observe, stepStatus, type Logger, type Observation, type Observer } from './observe.ts';
 import { isWorkflowRetry, ParentUnavailableError, retryingStore, StaleRunError, type LeaseRow, type ListFilter, type RunRow, type SharedRateRequest, type SharedRateSettlement, type Store, type TimerRow } from './store.ts';
-import { callIdRuleOf, INPUT_DIGEST_VERSION, inputRequest, stopsDrive, verifyRequest, type RunRequest } from './identity.ts';
+import { INPUT_DIGEST_VERSION, inputRequest, refused, verifyRequest, type RunRequest } from './identity.ts';
 import type { Liveness } from './liveness.ts';
 import type { TaskContext } from './worker.ts';
 
@@ -325,7 +325,7 @@ export class Embedded {
 			// finds (ADR 0099), not taken as its own. Not for an earlier run of
 			// the id (the row found is another's), a request refused, or a
 			// parent to be given its generation first.
-			if (e instanceof StaleRunError || stopsDrive(e) || e instanceof ParentGenNeededError) throw e;
+			if (e instanceof StaleRunError || refused(e) || e instanceof ParentGenNeededError) throw e;
 			const row = await this.store.get(opts.runId).catch(() => undefined);
 			if (!row) throw e;
 			const r = await this.processReported(opts.runId, ANY_RUN, events, start);
@@ -1003,9 +1003,6 @@ export class Embedded {
 						// anything is written (ADR 0065, 0099).
 						throw new ParentUnavailableError(`parent ${start.parent}: run ${runId} already belongs to parent ${JSON.stringify(row.parent ?? '')}`);
 					}
-					// Of a call-id rule not followed here: not joined, and not
-					// given a generation either (ADR 0100).
-					if (start.checkRule && row.plan === PLAN_WORKFLOW && !DONE.has(row.status)) callIdRuleOf(runId, row.input);
 					if (!found) {
 						// Joined, a run made before generations is given its own in
 						// the same transaction (ADR 0097): what the request goes on
@@ -1377,13 +1374,6 @@ export interface RunStart {
 	request?: RunRequest;
 	check?: boolean;
 	/**
-	 * With check, of a workflow run: one found unfinished whose call-id rule
-	 * is not followed here is refused too (CallIdRuleError, ADR 0100), told
-	 * from its start record as its row keeps it, before anything of it is
-	 * written: a generation given to a run made before them included.
-	 */
-	checkRule?: boolean;
-	/**
 	 * The reach of this run by its parent's replay (ADR 0062; embedded):
 	 * published once the transaction that checked the run with request, or
 	 * made it, has committed (on); not before, and not if it did not. In that
@@ -1454,19 +1444,6 @@ export function generationsOf(r: RunInfo): { generation: string; parentGeneratio
 	return g ?? { generation: '', parentGeneration: '' };
 }
 
-/** Where a RunInfo keeps its row's input as written, out of sight as GENERATIONS (ADR 0100). */
-const RAW_INPUT = Symbol('kairo.rawInput');
-
-/**
- * The input of run r exactly as its row keeps it (null: none; undefined: r
- * is not from a row, e.g. from kairod). A workflow run's call-id rule is
- * told from these bytes, not from the input read (ADR 0100).
- * @internal
- */
-export function rawInputOf(r: RunInfo): string | null | undefined {
-	return (r as unknown as Record<symbol, string | null | undefined>)[RAW_INPUT];
-}
-
 /** Events applied under the current plan whatever it is (ADR 0060): an outcome that is in, cancel, resolve. */
 const SAFE = new Set(['cancel', 'resolve', 'step_ok', 'step_wait']);
 
@@ -1509,6 +1486,5 @@ export function info(row: RunRow): RunInfo {
 		updatedAt: row.updatedAt,
 	};
 	Object.defineProperty(r, GENERATIONS, { value: { generation: row.generation ?? '', parentGeneration: row.parentGeneration ?? '' } });
-	Object.defineProperty(r, RAW_INPUT, { value: row.input });
 	return r;
 }

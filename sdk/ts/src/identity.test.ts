@@ -1425,7 +1425,8 @@ describe("#216's review (ADR 0099)", { skip: !hasGo }, () => {
 				return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
 			},
 		});
-		k = await open(store, { mode: 'suspend', leaseMs: 60_000, now: () => now });
+		const stuck: Observation[] = [];
+		k = await open(store, { mode: 'suspend', leaseMs: 60_000, now: () => now, observe: (o) => o.kind === ObservationKind.runStuck && stuck.push(o) });
 		let paid = 0;
 		try {
 			k.defineAction('pay', { effect: 'unprotected', handler: async () => `paid #${++paid}` });
@@ -1455,18 +1456,38 @@ describe("#216's review (ADR 0099)", { skip: !hasGo }, () => {
 			await waitUntil(() => gave.has(checkedBy), 'the drive that checked the call returned from it');
 			const got = gave.get(checkedBy)!;
 			assert.ok(!got.startsWith('"paid #2"') && !got.endsWith('undefined'), `drive ${checkedBy}, which checked the call, was given ${got} (run: ${res})`);
-			// The call's result is lost (ADR 0100's ResultLostError of a call):
-			// told from the workflow's, with the call's and the workflow's ids.
+			// The call's result is lost (ResultLostError of a call): told from
+			// the workflow's, with the call's and the workflow's ids and why.
 			const e = errs.get(checkedBy);
 			assert.ok(e instanceof ResultLostError, `drive ${checkedBy} was given ${got}`);
 			assert.equal(e.lost, 'call');
 			assert.equal(e.runId, pay);
 			assert.equal(e.workflowId, 'w');
-			assert.ok(e.message.includes(pay) && e.message.includes('workflow w'), e.message);
+			assert.ok(e.reason !== '' && e.message.includes(e.reason), e.message);
+			assert.ok(e.message.includes(pay) && e.message.includes('workflow w') && e.message.includes('not made again'), e.message);
 			// The workflow is not failed for it, and the call is not made again.
 			await rt(k).idle();
 			assert.equal((await base.get('w'))!.status, 'running', `the workflow was failed (run: ${res})`);
 			assert.equal(paid, 2, `the call was made ${paid} times: once by the first drive, once by the other run of its id`);
+			// Each drive that reached it stopped as one that left its record
+			// does (ADR 0084), reported once with the call's and the
+			// workflow's ids (drives 2 and 3 here: the call's other run
+			// settling drove the workflow on too); then it is not driven
+			// again within a lease period, however often a tick comes, and a
+			// lease period on, once more. Counted, not timed.
+			assert.ok(res.includes(pay), `run: ${res}`);
+			const reported = () => stuck.filter((o) => o.runId === 'w');
+			for (const o of reported()) assert.ok(String(o.error).includes(pay) && String(o.error).includes('not made again'), String(o.error));
+			const stopped = [...errs.keys()].filter((d) => d !== 1).length;
+			assert.equal(reported().length, stopped, `reported ${reported().length} times for ${stopped} drives stopped`);
+			const driven = drives;
+			for (let i = 0; i < 3; i++) await k.tick();
+			assert.equal(drives, driven, `driven ${drives - driven} times again within a lease period`);
+			assert.equal(reported().length, stopped, `reported ${reported().length - stopped} times again within a lease period`);
+			now += 60_001;
+			await k.tick();
+			assert.equal(drives, driven + 1, `driven ${drives - driven} times again a lease period on`);
+			assert.equal(paid, 2, `the call was made ${paid} times`);
 		} finally {
 			await k.close();
 		}

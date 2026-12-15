@@ -242,7 +242,7 @@ TypeScript の SDK に固有の細部は、次のように決めた（2026-12-15
 
 - **1 回だけ JSON にする：** 入力は `JSON.stringify` で 1 回だけテキストにする。数の情報を失わずにテキストにできない値（`JSON.stringify` が `null` にする NaN・±Infinity、BigInt、循環）は、`InputError`（`invalid_json`）で拒む。
   - 行と core には、そのテキストの数の書き方を `JSON.rawJSON` で保った値を渡す。行の入力は、ダイジェストを求めたテキストと同じになる。
-  - 呼び出しの ID、ハンドラーや子の関数に渡す値は、そのテキストを `JSON.parse` した値から求める。このため、`toJSON` を持つ値（`Date` など）の呼び出しの ID は、`toJSON` の結果から求めるようになる（これまでは、`toJSON` を呼ばずにオブジェクトの持つキーから求めていた）。ADR 0100 で、これは版 1 の実行の規則になった。版のない TypeScript の系統の実行は、旧い規則で動く。
+  - 呼び出しの ID、ハンドラーや子の関数に渡す値は、そのテキストを `JSON.parse` した値から求める。このため、`toJSON` を持つ値（`Date` など）の呼び出しの ID は、`toJSON` の結果から求めるようになる（これまでは、`toJSON` を呼ばずにオブジェクトの持つキーから求めていた）。ADR 0101 で、これは版 1 の実行の規則になった。版のない実行は、TypeScript の SDK が駆動する限り、旧い規則で動く。
 - **JavaScript の数で持てない入力：** `JSON.rawJSON` で正確なテキストとして渡す。ほかの SDK が書いた行の入力は、`JSON.parse` を通さずに、メンバーのテキストを切り出して読む（数を丸めない）。
 - **止まった理由：** サスペンドモードで拒否によって止まったときは、`Suspended` の `cause` が `RequestMismatchError`・`RequestUnverifiableError` になる。
 
