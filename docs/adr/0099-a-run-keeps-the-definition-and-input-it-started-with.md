@@ -186,6 +186,8 @@ kairod に接続する形で決定項 2 を守るため、kairod の投入の結
 - **ダイジェスト：** JSON の配列のテキスト `[<kind>,<name>,<destination>,<正規形>]`（区切りの空白なし）の SHA-256 である。
   - kind・name・destination は `JSON.stringify` と同じ書き方の文字列にする。名前に NUL などが入っても、依頼の区切りは曖昧にならない。
   - destination は、宛先がなければ `null` にする。
+  - kind・name・destination が Unicode のテキストでない依頼は、`request_not_unicode` で拒む。Go では UTF-8 でないバイト列、TypeScript と Python では対になっていないサロゲートを含む文字列がこれに当たる。Rust の `&str` は、こうした値を持てない。置き換え文字（U+FFFD）に変えてからダイジェストを求めると、違う名前が、U+FFFD を含む正当な名前と同じダイジェストになるためである。正当な U+FFFD は、ほかの文字と同じに扱う。
+  - 依頼は入力より先に検査する。依頼と入力の両方に誤りがあれば、`request_not_unicode` を返す。
 - **依頼の種類（kind）：** 呼び出しの ID の種類（ADR 0049）とは別の体系にする。
   - `workflow`：ワークフローの実行。最上位も子も同じ。子は、子の実行の行のダイジェストと照合するので、親のリプレイが子に到達したときも、子のワークフローの名前で求める。
   - `action`：アクションの呼び出し。name はアクションの名前、destination は宛先。

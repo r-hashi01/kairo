@@ -6,17 +6,61 @@ mod common;
 
 use kairo_sdk::digest::{canonical_input, digest_of, input_digest, InputError, MAX_EXPONENT};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
+/// A line of sdk/testdata/digests.jsonl, or a case of
+/// scripts/qualification/sdk-digests.sh. `utf16` gives a field of the request
+/// as UTF-16 code units in place of its JSON string: a surrogate not in a pair,
+/// which serde_json does not read into a `String`.
 #[derive(Deserialize)]
 struct Case {
     kind: Option<String>,
     name: Option<String>,
     destination: Option<String>,
+    #[serde(default)]
+    utf16: BTreeMap<String, Vec<u16>>,
     input: String,
     canonical: Option<String>,
     digest: Option<String>,
     error: Option<String>,
+}
+
+/// What the other SDKs reject a request that is not Unicode text with.
+const REQUEST_NOT_UNICODE: &str = "request_not_unicode";
+
+impl Case {
+    /// The request's kind, name and destination, or `None` when a field
+    /// given as UTF-16 is not Unicode text: a `&str` cannot hold it, so the
+    /// conversion fails before any call (the other SDKs' request_not_unicode).
+    fn request(&self) -> Option<(String, String, Option<String>)> {
+        let mut kind = self.kind.clone().unwrap_or_default();
+        let mut name = self.name.clone().unwrap_or_default();
+        let mut destination = self.destination.clone();
+        for (field, units) in &self.utf16 {
+            let s = String::from_utf16(units).ok()?;
+            match field.as_str() {
+                "kind" => kind = s,
+                "name" => name = s,
+                "destination" => destination = Some(s),
+                f => panic!("utf16 of {f}"),
+            }
+        }
+        Some((kind, name, destination))
+    }
+
+    /// The answer: the digest and canonical form, or the error's kind.
+    fn answer(&self) -> Result<(String, String), String> {
+        let Some((kind, name, destination)) = self.request() else {
+            return Err(REQUEST_NOT_UNICODE.to_string());
+        };
+        let d = input_digest(&kind, &name, destination.as_deref(), &self.input)
+            .map_err(|e| e.kind.as_str().to_string())?;
+        Ok((
+            d,
+            canonical_input(&self.input).expect("a digest has a canonical form"),
+        ))
+    }
 }
 
 fn kind_of(r: Result<String, InputError>) -> String {
@@ -30,29 +74,46 @@ fn kind_of(r: Result<String, InputError>) -> String {
 fn the_inputs_of_the_testdata() {
     let path = common::repo().join("sdk/testdata/digests.jsonl");
     let text = std::fs::read_to_string(&path).expect("sdk/testdata/digests.jsonl");
-    let (mut valid, mut rejected) = (0, 0);
+    let (mut valid, mut rejected, mut requests) = (0, 0, 0);
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let c: Case = serde_json::from_str(line).expect("a case");
-        if let Some(want) = c.error {
+        if let Some(want) = &c.error {
             rejected += 1;
-            assert_eq!(kind_of(canonical_input(&c.input)), want, "{:?}", c.input);
+            if c.kind.is_none() {
+                assert_eq!(&kind_of(canonical_input(&c.input)), want, "{:?}", c.input);
+            } else {
+                requests += 1;
+                assert_eq!(c.answer().err().as_ref(), Some(want), "{line}");
+            }
             continue;
         }
         valid += 1;
         let canon = canonical_input(&c.input).unwrap_or_else(|e| panic!("{:?}: {e}", c.input));
-        assert_eq!(Some(canon), c.canonical, "{:?}", c.input);
-        let d = input_digest(
-            c.kind.as_deref().unwrap(),
-            c.name.as_deref().unwrap(),
-            c.destination.as_deref(),
-            &c.input,
+        assert_eq!(Some(&canon), c.canonical.as_ref(), "{:?}", c.input);
+        assert_eq!(
+            c.answer().ok(),
+            Some((c.digest.clone().unwrap(), canon)),
+            "{line}"
         );
-        assert_eq!(d.ok(), c.digest, "{:?}", c.input);
     }
     assert!(
-        valid >= 100 && rejected >= 50,
-        "{valid} valid and {rejected} rejected cases"
+        valid >= 100 && rejected >= 50 && requests >= 10,
+        "{valid} valid and {rejected} rejected cases ({requests} requests)"
     );
+}
+
+/// A name with U+FFFD is a name like any other: its digest is not that of
+/// another name.
+#[test]
+fn replacement_character_is_a_character() {
+    let mut seen = std::collections::HashSet::new();
+    for name in ["\u{fffd}", "\u{fffd}\u{fffd}", "a\u{fffd}b", "\u{1f600}"] {
+        assert!(seen.insert(input_digest("action", name, Some("bank"), "1").unwrap()));
+    }
+    // Bytes that are not UTF-8 are not a &str: from_utf8_lossy would make
+    // them U+FFFD, which is why a request is never converted that way.
+    assert!(String::from_utf8(vec![0xff]).is_err());
+    assert!(String::from_utf16(&[0xd800]).is_err());
 }
 
 #[test]
@@ -479,25 +540,13 @@ fn driver() {
     ) else {
         return;
     };
-    #[derive(Deserialize)]
-    struct Line {
-        kind: String,
-        name: String,
-        destination: Option<String>,
-        input: String,
-    }
     let text = std::fs::read_to_string(cases).expect("the cases");
     let mut w = String::new();
     for line in text.split('\n').filter(|l| !l.is_empty()) {
-        let c: Line = serde_json::from_str(line).expect("a case");
-        match canonical_input(&c.input) {
-            Ok(canon) => writeln!(
-                w,
-                "ok {} {canon}",
-                digest_of(&c.kind, &c.name, c.destination.as_deref(), &canon)
-            )
-            .unwrap(),
-            Err(e) => writeln!(w, "error {}", e.kind.as_str()).unwrap(),
+        let c: Case = serde_json::from_str(line).expect("a case");
+        match c.answer() {
+            Ok((d, canon)) => writeln!(w, "ok {d} {canon}").unwrap(),
+            Err(kind) => writeln!(w, "error {kind}").unwrap(),
         }
     }
     std::fs::write(out, w).expect("writing the results");

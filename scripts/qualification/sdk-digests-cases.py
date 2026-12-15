@@ -6,7 +6,9 @@ decisions 3 and 6), from a fixed seed:
 CASES gets one case a line, {"kind", "name", "destination", "input"}: the
 request is made at random too (the kinds "workflow", "action" and "wait",
 and others; names and destinations with NULs, quotes and characters beyond
-the BMP; destination null or a string, "" among them). input is JSON text,
+the BMP; destination null or a string, "" among them; in some, a
+surrogate given as UTF-16 code units, alone or two of them a pair, under
+"utf16" in place of the field's JSON string). input is JSON text,
 written in one of many ways (whitespace, member order, escapes, where a
 number's point and exponent go). Some are broken on purpose: a key twice, a
 lone surrogate escape, an exponent beyond ±10^15, or an edit (a character
@@ -31,6 +33,9 @@ RUNES = ["a", "B", "z", "0", " ", '"', "\\", "/", "\0", "\x01", "\x1f", "\b", "\
 KEY_RUNES = ["a", "b", "B", "\u00e9", "\ue000", "\uff61", "\U0001f600", "\U0010ffff"]
 SHORT = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 REQUEST_RUNES = ["a", "b", "/", "\0", '"', "\\", "\u00e9", "\u2028", "\U0001f600"]
+# A high and a low surrogate: alone, or a pair when the high one comes just
+# before the low one (U+10000).
+REQUEST_SURROGATES = REQUEST_RUNES + ["\ud800", "\udc00", "\ufffd"]
 EDIT_CHARS = '{}[],:"\\ 0123456789eE.-+tfnul'
 
 
@@ -39,7 +44,9 @@ def js_string(s: str) -> str:
 
 
 def request(r: random.Random) -> tuple[str, str, str | None]:
-    """A request: kind, name and destination."""
+    """A request: kind, name and destination, as UTF-16 code units (a str
+    whose surrogates are code points of their own)."""
+    pool = REQUEST_SURROGATES if r.randrange(8) == 0 else REQUEST_RUNES
     k = r.randrange(8)
     if k < 3:
         kind = "workflow"
@@ -48,10 +55,26 @@ def request(r: random.Random) -> tuple[str, str, str | None]:
     elif k < 7:
         kind = "wait"
     else:
-        kind = gen_string(r, REQUEST_RUNES, 4)
-    name = gen_string(r, REQUEST_RUNES, 5)
-    dest = gen_string(r, REQUEST_RUNES, 3) if r.randrange(4 if kind == "action" else 10) == 0 else None
+        kind = gen_string(r, pool, 4)
+    name = gen_string(r, pool, 5)
+    dest = gen_string(r, pool, 3) if r.randrange(4 if kind == "action" else 10) == 0 else None
     return kind, name, dest
+
+
+def units(s: str) -> list[int]:
+    b = s.encode("utf-16-be", "surrogatepass")
+    return [int.from_bytes(b[i : i + 2], "big") for i in range(0, len(b), 2)]
+
+
+def unicode(s: str) -> str | None:
+    """s as Unicode text (a high surrogate just before a low one is their
+    character), or None when a surrogate is not in a pair."""
+    t = s.encode("utf-16-be", "surrogatepass").decode("utf-16-be", "surrogatepass")
+    return None if any("\ud800" <= c <= "\udfff" for c in t) else t
+
+
+def has_surrogate(s: str | None) -> bool:
+    return s is not None and any("\ud800" <= c <= "\udfff" for c in s)
 
 
 def digest(kind: str, name: str, dest: str | None, canon: str) -> str:
@@ -260,7 +283,19 @@ def main() -> None:
         for _ in range(count):
             kind, name, dest = request(r)
             text, want = case(r)
-            cases.write(json.dumps({"kind": kind, "name": name, "destination": dest, "input": text}) + "\n")
+            line: dict = {"kind": kind, "name": name, "destination": dest, "input": text}
+            # A field with a surrogate is given as UTF-16 code units: some
+            # SDKs' JSON readers make a lone one U+FFFD, or refuse it.
+            for f in ("kind", "name", "destination"):
+                if has_surrogate(line[f]):
+                    line.setdefault("utf16", {})[f] = units(line.pop(f))
+            cases.write(json.dumps(line) + "\n")
+            text_of = [unicode(x) if x is not None else None for x in (kind, name, dest)]
+            if any(x is not None and t is None for x, t in zip((kind, name, dest), text_of)):
+                # The request is checked before the input.
+                expect.write("error request_not_unicode\n")
+                continue
+            kind, name, dest = text_of
             if want is None:
                 expect.write("?\n")
             elif want.startswith("!"):

@@ -13,23 +13,28 @@ import (
 // The kinds of inputError: the same names in every SDK
 // (sdk/testdata/digests.jsonl).
 const (
-	inputInvalidJSON      = "invalid_json"          // not JSON text (trailing data, a malformed number, a bad escape, ...)
-	inputDuplicateKey     = "duplicate_key"         // an object has a key twice (after escapes are decoded)
-	inputLoneSurrogate    = "lone_surrogate"        // a \uXXXX escape of a surrogate not in a pair
-	inputExponentTooLarge = "exponent_out_of_range" // a number c×10^e with |e| > 10^15
+	inputInvalidJSON       = "invalid_json"          // not JSON text (trailing data, a malformed number, a bad escape, ...)
+	inputDuplicateKey      = "duplicate_key"         // an object has a key twice (after escapes are decoded)
+	inputLoneSurrogate     = "lone_surrogate"        // a \uXXXX escape of a surrogate not in a pair
+	inputExponentTooLarge  = "exponent_out_of_range" // a number c×10^e with |e| > 10^15
+	inputRequestNotUnicode = "request_not_unicode"   // kind, name or destination is not Unicode text (bytes not UTF-8, a surrogate)
 )
 
 // maxInputExponent bounds e in a number's canonical form c×10^e.
 const maxInputExponent = 1_000_000_000_000_000
 
-// inputError is why an input's JSON text has no canonical form (ADR 0099,
-// decision 3): Kind is one of the names above.
+// inputError is why an input has no digest (ADR 0099, decisions 3 and 6):
+// its JSON text has no canonical form, or the request is not Unicode text.
+// Kind is one of the names above.
 type inputError struct {
 	Kind   string
 	Detail string
 }
 
 func (e *inputError) Error() string {
+	if e.Kind == inputRequestNotUnicode {
+		return "kairo: request is not Unicode text (" + e.Kind + "): " + e.Detail
+	}
 	return "kairo: input is not canonical JSON (" + e.Kind + "): " + e.Detail
 }
 
@@ -42,18 +47,46 @@ func invalidInput(kind, detail string) error { return &inputError{Kind: kind, De
 // the action's, destination its destination or nil) or "wait" (name is the
 // wait's); destination is nil but for an action with one. It is not a call's
 // id (callID), which hashes the input's float64 canonical form.
+//
+// The request is checked before the input: kind, name and destination that
+// are not Unicode text are request_not_unicode whatever the input.
 func inputDigest(kind, name string, destination *string, text []byte) (string, error) {
+	if err := checkRequest(kind, name, destination); err != nil {
+		return "", err
+	}
 	canon, err := canonicalInput(text)
 	if err != nil {
 		return "", err
 	}
-	return digestOf(kind, name, destination, canon), nil
+	return digestOf(kind, name, destination, canon)
+}
+
+// checkRequest rejects kind, name and destination that are not Unicode text:
+// bytes that are not UTF-8 (a surrogate encoded among them) have no UTF-16
+// form to write as JSON.stringify does, and would otherwise be written as
+// U+FFFD, the same as a name that has U+FFFD itself. Every SDK rejects them
+// with the same kind (a TypeScript or Python string with a surrogate not in
+// a pair; a Rust &str cannot hold one).
+func checkRequest(kind, name string, destination *string) error {
+	for _, f := range [...]struct {
+		field string
+		s     *string
+	}{{"kind", &kind}, {"name", &name}, {"destination", destination}} {
+		if f.s != nil && !utf8.ValidString(*f.s) {
+			return invalidInput(inputRequestNotUnicode, f.field+" "+strconv.Quote(*f.s)+" is not UTF-8")
+		}
+	}
+	return nil
 }
 
 // digestOf is the digest of an input already in canonical form: the array's
 // strings as JSON.stringify writes them (a NUL as \u0000), so that no two
-// requests are the same text.
-func digestOf(kind, name string, destination *string, canon string) string {
+// requests are the same text. A request that is not Unicode text is an
+// error (checkRequest).
+func digestOf(kind, name string, destination *string, canon string) (string, error) {
+	if err := checkRequest(kind, name, destination); err != nil {
+		return "", err
+	}
 	var b bytes.Buffer
 	b.WriteByte('[')
 	writeJSString(&b, kind)
@@ -69,7 +102,7 @@ func digestOf(kind, name string, destination *string, canon string) string {
 	b.WriteString(canon)
 	b.WriteByte(']')
 	h := sha256.Sum256(b.Bytes())
-	return hex.EncodeToString(h[:])
+	return hex.EncodeToString(h[:]), nil
 }
 
 // canonicalInput is JSON text in the form inputs are compared in (ADR 0099,

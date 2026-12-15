@@ -16,30 +16,69 @@ CASES = os.path.join(os.path.dirname(__file__), "..", "..", "testdata", "digests
 
 
 def error_kind(text: str | bytes) -> str:
+    return raised(lambda: canonical_input(text))
+
+
+def raised(f) -> str:
     try:
-        canonical_input(text)
+        f()
     except InputError as e:
         return e.kind
     return ""
+
+
+def request(c: dict) -> tuple[str, str, str | None]:
+    """The request of a line of sdk/testdata/digests.jsonl, or of a case of
+    scripts/qualification/sdk-digests.sh: "utf16" gives a field as UTF-16
+    code units in place of its JSON string, as the Go and Rust SDKs need it
+    for a surrogate not in a pair (a pair is its character)."""
+
+    def field(name: str) -> str | None:
+        units = c.get("utf16", {}).get(name)
+        if units is None:
+            return c.get(name)
+        return b"".join(u.to_bytes(2, "big") for u in units).decode("utf-16-be", "surrogatepass")
+
+    return field("kind"), field("name"), field("destination")
 
 
 class DigestTest(unittest.TestCase):
     def test_testdata(self) -> None:
         with open(CASES, encoding="utf-8") as f:
             cases = [json.loads(line) for line in f if line.strip()]
-        valid = rejected = 0
+        valid = rejected = requests = 0
         for c in cases:
-            with self.subTest(input=c["input"]):
+            with self.subTest(case=c):
                 if "error" in c:
                     rejected += 1
-                    self.assertEqual(error_kind(c["input"]), c["error"])
+                    if "kind" not in c:
+                        self.assertEqual(error_kind(c["input"]), c["error"])
+                    else:
+                        requests += 1
+                        self.assertEqual(raised(lambda: input_digest(*request(c), c["input"])), c["error"])
                     continue
                 valid += 1
                 self.assertEqual(canonical_input(c["input"]), c["canonical"])
-                self.assertEqual(input_digest(c["kind"], c["name"], c["destination"], c["input"]), c["digest"])
-                self.assertEqual(input_digest(c["kind"], c["name"], c["destination"], c["input"].encode()), c["digest"])
+                self.assertEqual(input_digest(*request(c), c["input"]), c["digest"])
+                self.assertEqual(input_digest(*request(c), c["input"].encode()), c["digest"])
         self.assertGreaterEqual(valid, 100)
         self.assertGreaterEqual(rejected, 50)
+        self.assertGreaterEqual(requests, 10)
+
+    def test_request_not_unicode(self) -> None:
+        """A request with a surrogate code point has no digest: it has no
+        UTF-8 form (encoding it raised UnicodeEncodeError). A name with
+        U+FFFD is a name like any other."""
+        for bad in ["\ud800", "\udc00", "a\ud800b", "\ude00\ud83d", "\ud83d\ude00", "\ud83d\ud83d\ude00"]:
+            for kind, name, dest in [(bad, "order", None), ("workflow", bad, None), ("action", "pay", bad)]:
+                with self.subTest(kind=kind, name=name, destination=dest):
+                    self.assertEqual(raised(lambda: input_digest(kind, name, dest, "1")), "request_not_unicode")
+                    self.assertEqual(raised(lambda: digest_of(kind, name, dest, "1")), "request_not_unicode")
+                    # Checked before the input.
+                    self.assertEqual(raised(lambda: input_digest(kind, name, dest, "{")), "request_not_unicode")
+                    self.assertEqual(raised(lambda: input_digest(kind, name, dest, b"\xff")), "request_not_unicode")
+        digests = {input_digest("action", n, "bank", "1") for n in ["\ufffd", "\ufffd\ufffd", "a\ufffdb", "\U0001f600"]}
+        self.assertEqual(len(digests), 4)
 
     def test_text_beyond_unicode(self) -> None:
         """A str can hold a surrogate code point; bytes can be other than
@@ -109,11 +148,11 @@ class DigestTest(unittest.TestCase):
                     continue
                 c = json.loads(line)
                 try:
-                    canon = canonical_input(c["input"])
+                    d = input_digest(*request(c), c["input"])
                 except InputError as e:
                     out.append(f"error {e.kind}\n")
                     continue
-                out.append(f"ok {digest_of(c['kind'], c['name'], c['destination'], canon)} {canon}\n")
+                out.append(f"ok {d} {canonical_input(c['input'])}\n")
         with open(os.environ["KAIRO_DIGEST_OUT"], "w", encoding="utf-8", newline="\n") as f:
             f.write("".join(out))
 

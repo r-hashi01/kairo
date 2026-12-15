@@ -21,22 +21,66 @@ function errorKind(f: () => unknown): string {
 	return '';
 }
 
+/**
+ * A line of sdk/testdata/digests.jsonl, or a case of
+ * scripts/qualification/sdk-digests.sh. utf16 gives a field of the request as
+ * UTF-16 code units in place of its JSON string, as the Go and Rust SDKs need
+ * it for a surrogate not in a pair.
+ */
+interface Case {
+	kind?: string;
+	name?: string;
+	destination?: string | null;
+	utf16?: { kind?: number[]; name?: number[]; destination?: number[] };
+	input: string;
+	canonical?: string;
+	digest?: string;
+	error?: string;
+}
+
+function request(c: Case): [string, string, string | null] {
+	const units = (u: number[] | undefined, s: string | null | undefined) => (u ? String.fromCharCode(...u) : (s ?? null));
+	return [units(c.utf16?.kind, c.kind)!, units(c.utf16?.name, c.name)!, units(c.utf16?.destination, c.destination)];
+}
+
 test('the inputs of sdk/testdata/digests.jsonl', () => {
 	let valid = 0;
 	let rejected = 0;
+	let requests = 0;
 	for (const line of readFileSync(cases, 'utf8').split('\n')) {
 		if (!line.trim()) continue;
-		const c = JSON.parse(line) as { kind?: string; name?: string; destination?: string | null; input: string; canonical?: string; digest?: string; error?: string };
+		const c = JSON.parse(line) as Case;
 		if (c.error !== undefined) {
 			rejected++;
-			assert.equal(errorKind(() => canonicalInput(c.input)), c.error, JSON.stringify(c.input));
+			if (c.kind === undefined) {
+				assert.equal(errorKind(() => canonicalInput(c.input)), c.error, JSON.stringify(c.input));
+			} else {
+				requests++;
+				assert.equal(errorKind(() => inputDigest(...request(c), c.input)), c.error, line);
+			}
 			continue;
 		}
 		valid++;
 		assert.equal(canonicalInput(c.input), c.canonical, JSON.stringify(c.input));
-		assert.equal(inputDigest(c.kind!, c.name!, c.destination!, c.input), c.digest, JSON.stringify(c.input));
+		assert.equal(inputDigest(...request(c), c.input), c.digest, line);
 	}
-	assert.ok(valid >= 100 && rejected >= 50, `${valid} valid and ${rejected} rejected cases`);
+	assert.ok(valid >= 100 && rejected >= 50 && requests >= 10, `${valid} valid and ${rejected} rejected cases (${requests} requests)`);
+});
+
+test('a request that is not Unicode text has no digest', () => {
+	// A surrogate not in a pair would be hashed as U+FFFD: the digest of a
+	// request that has U+FFFD itself.
+	for (const bad of ['\ud800', '\udc00', 'a\ud800b', '\ude00\ud83d', '\ud83d\ud83d\ude00']) {
+		for (const [kind, name, dest] of [[bad, 'order', null], ['workflow', bad, null], ['action', 'pay', bad]] as const) {
+			assert.equal(errorKind(() => inputDigest(kind, name, dest, '1')), 'request_not_unicode', JSON.stringify([kind, name, dest]));
+			assert.equal(errorKind(() => digestOf(kind, name, dest, '1')), 'request_not_unicode', JSON.stringify([kind, name, dest]));
+			// Checked before the input.
+			assert.equal(errorKind(() => inputDigest(kind, name, dest, '{')), 'request_not_unicode', JSON.stringify([kind, name, dest]));
+		}
+	}
+	const seen = new Set<string>();
+	for (const name of ['\ufffd', '\ufffd\ufffd', 'a\ufffdb', '\ud83d\ude00']) seen.add(inputDigest('action', name, 'bank', '1'));
+	assert.equal(seen.size, 4);
 });
 
 test('a surrogate of the text not in a pair', () => {
@@ -257,10 +301,10 @@ test('the driver of scripts/qualification/sdk-digests.sh', { skip: !(process.env
 	const out: string[] = [];
 	for (const line of readFileSync(process.env.KAIRO_DIGEST_CASES!, 'utf8').split('\n')) {
 		if (!line) continue;
-		const c = JSON.parse(line) as { kind: string; name: string; destination: string | null; input: string };
+		const c = JSON.parse(line) as Case;
 		try {
-			const canon = canonicalInput(c.input);
-			out.push(`ok ${digestOf(c.kind, c.name, c.destination, canon)} ${canon}\n`);
+			const d = inputDigest(...request(c), c.input);
+			out.push(`ok ${d} ${canonicalInput(c.input)}\n`);
 		} catch (e) {
 			if (!(e instanceof InputError)) throw e;
 			out.push(`error ${e.kind}\n`);

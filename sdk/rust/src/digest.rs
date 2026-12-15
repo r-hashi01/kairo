@@ -85,6 +85,12 @@ fn err<T>(kind: InputErrorKind, detail: impl Into<String>) -> Result<T, InputErr
 /// call: `name` is the action's, `destination` its destination or `None`) or
 /// `"wait"` (`name` is the wait's); `destination` is `None` but for an action
 /// with one.
+///
+/// The other SDKs reject a request that is not Unicode text
+/// (`request_not_unicode`: Go bytes that are not UTF-8, a TypeScript or
+/// Python string with a surrogate not in a pair); a `&str` is always Unicode
+/// text, so here the type rejects it before the call (`String::from_utf8`,
+/// `String::from_utf16`).
 pub fn input_digest(
     kind: &str,
     name: &str,

@@ -201,3 +201,18 @@
 {"input":"　1","error":"invalid_json"}
 {"input":"[1]]","error":"invalid_json"}
 {"input":"\"\\ud83d\\ude00","error":"invalid_json"}
+{"kind":"workflow","name":"�","destination":null,"input":"1","canonical":"1","digest":"5a8601b3f1e7520e6a144c8b7ac3d11fdb690eedd4f4cbd3fd162f3347132c44"}
+{"kind":"action","name":"a�b","destination":"�","input":"1","canonical":"1","digest":"aab50de7f9b6045256fc0dfa4bf30539846fe65171d700996baaa721fa44b02d"}
+{"kind":"wait","name":"��","destination":null,"input":"1","canonical":"1","digest":"ea3227c654750b64f64dc5c5d970834840d606143bc8787d078d5c988f047e61"}
+{"kind":"workflow","name":"😀","destination":null,"utf16":{"name":[55357,56832]},"input":"1","canonical":"1","digest":"960644413c496b0db63a9167ec294e94df12dbf2c035e05978340e249673270d"}
+{"kind":"action","name":"x","destination":"􏿿","utf16":{"destination":[56319,57343]},"input":"1","canonical":"1","digest":"1d57842a8dc83d401c1f971b995a4ddf298eaee4c6f61ee228170e830250a413"}
+{"kind":"workflow","name":"order","destination":null,"utf16":{"name":[55296]},"input":"1","error":"request_not_unicode"}
+{"kind":"workflow","name":"order","destination":null,"utf16":{"name":[56320]},"input":"1","error":"request_not_unicode"}
+{"kind":"workflow","name":"order","destination":null,"utf16":{"name":[97,55296,98]},"input":"1","error":"request_not_unicode"}
+{"kind":"workflow","name":"order","destination":null,"utf16":{"name":[56832,55357]},"input":"1","error":"request_not_unicode"}
+{"kind":"workflow","name":"order","destination":null,"utf16":{"name":[55357,55357,56832]},"input":"1","error":"request_not_unicode"}
+{"kind":"action","name":"pay","destination":"bank","utf16":{"destination":[57343]},"input":"1","error":"request_not_unicode"}
+{"kind":"action","name":"pay","destination":"bank","utf16":{"destination":[98,55296]},"input":"1","error":"request_not_unicode"}
+{"kind":"wait","name":"order","destination":null,"utf16":{"kind":[55296]},"input":"1","error":"request_not_unicode"}
+{"kind":"workflow","name":"order","destination":null,"utf16":{"name":[55296]},"input":"{","error":"request_not_unicode"}
+{"kind":"action","name":"pay","destination":"bank","utf16":{"destination":[56320]},"input":"{\"a\":1,\"a\":2}","error":"request_not_unicode"}

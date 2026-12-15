@@ -236,21 +236,24 @@ KAIRO_DIGEST_SEED=7 KAIRO_DIGEST_COUNT=20000 scripts/qualification/sdk-digests.s
     - 重複キー、対になっていないサロゲートのエスケープ、範囲外の指数：誤りの種類も決まるので、答えと照合します。
     - でたらめな編集（文字を消す・足す・置き換える、途中で切る）：JSON かどうかも決まらないので、すべての SDK の答えが同じであることだけを確かめます。
   - 依頼（kind・name・destination）も乱数で作ります。kind は `workflow`・`action`・`wait` とそれ以外の文字列、name と destination には NUL・引用符・BMP 外の文字を含めます。destination は `null` か文字列（空文字列を含む）です。
+  - 一部の依頼には、サロゲート（単独のもの、対になったもの）と U+FFFD を混ぜます。サロゲートを含む項目は、JSON の文字列の代わりに `utf16`（UTF-16 の単位の列）で渡します。Go の JSON の読み込みは単独のサロゲートを U+FFFD に変え、Rust の serde_json は読み込みを拒むためです。対になっていないサロゲートを含む依頼の答えは、入力によらず `error request_not_unicode` です。Rust の driver は、`String::from_utf16` が失敗したことをこの答えとして書きます（`&str` は、こうした値を持てないため）。
 - **件数とシード：** `KAIRO_DIGEST_COUNT`（既定 5000）と `KAIRO_DIGEST_SEED`（既定 1）で変えます。Python は `KAIRO_PYTHON`（既定 `python3`）で選びます。
 - **各 SDK の答え：** 各 SDK のテストの中にある driver（環境変数 `KAIRO_DIGEST_CASES` と `KAIRO_DIGEST_OUT` があるときだけ動く）が、1 例 1 行で書きます。答えは `ok <ダイジェスト> <正規形>` か `error <誤りの種類>` です。名前を挙げた SDK の driver が動かなかったとき、答えの行数が例の数と違うときは失敗します。
 - **SDK の足し方：** `run_<sdk>` の関数と、`sdks` の名前を 1 つずつ足します。
 
 ### 正解データ（`sdk/testdata/digests.jsonl`）
 
-各 SDK の単体テストは、言語共通の正解データ `sdk/testdata/digests.jsonl` の全行を読み、正規形・ダイジェスト・誤りの種類を照合します。行の形は次の 2 つです。
+各 SDK の単体テストは、言語共通の正解データ `sdk/testdata/digests.jsonl` の全行を読み、正規形・ダイジェスト・誤りの種類を照合します。行の形は次の 3 つです。
 
 ```json
 {"kind":"workflow","name":"order","destination":null,"input":"{\"b\":1,\"a\":2}","canonical":"{\"a\":2,\"b\":1}","digest":"…"}
 {"input":"{\"a\":1,\"a\":2}","error":"duplicate_key"}
+{"kind":"workflow","name":"order","destination":null,"utf16":{"name":[55296]},"input":"1","error":"request_not_unicode"}
 ```
 
 - `input` は、JSON のテキストを文字列として持ちます。
-- 誤りの種類は `invalid_json`・`duplicate_key`・`lone_surrogate`・`exponent_out_of_range` の 4 つで、すべての SDK で同じ名前です。
+- 依頼の項目は、`utf16` に UTF-16 の単位の列で書くこともできます（例：`"utf16":{"name":[55296]}`）。対になっていないサロゲートは、この形でしか書けません。
+- 入力の誤りの種類は `invalid_json`・`duplicate_key`・`lone_surrogate`・`exponent_out_of_range` の 4 つです。依頼（kind・name・destination）が Unicode のテキストでなければ、`request_not_unicode` です。どれも、すべての SDK で同じ名前です。kind のない行は入力だけを検査し、kind のある行は依頼も含めて検査します。依頼は入力より先に検査します。
 - ダイジェストは、JSON の配列のテキスト `[<kind>,<name>,<destination>,<正規形>]` の SHA-256 で、小文字 16 進の 64 文字です。
   - kind・name・destination は、`JSON.stringify` と同じ書き方の文字列にします。destination は、宛先がなければ `null` です。
   - 区切りの空白は入れません。

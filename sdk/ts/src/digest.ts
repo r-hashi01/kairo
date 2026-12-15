@@ -9,13 +9,18 @@ export type InputErrorKind =
 	/** A surrogate not in a pair: a \uXXXX escape, or a code unit of the text. */
 	| 'lone_surrogate'
 	/** A number c×10^e with |e| > 10^15. */
-	| 'exponent_out_of_range';
+	| 'exponent_out_of_range'
+	/** kind, name or destination is not Unicode text (a surrogate not in a pair). */
+	| 'request_not_unicode';
 
-/** Why an input's JSON text has no canonical form (ADR 0099, decision 3). */
+/**
+ * Why an input has no digest (ADR 0099, decisions 3 and 6): its JSON text has
+ * no canonical form, or the request is not Unicode text.
+ */
 export class InputError extends Error {
 	readonly kind: InputErrorKind;
 	constructor(kind: InputErrorKind, detail: string) {
-		super(`kairo: input is not canonical JSON (${kind}): ${detail}`);
+		super(kind === 'request_not_unicode' ? `kairo: request is not Unicode text (${kind}): ${detail}` : `kairo: input is not canonical JSON (${kind}): ${detail}`);
 		this.name = 'InputError';
 		this.kind = kind;
 	}
@@ -32,17 +37,37 @@ const MAX_EXPONENT = 1e15;
  * destination its destination or null) or "wait" (name is the wait's);
  * destination is null but for an action with one. It is not a call's id,
  * which hashes the input as JSON.parse has it.
+ *
+ * The request is checked before the input: kind, name and destination that
+ * are not Unicode text are request_not_unicode whatever the input.
  */
 export function inputDigest(kind: string, name: string, destination: string | null, text: string): string {
+	checkRequest(kind, name, destination);
 	return digestOf(kind, name, destination, canonicalInput(text));
+}
+
+/** A surrogate not in a pair: with the u flag, a pair is one character. */
+const LONE_SURROGATE = /\p{Surrogate}/u;
+
+/**
+ * Rejects kind, name and destination that are not Unicode text: a surrogate
+ * not in a pair has no UTF-8 form, and the hash would write it as U+FFFD, the
+ * same as a name that has U+FFFD itself. Every SDK rejects them with the same
+ * kind (Go: bytes that are not UTF-8; a Rust &str cannot hold one).
+ */
+function checkRequest(kind: string, name: string, destination: string | null): void {
+	for (const [field, s] of [['kind', kind], ['name', name], ['destination', destination]] as const) {
+		if (s !== null && LONE_SURROGATE.test(s)) throw new InputError('request_not_unicode', `${field} ${JSON.stringify(s)} has a surrogate not in a pair`);
+	}
 }
 
 /**
  * The digest of an input already in canonical form: the array's strings as
  * JSON.stringify writes them (a NUL as \u0000), so that no two requests are
- * the same text.
+ * the same text. A request that is not Unicode text is an InputError.
  */
 export function digestOf(kind: string, name: string, destination: string | null, canon: string): string {
+	checkRequest(kind, name, destination);
 	const request = '[' + JSON.stringify(kind) + ',' + JSON.stringify(name) + ',' + (destination === null ? 'null' : JSON.stringify(destination)) + ',' + canon + ']';
 	return createHash('sha256').update(request, 'utf8').digest('hex');
 }

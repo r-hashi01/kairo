@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // The digests every SDK makes of the inputs in sdk/testdata/digests.jsonl
@@ -24,38 +26,95 @@ func TestInputDigestsMatchTestdata(t *testing.T) {
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
-	valid, rejected := 0, 0
+	valid, rejected, requests := 0, 0, 0
 	for sc.Scan() {
-		var c struct {
-			Kind, Name, Input, Canonical, Digest, Error string
-			Destination                                 *string
-		}
+		var c digestCase
 		if err := json.Unmarshal(sc.Bytes(), &c); err != nil {
 			t.Fatal(err)
 		}
-		canon, err := canonicalInput([]byte(c.Input))
 		if c.Error != "" {
 			rejected++
+			var err error
+			if c.Kind == nil {
+				_, err = canonicalInput([]byte(c.Input))
+			} else {
+				requests++
+				kind, name, dest := c.request()
+				_, err = inputDigest(kind, name, dest, []byte(c.Input))
+			}
 			if got := inputErrorKind(err); got != c.Error {
-				t.Errorf("canonicalInput(%q) = %q, %v; want error %s", c.Input, canon, err, c.Error)
+				t.Errorf("%s: %v; want error %s", sc.Bytes(), err, c.Error)
 			}
 			continue
 		}
 		valid++
+		canon, err := canonicalInput([]byte(c.Input))
 		if err != nil || canon != c.Canonical {
 			t.Errorf("canonicalInput(%q) = %q, %v; want %q", c.Input, canon, err, c.Canonical)
 			continue
 		}
-		if d, err := inputDigest(c.Kind, c.Name, c.Destination, []byte(c.Input)); err != nil || d != c.Digest {
-			t.Errorf("inputDigest(%q, %q, %v, %q) = %s, %v; want %s", c.Kind, c.Name, c.Destination, c.Input, d, err, c.Digest)
+		kind, name, dest := c.request()
+		if d, err := inputDigest(kind, name, dest, []byte(c.Input)); err != nil || d != c.Digest {
+			t.Errorf("inputDigest(%q, %q, %v, %q) = %s, %v; want %s", kind, name, dest, c.Input, d, err, c.Digest)
 		}
 	}
 	if err := sc.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if valid < 100 || rejected < 50 {
-		t.Fatalf("%d valid and %d rejected cases", valid, rejected)
+	if valid < 100 || rejected < 50 || requests < 10 {
+		t.Fatalf("%d valid and %d rejected cases (%d requests)", valid, rejected, requests)
 	}
+}
+
+// digestCase is a line of sdk/testdata/digests.jsonl, or a case of
+// scripts/qualification/sdk-digests.sh. UTF16 gives a field of the request
+// as UTF-16 code units in place of its JSON string: a surrogate not in a
+// pair, which encoding/json would read as U+FFFD.
+type digestCase struct {
+	Kind                                  *string
+	Name, Input, Canonical, Digest, Error string
+	Destination                           *string
+	UTF16                                 map[string][]uint16 `json:"utf16"`
+}
+
+func (c *digestCase) request() (kind, name string, dest *string) {
+	if c.Kind != nil {
+		kind = *c.Kind
+	}
+	name, dest = c.Name, c.Destination
+	for f, units := range c.UTF16 {
+		s := wtf8(units)
+		switch f {
+		case "kind":
+			kind = s
+		case "name":
+			name = s
+		case "destination":
+			dest = &s
+		}
+	}
+	return kind, name, dest
+}
+
+// wtf8 is UTF-16 code units as Go string bytes: a pair as its character's
+// UTF-8, a surrogate not in a pair as the three bytes UTF-8 would have for
+// it (which are not UTF-8: utf8.ValidString rejects them).
+func wtf8(units []uint16) string {
+	var b []byte
+	for i := 0; i < len(units); i++ {
+		u := rune(units[i])
+		if utf16.IsSurrogate(u) && u < 0xdc00 && i+1 < len(units) && units[i+1] >= 0xdc00 && units[i+1] < 0xe000 {
+			b = utf8.AppendRune(b, utf16.DecodeRune(u, rune(units[i+1])))
+			i++
+			continue
+		}
+		if utf16.IsSurrogate(u) {
+			b = append(b, byte(0xe0|u>>12), byte(0x80|(u>>6)&0x3f), byte(0x80|u&0x3f))
+			continue
+		}
+		b = utf8.AppendRune(b, u)
+	}
+	return string(b)
 }
 
 func inputErrorKind(err error) string {
@@ -75,6 +134,41 @@ func TestCanonicalInputRejectsInvalidUTF8(t *testing.T) {
 		if _, err := canonicalInput([]byte(in)); inputErrorKind(err) != inputInvalidJSON {
 			t.Errorf("canonicalInput(%q): %v", in, err)
 		}
+	}
+}
+
+// A request that is not Unicode text has no digest: bytes that are not
+// UTF-8 would otherwise be written as U+FFFD, the digest of a request that
+// has U+FFFD itself. A name with U+FFFD is a name like any other.
+func TestInputDigestRejectsRequestsNotUTF8(t *testing.T) {
+	bank := "bank"
+	for _, bad := range []string{"\xff", "\xfe", "a\xffb", "\xed\xa0\x80", "\xc3", "\xf4\x90\x80\x80", "\xc0\xaf"} {
+		for _, q := range []struct {
+			kind, name string
+			dest       *string
+		}{{bad, "order", nil}, {"workflow", bad, nil}, {"action", "pay", &bad}} {
+			if d, err := inputDigest(q.kind, q.name, q.dest, []byte("1")); inputErrorKind(err) != inputRequestNotUnicode {
+				t.Errorf("inputDigest(%q, %q, %v) = %s, %v; want %s", q.kind, q.name, q.dest, d, err, inputRequestNotUnicode)
+			}
+			if d, err := digestOf(q.kind, q.name, q.dest, "1"); inputErrorKind(err) != inputRequestNotUnicode {
+				t.Errorf("digestOf(%q, %q, %v) = %s, %v; want %s", q.kind, q.name, q.dest, d, err, inputRequestNotUnicode)
+			}
+			// Checked before the input.
+			if _, err := inputDigest(q.kind, q.name, q.dest, []byte("{")); inputErrorKind(err) != inputRequestNotUnicode {
+				t.Errorf("inputDigest(%q, %q, %v, \"{\"): %v", q.kind, q.name, q.dest, err)
+			}
+		}
+	}
+	seen := map[string]string{}
+	for _, name := range []string{"\ufffd", "\ufffd\ufffd", "a\ufffdb", "\U0001f600"} {
+		d, err := inputDigest("action", name, &bank, []byte("1"))
+		if err != nil {
+			t.Fatalf("%q: %v", name, err)
+		}
+		if p, ok := seen[d]; ok {
+			t.Fatalf("%q and %q: the same digest", p, name)
+		}
+		seen[d] = name
 	}
 }
 
@@ -151,7 +245,10 @@ func TestInputDigestRequests(t *testing.T) {
 			d := genString(r, pool, 2)
 			q.dest = &d
 		}
-		d := digestOf(q.kind, q.name, q.dest, "1")
+		d, err := digestOf(q.kind, q.name, q.dest, "1")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if p, ok := seen[d]; ok && (p.kind != q.kind || p.name != q.name || (p.dest == nil) != (q.dest == nil) || p.dest != nil && *p.dest != *q.dest) {
 			t.Fatalf("%+v and %+v: the same digest", p, q)
 		}
@@ -175,19 +272,21 @@ func TestInputDigestDriver(t *testing.T) {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(nil, 64<<20)
 	for sc.Scan() {
-		var c struct {
-			Kind, Name, Input string
-			Destination       *string
-		}
+		var c digestCase
 		if err := json.Unmarshal(sc.Bytes(), &c); err != nil {
 			t.Fatal(err)
 		}
-		canon, err := canonicalInput([]byte(c.Input))
+		kind, name, dest := c.request()
+		d, err := inputDigest(kind, name, dest, []byte(c.Input))
 		if err != nil {
 			fmt.Fprintf(&w, "error %s\n", inputErrorKind(err))
 			continue
 		}
-		fmt.Fprintf(&w, "ok %s %s\n", digestOf(c.Kind, c.Name, c.Destination, canon), canon)
+		canon, err := canonicalInput([]byte(c.Input))
+		if err != nil {
+			t.Fatalf("%s: a digest without a canonical form: %v", sc.Bytes(), err)
+		}
+		fmt.Fprintf(&w, "ok %s %s\n", d, canon)
 	}
 	if err := sc.Err(); err != nil {
 		t.Fatal(err)

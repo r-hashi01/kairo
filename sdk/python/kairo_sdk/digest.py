@@ -13,17 +13,21 @@ INVALID_JSON = "invalid_json"  # not JSON text (trailing data, a malformed numbe
 DUPLICATE_KEY = "duplicate_key"  # an object has a key twice (after escapes are decoded)
 LONE_SURROGATE = "lone_surrogate"  # a surrogate not in a pair: a \uXXXX escape, or a code point of the text
 EXPONENT_OUT_OF_RANGE = "exponent_out_of_range"  # a number c×10^e with |e| > 10^15
+REQUEST_NOT_UNICODE = "request_not_unicode"  # kind, name or destination is not Unicode text (a surrogate code point)
 
 #: Bounds e in a number's canonical form c×10^e.
 MAX_EXPONENT = 10**15
 
 
 class InputError(ValueError):
-    """Why an input's JSON text has no canonical form: kind is one of the
-    names above."""
+    """Why an input has no digest: its JSON text has no canonical form, or
+    the request is not Unicode text. kind is one of the names above."""
 
     def __init__(self, kind: str, detail: str) -> None:
-        super().__init__(f"kairo: input is not canonical JSON ({kind}): {detail}")
+        if kind == REQUEST_NOT_UNICODE:
+            super().__init__(f"kairo: request is not Unicode text ({kind}): {detail}")
+        else:
+            super().__init__(f"kairo: input is not canonical JSON ({kind}): {detail}")
         self.kind = kind
 
 
@@ -33,14 +37,33 @@ def input_digest(kind: str, name: str, destination: str | None, text: str | byte
     at the top or a child: name is the workflow's), "action" (a call: name
     is the action's, destination its destination or None) or "wait" (name
     is the wait's); destination is None but for an action with one. It is
-    not a call's id, which hashes the input as JavaScript numbers have it."""
+    not a call's id, which hashes the input as JavaScript numbers have it.
+
+    The request is checked before the input: kind, name and destination
+    that are not Unicode text are request_not_unicode whatever the input."""
+    _check_request(kind, name, destination)
     return digest_of(kind, name, destination, canonical_input(text))
+
+
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _check_request(kind: str, name: str, destination: str | None) -> None:
+    """Rejects kind, name and destination that are not Unicode text: a str
+    can hold a surrogate code point (two of them are not a pair), which has
+    no UTF-8 form. Every SDK rejects them with the same kind (Go: bytes that
+    are not UTF-8; a Rust &str cannot hold one)."""
+    for field, s in (("kind", kind), ("name", name), ("destination", destination)):
+        if s is not None and _SURROGATE.search(s):
+            raise InputError(REQUEST_NOT_UNICODE, f"{field} {s!r} has a surrogate code point")
 
 
 def digest_of(kind: str, name: str, destination: str | None, canon: str) -> str:
     """The digest of an input already in canonical form: the array's
     strings as JSON.stringify writes them (a NUL as \\u0000), so that no two
-    requests are the same text."""
+    requests are the same text. A request that is not Unicode text is an
+    InputError."""
+    _check_request(kind, name, destination)
     dest = "null" if destination is None else _js_string(destination)
     request = "[" + _js_string(kind) + "," + _js_string(name) + "," + dest + "," + canon + "]"
     return hashlib.sha256(request.encode()).hexdigest()
