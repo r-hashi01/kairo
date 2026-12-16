@@ -17,6 +17,14 @@ pub fn canonical<T: Serialize + ?Sized>(v: &T) -> Result<String, serde_json::Err
     Ok(canonical_value(&value))
 }
 
+/// The canonical JSON of the value JSON text `raw` is: of the text a call's
+/// input was made once into, so that its id is of the text its row keeps and
+/// its handler gets (ADR 0099).
+pub(crate) fn canonical_text(raw: &str) -> Result<String, serde_json::Error> {
+    let value: Value = serde_json::from_str(raw)?;
+    Ok(canonical_value(&value))
+}
+
 /// The canonical JSON of a JSON value.
 pub fn canonical_value(v: &Value) -> String {
     let mut out = String::new();

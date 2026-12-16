@@ -199,6 +199,30 @@ go test -race -tags qualification ./sdk/go -run '^TestSDKGenerationQualification
 - シード 1000 列も、TypeScript（4354 手）と Python（4455 手）の両方で、SQLite で通りました。
 - 行を消す故障では、Go と違い、シード 30 列は落ちませんでした。シードの乱数が言語ごとに違うためです。この故障は、old204 の軌跡が検出します。
 
+### Rust での再生（ADR 0098 の決定項 7 の 4）
+
+Rust の SDK（`sdk/rust/tests/models.rs`）は、世代と復旧の 2 つのモデルを再生します。軌跡は 7 本（世代 4、復旧 3）で、両方のモデルの固定シードも流します。実行の同一性のモデル（ADR 0099）の再生は、下の「範囲」にあります。
+
+- **流す条件：** `KAIRO_QUALIFICATION=1` のときだけ流れます。
+- **世界：** 世代のモデルは Go の `TestSDKGenerationQualificationModel` と、復旧のモデルは `TestSDKRecoveryQualificationModel` と同じです。
+- **待ち方：** 1 本の軌跡、1 列のシードごとに、時刻を止めた tokio の runtime を作ります。Go の synctest の bubble に当たるものです。
+- **Go との違い：**
+  - held のバックオフと elapse は、1 分と 2 分です（Go は 1ms と 10ms）。待ち方が時計を 1ms 進めるためです。
+  - 外に出ている試行の番号は、記録したイベントをコアに当て直して求めます。`kairo.wasm` に状態を読む関数がないためです。
+
+旧い規則を 1 つずつ戻すと、Go と同じ軌跡が同じ手で落ちます。
+
+| 戻したもの | 落ちる軌跡 |
+|---|---|
+| 世代の比較を外す | old204 が 4 手目 `late-outcome` で失敗。世代のシードも失敗 |
+| 到達の印を子の ID だけで持つ | oldreach が 5 手目 `sweep` で失敗 |
+| 駆動の作成で既存の世代を渡さない | oldmake が 4 手目 `resume-drive` で失敗。世代のシードも失敗 |
+| 故障の注入：遅れた結果が今の実行の行を消す | old204 が 4 手目 `late-outcome` で、行が消えたとして失敗。世代のシードも失敗 |
+| #192 の旧規則（どの結果でも借用を終わらせる） | old192 が 11 手目 `sweep-apply` で `LeaseOfAttemptOut` |
+| #193 の旧規則（待ちモードで直接の親を単独で再駆動） | old193 が 4 手目 `sweep-apply` で `ResumeOnlyFromRoot`。old192・正の軌跡・復旧のシードも失敗 |
+
+- **シード 1000 列：** 世代のモデルが 4491 手、復旧のモデルが 5501 手で通りました。
+- **復旧のモデル：** 独立した実装（Rust）で、#192 と #193 の反例をはじめて再生しました。Go と同じ結果になりました。
 
 ## 実行の同一性のドメインモデル（ADR 0097・0099）
 
@@ -290,9 +314,10 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、21 本の軌跡を sdk
 
 ### 範囲
 
-- 再生は、Go・TypeScript・Python の SDK（埋め込み）がつないでいます（`sdk/go/identity_model_test.go`、`sdk/ts/src/identity-model.test.ts`、`sdk/python/tests/test_identity_model.py`）。
+- 再生は、Go・TypeScript・Python・Rust の SDK（埋め込み）がつないでいます（`sdk/go/identity_model_test.go`、`sdk/ts/src/identity-model.test.ts`、`sdk/python/tests/test_identity_model.py`、`sdk/rust/tests/models/identity.rs`）。
   - TypeScript の数は 9007199254740993（big2）を持てません。投入は入力を `JSON.rawJSON` で正確なテキストとして渡し、W の関数は、駆動する実行の行から入力のテキストを読み、与えられた値がその数であることを確かめてから、そのテキストで P を呼びます（Go の `json.Number` と同じく、数を失わない関数）。再生は SQLite（メモリ）で、2 つのプロセスが 1 つの接続を共有します。
   - Python には synctest がありません。「すべての処理が待ちに入った」ことは、イベントループに実行を待つ処理が数ターン続けてなく、近いうちに期限の来るタイマーもなく、手順のスレッドがゲートで止まったハンドラーのものだけであることで確かめます。その時点で結果が返っていなければ、時刻の上限によらずに失敗にします。保存先は SQLite のファイルです（Go はメモリの保存先だけで再生します）。
+  - Rust は Go と同じ写し方で、21 本と固定シードを再生します。
 - 埋め込み SDK は、終わった呼び出しの入力を木を消すまで持ち、投入と照合は 1 つのトランザクションです。そのため、`NoKeepDigest`・`NoSameGen`・`NoSameGenAlways`（2 本）と、旧い形式の記録の 2 本（`NoLegacyException`・`CompletesLegacy`）は、kairod に接続する形の軌跡です。
   - 世代の入れ替わりのすべてが kairod に固有なのではありません。照合（合流）と結果の返却の間の入れ替わり（`NoCheckReturnGen` の 2 本）は、埋め込み SDK でも起きます。投入と照合が 1 つのトランザクションでも、結果の取得と返却はその後に行うためです。埋め込み SDK の再生でも、この 2 本の契約を検証します。
   - Go・TypeScript・Python の再生では、これらも埋め込みでの写し（再起動で入力を失わない、投入と照合を `submit` で 1 度に行う、旧い形式の記録は入力を持つ）で流し、4 つの不変条件が成り立つことを確かめます。破られる契約（終了マーカーだけが残る記録、送信と読み出しの間の世代の確認）の検証は、kairod に接続する形（段階 4）で行います。
@@ -392,7 +417,7 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、21 本の軌跡を sdk
 | F6 | 未確定のトランザクションで到達を公開する | **期待：** 作成のトランザクションが確定する前（別の処理が同じ ID の行を先に作り、作成側が巻き戻る前）に、`mayAdvance` 相当は false。作成側は、その後の照合で不一致になる。到達の印は、コミットが成功した後、手順を実行に移す前に立つ | `TestReachIsPublishedAfterCommit` | a reach is published after the commit | `test_reach_is_published_after_commit` | `reach_is_published_after_commit`（#220、保留中） |
 | F7 | 違う親での拒否が旧形式の子を変える | 世代のない子 c が親 p に属するとき、同じ依頼で Parent(q) を付けた再投入、および親が終わった場合を拒み、子に世代を与えない | `TestRefusalsOfAnOldChildChangeNothing`、storetest `TestSQLiteRefusalsOfAnOldChildChangeNothing` | a refusal of an old child（another parent・its parent finished） | `test_refusals_of_an_old_child_change_nothing` | `refusals_of_an_old_child_change_nothing`（別の親・親が終わった）（#220、保留中） |
 | F8 | 読み取り専用の評価が違う世代の記録を組み合わせる | 根を読んだ後に実行が消され、同じ ID・同じ入力で作り直されても、作り直した側の結果を使わない | `TestReplayIsOfTheRunItRead` | Replay is of the run it read | `test_replay_is_of_the_run_it_read` | `replay_is_of_the_run_it_read`（#220、保留中） |
-| F9 | 読み取り専用の評価の診断が、並列の読み出しの答えの順で欠ける | 並列に呼んだ 2 つの呼び出しのうち、記録のある方の読み出しを、評価が記録のない方で止まるまで止めておく。結果には両方の呼び出しが載る（ID か入力ごとに比べ、ソートしない） | `TestReplayGivesTheCallsOfABranchAnsweredLate`、`TestReplayGivesTheCallsOfABranchThatStartedLate`・`TestReplayGivesTheCallsOfEveryBranchOfAWideParallel`（`Parallel` の枝が遅れて始まる場合） | Replay gives the calls reached in parallel（評価の後も続く枝が、作用を起こさず、何も書かないことを含む） | `test_replay_gives_the_calls_reached_in_parallel` | 未（#220、保留中） |
+| F9 | 読み取り専用の評価の診断が、並列の読み出しの答えの順で欠ける | 並列に呼んだ 2 つの呼び出しのうち、記録のある方の読み出しを、評価が記録のない方で止まるまで止めておく。結果には両方の呼び出しが載る（ID か入力ごとに比べ、ソートしない） | `TestReplayGivesTheCallsOfABranchAnsweredLate`、`TestReplayGivesTheCallsOfABranchThatStartedLate`・`TestReplayGivesTheCallsOfEveryBranchOfAWideParallel`（`Parallel` の枝が遅れて始まる場合） | Replay gives the calls reached in parallel（評価の後も続く枝が、作用を起こさず、何も書かないことを含む） | `test_replay_gives_the_calls_reached_in_parallel` | `replay_gives_the_calls_of_a_branch_that_started_late`・`replay_gives_the_calls_of_every_branch_of_a_wide_parallel`（`parallel` の枝が遅れて始まる場合） |
 
 ### kairod に接続した形の、止まった駆動の返し方（ADR 0101 の追記）
 
@@ -457,7 +482,8 @@ KAIRO_SDK_PG_DSN=... KAIRO_SDK_PG_MODULE=... KAIRO_PYTHON=... scripts/qualificat
   - Go は、復旧・世代・実行の同一性の 3 つのモデルを受け持ちます。
   - TypeScript は、世代と実行の同一性のモデルを受け持ちます。実行の同一性の再生は SQLite だけで、`KAIRO_SDK_PG_DSN` を付けても PostgreSQL での再生は求めません（`models_ts_pg`）。
   - Python は、世代と実行の同一性の 2 つのモデルを受け持ちます。
-- **SDK の足し方：** `run_<sdk>` の関数と、受け持つモデルの一覧を 1 つずつ足すだけです（ADR 0098 の Rust の SDK も、この形で足します）。
+  - Rust は、復旧・世代・実行の同一性の 3 つのモデルを受け持ちます。
+- **SDK の足し方：** `run_<sdk>` の関数と、受け持つモデルの一覧を 1 つずつ足すだけです。Rust の SDK（ADR 0098）は、この形で足しました（`run_rust`。復旧・世代・実行の同一性の 3 つのモデルを受け持ちます）。
 - **軌跡の置き場所：** 軌跡は言語に依らないので、`sdk/testdata/models/` に置きます。呼び出しの ID の正解（`sdk/testdata/callids.jsonl`）と同じ扱いです。
 
 ## 入力の照合用ダイジェストを 4 つの SDK でそろえる（`sdk-digests.sh`、ADR 0099）

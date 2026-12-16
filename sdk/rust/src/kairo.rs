@@ -4,15 +4,19 @@
 //! `kairo.wait/<signal>`) and contracts, so processes of any SDK may share
 //! one database.
 
+use crate::callrule;
 use crate::canonical::call_id;
-use crate::context::Context;
+use crate::context::{Context, Values};
 use crate::core::Event;
 use crate::corethread::{CoreThread, Source};
-use crate::error::{Error, Internal, StepError, WorkflowError};
+use crate::error::{Error, Internal, ResultLostError, StepError, WorkflowError};
+use crate::identity::{call_request, new_request, REQUEST_WORKFLOW};
 use crate::random::{RandomFn, RandomSource, GENERATED_ID_ATTEMPTS};
-use crate::runtime::{info, or_any, raw, RtState, RunInfo, RunSpec, StepResult, Task, ANY_RUN};
+use crate::runtime::{
+    info, or_any, raw, ReachGuard, ReachMark, RtState, RunInfo, RunSpec, StepResult, Task, ANY_RUN,
+};
 use crate::store::{LeaseRow, RetryStore, Store};
-use crate::sync::{Busy, BusyGuard, CancelToken};
+use crate::sync::{Active, Busy, BusyGuard, CancelToken};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -281,6 +285,8 @@ pub(crate) struct Inner {
     pub(crate) manual_timers: bool,
     rt: Mutex<RtState>,
     pub(crate) busy: Busy,
+    /// The runtime's work in progress (the models' replays wait on it).
+    pub(crate) active: Active,
     pub(crate) last_sweep: AtomicI64,
     /// A run that settles leases its parent workflow to this process, to be
     /// driven on (suspend mode).
@@ -322,12 +328,14 @@ pub(crate) fn json_obj(mut pairs: Vec<(&str, String)>) -> String {
     s
 }
 
-/// A workflow run's input: the workflow, its version (when it has one) and
-/// the input it was given.
+/// A workflow run's input, its start record: the workflow, its version
+/// (when it has one), the input it was given, and the call-id rule it
+/// starts with (ADR 0101), whatever makes it.
 fn workflow_input(name: &str, version: &str, input: &str, external_parent: bool) -> String {
     let mut pairs = vec![
         ("workflow", serde_json::to_string(name).expect("a string")),
         ("input", input.to_string()),
+        (callrule::KEY, callrule::VERSION.to_string()),
     ];
     if !version.is_empty() {
         pairs.push(("version", serde_json::to_string(version).expect("a string")));
@@ -435,6 +443,22 @@ pub(crate) fn done(id: &str, ri: &RunInfo) -> Result<String, Error> {
     }
     Ok(p.value
         .map_or_else(|| "null".to_string(), |v| v.get().to_string()))
+}
+
+/// err, unless it says that the run a request made or was checked with (the
+/// run `run` went on with) is no longer the run of its id: it finished, and
+/// its tree was removed. Its result is then lost: no other run's is returned
+/// for it (ADR 0099).
+pub(crate) fn lost_run(id: &str, err: Error) -> Error {
+    if err.is_stale_run() {
+        return Error::ResultLost(ResultLostError {
+            workflow: id.to_string(),
+            call: None,
+            reason: "the run finished and was removed (another run of its id may be there now)"
+                .into(),
+        });
+    }
+    err
 }
 
 /// What a finished call returns.
@@ -568,6 +592,7 @@ impl Kairo {
             manual_timers: opts.manual_timers,
             rt: Mutex::new(RtState::default()),
             busy: Busy::default(),
+            active: Active::default(),
             last_sweep: AtomicI64::new(0),
             lease_parents: AtomicBool::new(false),
             settle_hook: AtomicBool::new(false),
@@ -714,7 +739,7 @@ impl Kairo {
         // not one for each run.
         inner.bg_tasks.add();
         let me = inner.clone();
-        tokio::spawn(async move {
+        inner.active.spawn(async move {
             let _g = BusyGuard(&me.bg_tasks);
             let every = Duration::from_millis(me.lease_ms.max(1) as u64);
             let mut t = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
@@ -770,6 +795,7 @@ impl Kairo {
                 (r, _) => r,
             }
         } else {
+            let gen = s.gen.clone();
             inner.drive_background(
                 s.id.clone(),
                 s.gen,
@@ -778,8 +804,9 @@ impl Kairo {
                 s.parent,
                 s.token,
             );
-            inner.await_raw(&s.id).await
-        }?;
+            inner.run_result(&s.id, &gen).await
+        }
+        .map_err(|e| lost_run(&s.id, e))?;
         decode(Some(&res))
     }
 
@@ -1160,7 +1187,10 @@ impl Inner {
     }
 
     /// Makes workflow name's run (or finds it). A new one is leased to this
-    /// process to drive in the same transaction: token (0: it existed).
+    /// process to drive in the same transaction: token (0: it existed). One
+    /// found is checked with this request first, in the transaction that
+    /// finds it (ADR 0099): refused, nothing of it changes. A run is driven
+    /// with its own input, not raw (run_as reads it from its row).
     async fn start_run<I: Serialize + ?Sized>(
         self: &Arc<Self>,
         name: &str,
@@ -1171,15 +1201,28 @@ impl Inner {
         let version = self
             .current_version(name)
             .ok_or_else(|| Error::Other(format!("kairo: no workflow {name}")))?;
-        let raw = serde_json::to_string(input)?;
+        let raw = crate::json::to_text(input)?;
+        // The request a run of the id was started for is checked with this
+        // one (ADR 0099): with the JSON text the run's input keeps, not the
+        // call ids' rounded form. An input with no canonical form is not
+        // submitted.
+        let q = Arc::new(new_request(REQUEST_WORKFLOW, name, None, &raw)?);
         let meta = o.meta.as_ref().map(serde_json::to_string).transpose()?;
         self.plan_workflow()?;
         let o_parent = o.parent.clone().unwrap_or_default();
         let workflow_in = workflow_input(name, &version, &raw, !o_parent.is_empty());
         let mut parent_gen = String::new();
+        let mut need_parent_gen = false;
         if !o_parent.is_empty() {
-            // Made under the parent run of now (ADR 0097).
-            parent_gen = self.current_gen(&o_parent).await?;
+            // Made under the parent run of now (ADR 0097): its generation
+            // also goes on the drive lease the parent gets when this one
+            // settles. Read only: a parent made before generations is given
+            // one only if a run is to be made under it, not for a request a
+            // run there now refuses (ADR 0099).
+            if let Some(row) = self.store.get(&o_parent).await? {
+                need_parent_gen = row.generation.is_empty();
+                parent_gen = row.generation;
+            }
         }
         let attempts = if generated { GENERATED_ID_ATTEMPTS } else { 1 };
         let mut id = o.id.clone().unwrap_or_default();
@@ -1188,7 +1231,9 @@ impl Inner {
                 id = self.random.id()?;
             }
             let mut token = self.random.token()?;
-            let spec = RunSpec {
+            // A generated id found taken is another's: tried again, not
+            // checked.
+            let mut spec = RunSpec {
                 vars: Some(format!("{{\"started_at\":{}}}", self.now())),
                 parent: o_parent.clone(),
                 guard_parent: !o_parent.is_empty(),
@@ -1196,12 +1241,29 @@ impl Inner {
                 workflow: name.to_string(),
                 meta: meta.clone(),
                 drive: token,
+                request: Some(q.clone()),
+                check: !generated,
+                need_parent_gen,
+                submitted: true,
                 ..Default::default()
             };
-            let (existing, mut gen) = match self
-                .run(PLAN_WORKFLOW, workflow_in.clone(), &id, spec)
-                .await
-            {
+            let mut res = self
+                .run(PLAN_WORKFLOW, workflow_in.clone(), &id, spec.clone())
+                .await;
+            if matches!(&res, Err(e) if e.is_parent_gen_needed()) {
+                // No run of the id: the parent is given its generation, and
+                // the run made under it.
+                res = match self.ensure_generation(&o_parent).await {
+                    Ok(g) => {
+                        spec.parent_gen = g;
+                        spec.need_parent_gen = false;
+                        self.run(PLAN_WORKFLOW, workflow_in.clone(), &id, spec)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
+            }
+            let (existing, gen) = match res {
                 Err(e) if e.is_stale_run() && !o_parent.is_empty() => {
                     // The parent's id was used again meanwhile.
                     return Err(Error::ParentUnavailable(format!(
@@ -1216,7 +1278,16 @@ impl Inner {
             let mut parent = o_parent.clone();
             if existing {
                 token = 0;
-                let ri = self.get_info(&id).await?;
+                let ri = self
+                    .get_gen(&id, &gen)
+                    .await
+                    .map_err(|e| lost_run(&id, e))?;
+                if !ri.finished() {
+                    // Not driven here, by the rule it started with (ADR
+                    // 0101): told now, not left to a drive that cannot be.
+                    // Nothing of it was written.
+                    callrule::check(&id, ri.input.as_deref())?;
+                }
                 parent = ri.parent.clone();
                 if !o_parent.is_empty() && o_parent != parent {
                     return Err(Error::ParentUnavailable(format!(
@@ -1244,9 +1315,6 @@ impl Inner {
                     }
                 }
             }
-            if existing && gen.is_empty() {
-                gen = self.current_gen(&id).await?;
-            }
             return Ok(Started {
                 id,
                 token,
@@ -1260,9 +1328,43 @@ impl Inner {
         )))
     }
 
+    /// What run does up to its result, in wait mode (tests): start_run, and
+    /// the drive in the background. The generation of the run made or
+    /// joined.
+    pub(crate) async fn start_and_drive<I: Serialize + ?Sized>(
+        self: &Arc<Self>,
+        name: &str,
+        input: &I,
+        id: &str,
+    ) -> Result<String, Error> {
+        let o = RunOptions {
+            id: Some(id.to_string()),
+            ..Default::default()
+        };
+        let s = self.start_run(name, input, &o).await?;
+        let gen = s.gen.clone();
+        if self.mode == Mode::Wait {
+            self.drive_background(s.id, s.gen, name.to_string(), s.raw, s.parent, s.token);
+        }
+        Ok(gen)
+    }
+
     async fn await_raw(self: &Arc<Self>, id: &str) -> Result<String, Error> {
+        self.await_gen(id, "").await
+    }
+
+    /// What run gives in wait mode, of the run its start made or checked the
+    /// request with (gen): its result, not that of a run of the id made
+    /// after it (ADR 0097, 0099).
+    #[doc(hidden)]
+    pub(crate) async fn run_result(self: &Arc<Self>, id: &str, gen: &str) -> Result<String, Error> {
+        self.await_gen(id, gen).await.map_err(|e| lost_run(id, e))
+    }
+
+    /// await_raw of the run of id of generation gen ("": the run of id now).
+    async fn await_gen(self: &Arc<Self>, id: &str, gen: &str) -> Result<String, Error> {
         if self.mode == Mode::Suspend {
-            let ri = self.get_info(id).await?;
+            let ri = self.get_gen(id, gen).await?;
             if !ri.finished() {
                 return Err(Error::Suspended(String::new()));
             }
@@ -1270,7 +1372,7 @@ impl Inner {
         }
         // Until it finishes, or the process closes.
         let stop = self.bg.child();
-        match self.wait_done(id, &stop).await {
+        match self.wait_done_gen(id, gen, &stop).await {
             Ok(ri) => done(id, &ri),
             Err(e) if e.is_stopped() => Err(Error::Stopped(format!("workflow {id}"))),
             Err(e) => Err(e),
@@ -1303,15 +1405,22 @@ impl Inner {
         };
         let mut token = token;
         if token == 0 {
-            let ri = self.get_info(id).await?;
+            // The run driven, not one of the id after it.
+            let ri = self.get_gen(id, &gen).await?;
             if ri.finished() {
                 return done(id, &ri);
             }
-            if let Some((_, version, _)) = workflow_of(ri.input.as_deref()) {
-                if self.fn_for(name, &version).is_none() {
-                    return Err(not_here(name, &version)); // not claimed: another process's
+            if let Some((wname, version, _)) = workflow_of(ri.input.as_deref()) {
+                if self.fn_for(&wname, &version).is_none() {
+                    return Err(not_here(&wname, &version)); // not claimed: another process's
                 }
             }
+            // Not claimed, nothing written, if its call-id rule is not known
+            // here (ADR 0101): every drive of a run found (a sweep's, one
+            // woken by a call that settled or a signal) is claimed here; its
+            // lease is left as it is, for a process that knows the rule, as
+            // one of a version not here.
+            callrule::check(id, ri.input.as_deref())?;
             token = self.random.token()?;
             let now = self.now();
             let l = LeaseRow {
@@ -1339,6 +1448,7 @@ impl Inner {
                 None,
                 gen.clone(),
                 String::new(),
+                Default::default(),
             )
             .await;
         if let Err(err) = &res {
@@ -1364,6 +1474,17 @@ impl Inner {
                     "kairo: retrying a workflow after a transient error workflow={id} err={err} retry_at={retry_at}"
                 ));
                 if self.mode == Mode::Suspend {
+                    if err.stops_drive() {
+                        // Stopped at a call or child made for another
+                        // request (ADR 0099), at a child of a call-id rule
+                        // not known here (ADR 0101), or at a call whose
+                        // result is lost: the caller can tell why.
+                        let cause = match err {
+                            Error::Retry(e) => (**e).clone(),
+                            e => e.clone(),
+                        };
+                        return Err(Error::SuspendedBy(Box::new(cause)));
+                    }
                     return Err(Error::Suspended(err.to_string()));
                 }
                 return res;
@@ -1406,7 +1527,7 @@ impl Inner {
             self.bg_tasks.add();
         }
         let me = self.clone();
-        tokio::spawn(async move {
+        self.active.spawn(async move {
             let _g = BusyGuard(&me.bg_tasks);
             let r = me
                 .drive(&me.bg, &id, gen, &name, &input, &parent, token)
@@ -1422,6 +1543,7 @@ impl Inner {
         if let Some(e) = err {
             if !e.is_driven_elsewhere()
                 && !e.is_unknown_plan()
+                && !e.is_call_id_rule_unknown()
                 && !e.is_retry()
                 && !e.is_stopped()
                 && !e.is_cancelled()
@@ -1490,6 +1612,7 @@ impl Inner {
         parent_cancelled: Option<CancelledFn>,
         gen: String,
         parent_gen: String,
+        values: Values,
     ) -> BoxFuture<'static, Result<String, Error>> {
         let me = self.clone();
         Box::pin(async move {
@@ -1502,6 +1625,7 @@ impl Inner {
                 parent_cancelled,
                 gen,
                 parent_gen,
+                values,
             )
             .await
         })
@@ -1518,6 +1642,7 @@ impl Inner {
         parent_cancelled: Option<CancelledFn>,
         gen: String,
         parent_gen: String,
+        values: Values,
     ) -> Result<String, Error> {
         let current = self
             .current_version(&name)
@@ -1526,13 +1651,37 @@ impl Inner {
         // A new run starts with the current version; one that exists goes
         // on with the version it started with (ADR 0060). Of a run of the id
         // (gen given): found only if it is still there, as that run; none
-        // is made for it (ADR 0097).
+        // is made for it (ADR 0097). A child workflow the parent's replay
+        // reaches (gen not given) is made for this request, or found and
+        // checked with it: one started for another is neither driven nor its
+        // result used (ADR 0099).
+        let mut q = None;
+        let mut reach = None;
+        let mut _unreach = None;
+        if gen.is_empty() {
+            q = Some(Arc::new(new_request(
+                REQUEST_WORKFLOW,
+                &name,
+                None,
+                &input,
+            )?));
+            if !parent.is_empty() {
+                // Reached by the parent's replay once checked, or made (ADR
+                // 0062, 0099).
+                let m = ReachMark::new(&parent_gen);
+                _unreach = Some(ReachGuard(self.clone(), id.clone(), m.clone()));
+                reach = Some(m);
+            }
+        }
         let spec = RunSpec {
             vars: Some(format!("{{\"started_at\":{}}}", self.now())),
             parent: parent.clone(),
             workflow: name.clone(),
             parent_gen: parent_gen.clone(),
             existing_gen: gen.clone(),
+            check: q.is_some(),
+            request: q,
+            reach: reach.clone(),
             ..Default::default()
         };
         let (_, made) = self
@@ -1555,9 +1704,16 @@ impl Inner {
         if ri.generation != gen || (!parent_gen.is_empty() && ri.parent_generation != parent_gen) {
             return Err(Error::stale(format!("workflow {id}")));
         }
-        let _unreach = if !parent.is_empty() {
-            // Reached, as a child of the parent run it was made under (ADR
-            // 0062, 0097).
+        if !ri.finished() {
+            // Driven only by a rule known here, a child by its own start
+            // record's (ADR 0101): nothing of it is run. Its result, once it
+            // has one, is read below.
+            callrule::check(&id, ri.input.as_deref())?;
+        }
+        let _unreach_drive = if !parent.is_empty() && reach.is_none() {
+            // A drive of a child run: reached, as a child of the parent run
+            // it was made under (ADR 0062, 0097). One the parent's replay
+            // reached was published as it was checked.
             self.reach(&id, &ri.parent_generation, true);
             let (me, id, pg) = (self.clone(), id.clone(), ri.parent_generation.clone());
             Some(Unmark(move || me.reach(&id, &pg, false)))
@@ -1567,9 +1723,14 @@ impl Inner {
         if ri.finished() {
             return done(&id, &ri);
         }
-        let version = workflow_of(ri.input.as_deref())
-            .map(|(_, v, _)| v)
-            .unwrap_or_default();
+        // Driven with the workflow, version and input it started with,
+        // whoever drives it: not the input of a submission that found it
+        // (ADR 0099, decision 1).
+        let Some((name, version, input)) = workflow_of(ri.input.as_deref()) else {
+            return Err(Error::Other(format!(
+                "kairo: workflow {id} has no saved workflow input"
+            )));
+        };
         let Some(f) = self.fn_for(&name, &version) else {
             return Err(not_here(&name, &version));
         };
@@ -1635,7 +1796,7 @@ impl Inner {
                 cctx.clone(),
                 self_cancelled.clone(),
             );
-            tokio::spawn(async move {
+            self.active.spawn(async move {
                 if let Ok(r) = me.wait(&id, &c).await {
                     if r.status == "cancelled" {
                         sc.store(true, Ordering::SeqCst);
@@ -1651,6 +1812,7 @@ impl Inner {
             cctx.clone(),
             cancelled.clone(),
             None,
+            values,
         );
         let div = ctx.divergence();
         let value = match crate::sync::CatchUnwind(Box::pin(f(ctx, input))).await {
@@ -1690,7 +1852,7 @@ impl Inner {
                 if let Some(req) = cancel_req {
                     req.done.cancelled().await;
                     if req.ok.load(Ordering::SeqCst) {
-                        return self.workflow_outcome(&stop, &id, None).await;
+                        return self.workflow_outcome(&stop, &id, &gen, None).await;
                     }
                     return Err(Error::Stopped(format!("workflow {id}")));
                 }
@@ -1711,21 +1873,21 @@ impl Inner {
                     // A cancellation the function did not handle cancels the
                     // workflow, from whichever process it came (ADR 0089).
                     self.cancel_tree(&stop, &id, &gen).await?;
-                    return self.workflow_outcome(&stop, &id, Some(err)).await;
+                    return self.workflow_outcome(&stop, &id, &gen, Some(err)).await;
                 }
                 let payload = json_obj(vec![
                     ("ok", "false".into()),
                     ("error", serde_json::to_string(&err.to_string())?),
                 ]);
                 self.finish_workflow(&stop, &id, &gen, payload).await?;
-                return self.workflow_outcome(&stop, &id, Some(err)).await;
+                return self.workflow_outcome(&stop, &id, &gen, Some(err)).await;
             }
         };
         drop(cancel_on_end);
         cctx.cancel(); // no branch left may start another child while the tree settles
         let payload = json_obj(vec![("ok", "true".into()), ("value", value)]);
         self.finish_workflow(&stop, &id, &gen, payload).await?;
-        self.workflow_outcome(&stop, &id, None).await
+        self.workflow_outcome(&stop, &id, &gen, None).await
     }
 
     /// Closes the race between the last descendant scan and the terminal
@@ -1830,14 +1992,17 @@ impl Inner {
 
     /// Only the durable outcome of id, never the local function's outcome
     /// when cancellation won the race (ADR 0061). cause is kept when this
-    /// drive recorded the workflow's failure.
+    /// drive recorded the workflow's failure. gen is the generation of the
+    /// run of id driven: its outcome, not that of a run of the id made after
+    /// it (ADR 0097).
     async fn workflow_outcome(
         self: &Arc<Self>,
         stop: &CancelToken,
         id: &str,
+        gen: &str,
         cause: Option<Error>,
     ) -> Result<String, Error> {
-        let ri = self.wait(id, stop).await?;
+        let ri = self.wait_gen(id, gen, stop).await?;
         match done(id, &ri) {
             Err(Error::Workflow(mut we)) => {
                 if let Some(c) = cause {
@@ -1996,6 +2161,13 @@ impl Inner {
         let spec = RunSpec {
             parent: id.to_string(),
             parent_gen,
+            // Made with the request the wait's own is (ADR 0099); one there
+            // is the wait's to check when the workflow reaches it.
+            request: Some(Arc::new(call_request(
+                &format!("{PLAN_WAIT}{name}"),
+                "null",
+                None,
+            )?)),
             then: vec![Event {
                 kind: "signal".into(),
                 at: self.now(),
@@ -2043,7 +2215,7 @@ impl Inner {
             self.bg_tasks.add();
         }
         let me = self.clone();
-        tokio::spawn(async move {
+        self.active.spawn(async move {
             let _g = BusyGuard(&me.bg_tasks);
             let _unwake = {
                 let (me, id) = (me.clone(), id.clone());
@@ -2104,7 +2276,7 @@ impl Inner {
         }
         self.redrives.add();
         let me = self.clone();
-        tokio::spawn(async move {
+        self.active.spawn(async move {
             let _done = {
                 let (me, id) = (me.clone(), id.clone());
                 Unmark(move || {

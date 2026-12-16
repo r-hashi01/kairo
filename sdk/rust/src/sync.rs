@@ -204,3 +204,197 @@ impl<T> Future for JoinAll<'_, T> {
         )
     }
 }
+
+/// The runtime's tasks, counted for the domain models' replays (feature
+/// `qualification`, off by default: without it Active is empty and spawn is
+/// tokio's, ADR 0041). A task counts from when it is registered (spawn)
+/// while it is ready or running, and not while it waits: its waker counts
+/// it again the moment anything wakes it. A count of none means every task
+/// waits for what only the outside (a handler's gate, time, the test) can
+/// give: the replays check only then (Go's synctest.Wait, by events).
+#[derive(Default)]
+pub(crate) struct Active {
+    #[cfg(feature = "qualification")]
+    counts: std::sync::Arc<counted::Counts>,
+}
+
+impl Active {
+    /// Spawns f as one of the runtime's tasks, counted from now.
+    pub(crate) fn spawn<F>(&self, f: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        #[cfg(feature = "qualification")]
+        {
+            tokio::spawn(counted::Tracked::new(self.counts.clone(), f))
+        }
+        #[cfg(not(feature = "qualification"))]
+        {
+            tokio::spawn(f)
+        }
+    }
+
+    /// The tasks ready or running now.
+    #[cfg(feature = "qualification")]
+    pub(crate) fn count(&self) -> i64 {
+        self.counts.count()
+    }
+
+    /// Returns once no task is ready or running.
+    #[cfg(feature = "qualification")]
+    pub(crate) async fn at_rest(&self) {
+        self.counts.at_rest().await
+    }
+}
+
+#[cfg(feature = "qualification")]
+mod counted {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    pub(crate) struct Counts {
+        n: AtomicI64,
+        rest: Notify,
+    }
+
+    impl Counts {
+        fn add(&self, d: i64) {
+            if self.n.fetch_add(d, Ordering::SeqCst) + d == 0 {
+                self.rest.notify_waiters();
+            }
+        }
+
+        pub(crate) fn count(&self) -> i64 {
+            self.n.load(Ordering::SeqCst)
+        }
+
+        pub(crate) async fn at_rest(&self) {
+            loop {
+                let n = self.rest.notified();
+                tokio::pin!(n);
+                n.as_mut().enable();
+                if self.count() == 0 {
+                    return;
+                }
+                n.await;
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        /// Waiting: not counted.
+        Idle,
+        /// Woken (or new), not yet polled: counted.
+        Ready,
+        /// Being polled: counted.
+        Running,
+        /// Being polled, and woken meanwhile: counted (it is ready after).
+        RunningWoken,
+        Done,
+    }
+
+    /// A task's state, shared with its wakers.
+    struct Task {
+        state: Mutex<State>,
+        counts: Arc<Counts>,
+    }
+
+    impl Task {
+        fn woken(&self) {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match *s {
+                State::Idle => {
+                    *s = State::Ready;
+                    self.counts.add(1);
+                }
+                State::Running => *s = State::RunningWoken,
+                _ => {}
+            }
+        }
+    }
+
+    /// The waker of a counted task: counts it, then wakes it.
+    struct Hook {
+        task: Arc<Task>,
+        inner: Waker,
+    }
+
+    impl Wake for Hook {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.task.woken();
+            self.inner.wake_by_ref();
+        }
+    }
+
+    /// A future counted while it is ready or running.
+    pub(crate) struct Tracked<F> {
+        fut: Pin<Box<F>>,
+        task: Arc<Task>,
+    }
+
+    impl<F> Tracked<F> {
+        /// Registered now: ready, and counted.
+        pub(crate) fn new(counts: Arc<Counts>, fut: F) -> Tracked<F> {
+            counts.add(1);
+            Tracked {
+                fut: Box::pin(fut),
+                task: Arc::new(Task {
+                    state: Mutex::new(State::Ready),
+                    counts,
+                }),
+            }
+        }
+    }
+
+    impl<F: Future> Future for Tracked<F> {
+        type Output = F::Output;
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+            {
+                let mut s = self.task.state.lock().unwrap_or_else(|e| e.into_inner());
+                if *s == State::Idle {
+                    self.task.counts.add(1); // polled without a wake
+                }
+                *s = State::Running;
+            }
+            let waker = Waker::from(Arc::new(Hook {
+                task: self.task.clone(),
+                inner: cx.waker().clone(),
+            }));
+            let out = self.fut.as_mut().poll(&mut Context::from_waker(&waker));
+            let mut s = self.task.state.lock().unwrap_or_else(|e| e.into_inner());
+            match (&out, *s) {
+                (Poll::Pending, State::RunningWoken) => *s = State::Ready,
+                (Poll::Pending, _) => {
+                    *s = State::Idle;
+                    self.task.counts.add(-1);
+                }
+                (Poll::Ready(_), _) => {
+                    *s = State::Done;
+                    self.task.counts.add(-1);
+                }
+            }
+            out
+        }
+    }
+
+    impl<F> Drop for Tracked<F> {
+        /// Dropped before it ended (aborted, or never run): its count goes.
+        fn drop(&mut self) {
+            let mut s = self.task.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*s, State::Ready | State::Running | State::RunningWoken) {
+                self.task.counts.add(-1);
+            }
+            *s = State::Done;
+        }
+    }
+}

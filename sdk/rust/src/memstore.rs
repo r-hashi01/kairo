@@ -103,6 +103,36 @@ impl MemStore {
         }
     }
 
+    /// Changes run `id`'s row in place (tests: as an older or a broken writer
+    /// left it); whether there is one.
+    #[doc(hidden)]
+    pub fn edit_run(&self, id: &str, f: impl FnOnce(&mut RunRow)) -> bool {
+        match self.lock().runs.get_mut(id) {
+            Some(r) => {
+                f(r);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Writes a run's row as it is (tests: a row another process wrote).
+    #[doc(hidden)]
+    pub fn put_run(&self, row: RunRow) {
+        self.lock().runs.insert(row.id.clone(), row);
+    }
+
+    /// Removes run `id`, its events, timers and leases, whatever its state
+    /// (tests: a run of the id made again by another process).
+    #[doc(hidden)]
+    pub fn remove_run(&self, id: &str) {
+        let mut m = self.lock();
+        m.runs.remove(id);
+        m.events.remove(id);
+        m.timers.remove(id);
+        m.leases.remove(id);
+    }
+
     fn with_run_now(&self, id: &str, f: &mut RunFn<'_>) -> Result<(), Error> {
         let mut m = self.lock();
         let before = m.runs.get(id).cloned();
@@ -164,6 +194,8 @@ impl MemStore {
                 r.workflow = b.workflow.clone();
                 r.meta = b.meta.clone();
                 r.parent_generation = b.parent_generation.clone();
+                r.input_digest_version = b.input_digest_version;
+                r.input_digest = b.input_digest.clone();
                 if !b.generation.is_empty() {
                     r.generation = b.generation.clone();
                 }

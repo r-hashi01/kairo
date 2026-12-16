@@ -861,11 +861,33 @@ async fn parallel_twice() {
     hang.store(false, Ordering::SeqCst);
     let k = start().await;
     let out: Vec<i32> = k.run("w", &(), id("par-1")).await.unwrap();
-    let mut seen = out.clone();
-    seen.sort();
-    seen.dedup();
-    assert_eq!(seen.len(), 4, "results {out:?}");
     assert_eq!(n.load(Ordering::SeqCst), 4, "a call ran again");
+    // Each position of the result is the recorded result of its own call,
+    // found by the call's id (its branch's lane), not by the order the
+    // handlers ran in.
+    let mut stored = Vec::new();
+    for round in 0..2 {
+        for (b, input) in ["x", "y"].iter().enumerate() {
+            let lane = if round == 0 {
+                format!("p{b}")
+            } else {
+                format!("p{b}@{round}")
+            };
+            let plain = kairo_sdk::canonical::call_id(
+                "par-1",
+                "kairo.call/next",
+                &kairo_sdk::canonical::canonical(input).unwrap(),
+                0,
+            );
+            let call = format!("{}{lane}.0", &plain[..plain.len() - 1]);
+            let ri = k.get(&call).await.unwrap();
+            let v: i32 = serde_json::from_str(ri.output.as_deref().unwrap()).unwrap();
+            stored.push(v);
+        }
+    }
+    assert_eq!(out, stored, "the results are not their calls'");
+    let distinct: std::collections::HashSet<_> = stored.iter().collect();
+    assert_eq!(distinct.len(), 4, "the calls' results {stored:?}");
     k.close().await.unwrap();
 }
 

@@ -28,14 +28,15 @@
 # in models_<sdk> and fails unless they ran, and its name in sdks.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-sdks=(go ts python)
+sdks=(go ts python rust)
 
-# The models each SDK replays.
+# The models each SDK replays (Rust: ADR 0098, decision 7.4).
 models_go="recovery generation identity"
 models_ts="generation identity"
 # The TypeScript models also replayed on PostgreSQL.
 models_ts_pg="generation"
 models_python="generation identity"
+models_rust="recovery generation identity"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -99,6 +100,44 @@ run_python() {
 			fail "python: the $m replays on PostgreSQL did not run (KAIRO_SDK_PG_DSN is set; psycopg_pool?)"
 		fi
 	done
+}
+
+run_rust() {
+	local tests=() log=$work/rust.log
+	for m in $models_rust; do
+		case $m in
+		recovery | generation | identity) tests+=("${m}_model") ;;
+		*) fail "rust: no replay of model $m" ;;
+		esac
+	done
+	# The replays wait on the runtime's task counts: the feature
+	# qualification (off by default, ADR 0041).
+	(cd "$root/sdk/rust" && KAIRO_QUALIFICATION=1 KAIRO_WASM="$wasm" \
+		cargo test --features qualification --test models -- --exact --nocapture --test-threads=1 "${tests[@]}") >"$log" 2>&1 ||
+		{ cat "$log" >&2; fail "rust: the replays failed"; }
+	grep -E '^the SDK |^test result' "$log" || true
+	grep -q '^test result: ok\. [1-9]' "$log" || fail "rust: no replay ran"
+	for m in $models_rust; do
+		# A test that returns at once without KAIRO_QUALIFICATION passes too:
+		# only its last line, printed once every trace and seed passed, says
+		# that it replayed.
+		grep -q "^the SDK $m model replayed: " "$log" || fail "rust: the $m replays did not run"
+	done
+	# Without the feature, nothing is replayed: the tests fail, and no line
+	# says that they replayed.
+	local plain=$work/rust-plain.log
+	if (cd "$root/sdk/rust" && KAIRO_QUALIFICATION=1 KAIRO_WASM="$wasm" \
+		cargo test --test models -- --exact --nocapture --test-threads=1 "${tests[@]}") >"$plain" 2>&1; then
+		cat "$plain" >&2
+		fail "rust: without the feature qualification, the replays did not fail"
+	fi
+	if grep -q "^the SDK .* model replayed: " "$plain"; then
+		cat "$plain" >&2
+		fail "rust: without the feature qualification, a replay ran"
+	fi
+	grep -q "needs --features qualification" "$plain" ||
+		{ cat "$plain" >&2; fail "rust: without the feature qualification, the replays failed for another reason"; }
+	echo "rust: without the feature qualification, no replay ran (as required)"
 }
 
 if [ $# -gt 0 ]; then

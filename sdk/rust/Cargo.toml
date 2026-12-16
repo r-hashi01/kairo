@@ -10,6 +10,12 @@ readme = "README.md"
 [lib]
 name = "kairo_sdk"
 
+[features]
+# Counts the runtime's tasks for the domain models' replays (tests/models.rs,
+# scripts/qualification/sdk-models.sh). Off by default: no run pays for it
+# (ADR 0041).
+qualification = []
+
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value", "float_roundtrip"] }

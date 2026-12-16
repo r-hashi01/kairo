@@ -45,6 +45,13 @@ impl Divergence {
         }
     }
 
+    /// Makes err the drive's, unless it has one already (which it returns):
+    /// a request reached that is not the drive's (ADR 0099) stops it as a
+    /// divergence does.
+    pub(crate) fn fix(&self, err: Error) -> Error {
+        self.lock().err.get_or_insert(err).clone()
+    }
+
     /// Called before c makes call id, which has an effect: Diverged if the
     /// call is new and something recorded in its lane was not reached first.
     pub(crate) async fn check(&self, c: &Context, id: &str) -> Result<(), Error> {

@@ -7,13 +7,14 @@
 
 use crate::core::{Command, Compiled, Event, Inspection};
 use crate::error::{Error, Internal};
+use crate::identity::{verify_request, Request, INPUT_DIGEST_VERSION};
 use crate::kairo::{workflow_of, Inner, PLAN_CALL, PLAN_WAIT, PLAN_WORKFLOW};
 use crate::store::{done_status, settled_status, Changes, LeaseRow, RunRow, Store, TimerRow};
 use crate::sync::{BusyGuard, CancelToken, CatchUnwind};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -138,6 +139,60 @@ pub(crate) struct RunSpec {
     /// Events applied in the start's transaction (a signal received before
     /// the wait was reached, ADR 0059).
     pub(crate) then: Vec<Event>,
+    /// What the run is made for (ADR 0099): a new run's row keeps its
+    /// digest. With check, a run of the id found is checked with it, in the
+    /// transaction that finds it: one made for another request (or that
+    /// cannot be checked) is refused, and nothing changes.
+    pub(crate) request: Option<Arc<Request>>,
+    pub(crate) check: bool,
+    /// If set, the reach of this run by its parent's replay (ADR 0062):
+    /// published once the transaction that checked the run with request, or
+    /// made it, has committed; not before, and not if it did not. In that
+    /// transaction the start itself says the parent's replay reached it.
+    pub(crate) reach: Option<Arc<ReachMark>>,
+    /// A submission from outside a drive (run, submit). A run it finds is
+    /// refused, before anything of it is written, if it is under another
+    /// parent than `parent` (when one is given); and a run made before
+    /// generations it joins is given one only if its parent, while it runs,
+    /// can still have it (guard_parent): every refusal of the submission
+    /// leaves it as it was (ADR 0065, 0099).
+    pub(crate) submitted: bool,
+    /// The parent has no generation yet: a run is not made under it here
+    /// (Internal::ParentGenNeeded), but one there is checked.
+    pub(crate) need_parent_gen: bool,
+}
+
+/// A reach a start publishes after its transaction committed
+/// (RunSpec::reach): of the child run by a replay of the parent run of
+/// generation gen; on, once it did.
+#[derive(Debug, Default)]
+pub(crate) struct ReachMark {
+    pub(crate) gen: String,
+    pub(crate) on: AtomicBool,
+}
+
+impl ReachMark {
+    pub(crate) fn new(gen: &str) -> Arc<ReachMark> {
+        Arc::new(ReachMark {
+            gen: gen.to_string(),
+            on: AtomicBool::new(false),
+        })
+    }
+}
+
+/// Unpublishes, when dropped, a reach its start published.
+pub(crate) struct ReachGuard(
+    pub(crate) Arc<Inner>,
+    pub(crate) String,
+    pub(crate) Arc<ReachMark>,
+);
+
+impl Drop for ReachGuard {
+    fn drop(&mut self) {
+        if self.2.on.load(Ordering::SeqCst) {
+            self.0.reach(&self.1, &self.2.gen, false);
+        }
+    }
 }
 
 pub(crate) struct StartInfo {
@@ -247,6 +302,8 @@ struct Txn {
     new_row: Option<RunRow>,
     run_gen: String,
     gen_out: String,
+    /// The start is checked, or made: its reach is published once committed.
+    reached: bool,
 }
 
 /// The events applied so far in one transaction.
@@ -279,7 +336,7 @@ impl Inner {
     {
         self.busy.add();
         let inner = self.clone();
-        tokio::spawn(async move {
+        self.active.spawn(async move {
             let _g = BusyGuard(&inner.busy);
             f.await;
         });
@@ -333,15 +390,19 @@ impl Inner {
         events.extend(spec.then.iter().cloned());
         let start = StartInfo { plan: p, at, spec };
         match self
-            .process_if(run_id, ANY_RUN, events, Some(&start), None)
+            .process_if(run_id, ANY_RUN, events.clone(), Some(&start), None)
             .await
         {
             Ok(r) => Ok((r.existing, r.gen)),
-            Err(e) if !e.is_stale_run() => {
+            Err(e) if !e.is_stale_run() && !e.is_refused() => {
                 // Two processes starting one id at once: the one that lost
-                // finds it.
-                if let Ok(Some(row)) = self.store.get(run_id).await {
-                    return Ok((true, row.generation));
+                // finds it, in a transaction of its own, where it is checked
+                // with the run it finds (ADR 0099), not taken as its own.
+                if let Ok(Some(_)) = self.store.get(run_id).await {
+                    let r = self
+                        .process_if(run_id, ANY_RUN, events, Some(&start), None)
+                        .await?;
+                    return Ok((r.existing, r.gen));
                 }
                 Err(e)
             }
@@ -362,7 +423,7 @@ impl Inner {
         run_id: &str,
         stop: &CancelToken,
     ) -> Result<RunInfo, Error> {
-        self.wait_until(run_id, settled_status, stop).await
+        self.wait_until(run_id, "", settled_status, stop).await
     }
 
     /// Returns once the run has finished: a run stopped for review is waited
@@ -372,14 +433,47 @@ impl Inner {
         run_id: &str,
         stop: &CancelToken,
     ) -> Result<RunInfo, Error> {
-        self.wait_until(run_id, done_status, stop).await
+        self.wait_until(run_id, "", done_status, stop).await
+    }
+
+    /// wait and wait_done of the run of run_id of generation gen, the one a
+    /// request was checked with or made (ADR 0097, 0099): another run of the
+    /// id there (or none) is not it, and its outcome is not this run's:
+    /// stale. gen "": the run of run_id now.
+    pub(crate) async fn wait_gen(
+        self: &Arc<Self>,
+        run_id: &str,
+        gen: &str,
+        stop: &CancelToken,
+    ) -> Result<RunInfo, Error> {
+        self.wait_until(run_id, gen, settled_status, stop).await
+    }
+
+    pub(crate) async fn wait_done_gen(
+        self: &Arc<Self>,
+        run_id: &str,
+        gen: &str,
+        stop: &CancelToken,
+    ) -> Result<RunInfo, Error> {
+        self.wait_until(run_id, gen, done_status, stop).await
+    }
+
+    /// get_info of the run of run_id of generation gen (stale if the run
+    /// there is another, or there is none). gen "": the run of run_id now.
+    pub(crate) async fn get_gen(&self, run_id: &str, gen: &str) -> Result<RunInfo, Error> {
+        match self.get_info(run_id).await {
+            Err(e) if e.is_unknown_run() && !gen.is_empty() => Err(Error::stale(run_id)),
+            Ok(ri) if !gen.is_empty() && ri.generation != gen => Err(Error::stale(run_id)),
+            r => r,
+        }
     }
 
     /// Waits for run_id's status to be ok; Stopped when `stop` is cancelled
-    /// first.
+    /// first. With gen, of the run of that generation only.
     async fn wait_until(
         self: &Arc<Self>,
         run_id: &str,
+        gen: &str,
         ok: fn(&str) -> bool,
         stop: &CancelToken,
     ) -> Result<RunInfo, Error> {
@@ -408,7 +502,7 @@ impl Inner {
         }
         let _unwait = Unwait(self, run_id, n);
         // Registered first, then read: an end between the two still wakes us.
-        let now = self.get_info(run_id).await?;
+        let now = self.get_gen(run_id, gen).await?;
         if ok(&now.status) {
             return Ok(now);
         }
@@ -416,6 +510,11 @@ impl Inner {
             tokio::select! {
                 ri = rx.recv() => {
                     if let Some(ri) = ri {
+                        if !gen.is_empty() && ri.generation != gen {
+                            // Another run of the id settled: the one waited
+                            // for is gone.
+                            return Err(Error::stale(run_id));
+                        }
                         if ok(&ri.status) {
                             return Ok(ri);
                         }
@@ -942,7 +1041,7 @@ impl Inner {
                 st.renew_stop = Some(stop.clone());
                 let every = Duration::from_millis((self.lease_ms / 3).max(10) as u64);
                 let inner = self.clone();
-                tokio::spawn(async move {
+                self.active.spawn(async move {
                     let mut t =
                         tokio::time::interval_at(tokio::time::Instant::now() + every, every);
                     loop {
@@ -1057,6 +1156,16 @@ impl Inner {
         };
         let closed = self.is_closed();
         res?;
+        if !t.stale && t.reached {
+            if let Some(m) = start.and_then(|s| s.spec.reach.as_ref()) {
+                if !m.on.swap(true, Ordering::SeqCst) {
+                    // Committed: the reach is published, before what the run
+                    // does next (its step, carried out below) can settle it
+                    // or be recovered.
+                    self.reach(run_id, &m.gen, true);
+                }
+            }
+        }
         let report = ProcessReport {
             existing: t.existing,
             applied: t.applied,
@@ -1123,9 +1232,58 @@ impl Inner {
                 return Ok(None);
             }
             if let Some(r) = row {
+                let mut ch = None;
+                let mut found = r.generation.clone();
+                if s.spec.check {
+                    // The run found was made for this request, or nothing of
+                    // it changes (ADR 0099).
+                    let q = s.spec.request.as_ref().ok_or_else(|| {
+                        Error::Other(format!("kairo: run {run_id} checked without a request"))
+                    })?;
+                    verify_request(run_id, r, q)?;
+                    if s.spec.submitted && !s.spec.parent.is_empty() && r.parent != s.spec.parent {
+                        // Under another parent: refused as the request is,
+                        // before anything is written (ADR 0065, 0099).
+                        return Err(Error::ParentUnavailable(format!(
+                            "{}: run {run_id} already belongs to parent {:?}",
+                            s.spec.parent, r.parent
+                        )));
+                    }
+                    if found.is_empty() {
+                        // Joined, a run made before generations is given its
+                        // own in the same transaction (ADR 0097): what the
+                        // request goes on with is this run, not one of the id
+                        // made after (ADR 0099).
+                        let g = self.random.generation()?;
+                        found = g.clone();
+                        let mut c = Changes {
+                            row: Some(adopted(r, &g)),
+                            adopt_generation: true,
+                            generation: g,
+                            ..Default::default()
+                        };
+                        if s.spec.submitted && !r.parent.is_empty() && !done_status(&r.status) {
+                            // Only if its parent can still have it: the
+                            // submission is refused otherwise (ADR 0065), and
+                            // this is not written.
+                            c.guard_parent = r.parent.clone();
+                        }
+                        ch = Some(c);
+                    }
+                }
                 t.existing = true;
-                t.gen_out = r.generation.clone();
-                return Ok(None);
+                t.gen_out = found;
+                t.reached = true;
+                return Ok(ch);
+            }
+            if s.spec.request.is_none() {
+                // Every run is made with its request's digest (ADR 0099).
+                return Err(Error::Other(format!(
+                    "kairo: run {run_id} made without its request"
+                )));
+            }
+            if s.spec.need_parent_gen {
+                return Err(Error::internal(Internal::ParentGenNeeded));
             }
         }
         // The run's generation; a run made before them is given one now.
@@ -1248,6 +1406,8 @@ impl Inner {
                 next.workflow = r.workflow.clone();
                 next.meta = r.meta.clone();
                 next.parent_generation = r.parent_generation.clone();
+                next.input_digest_version = r.input_digest_version;
+                next.input_digest = r.input_digest.clone();
             }
             (None, Some(s)) => {
                 next.input = Some(
@@ -1261,6 +1421,8 @@ impl Inner {
                 next.workflow = s.spec.workflow.clone();
                 next.meta = s.spec.meta.clone();
                 next.parent_generation = s.spec.parent_gen.clone();
+                next.input_digest_version = INPUT_DIGEST_VERSION;
+                next.input_digest = s.spec.request.as_ref().map(|q| q.digest.clone());
             }
             (None, None) => unreachable!("no run and no start returned above"),
         }
@@ -1322,7 +1484,13 @@ impl Inner {
         let was = row.map_or("", |r| r.status.as_str());
         t.settled = settled_status(&a.status) && a.status != was;
         ch.notify = t.settled;
-        let parent_is_driving = self.reached_by(run_id, &next.parent_generation);
+        if start.is_some() {
+            t.reached = true; // made: reached by the replay that made it
+        }
+        // The parent's replay reached it: published, or (a run made now, its
+        // reach published once this commits) the start says so.
+        let parent_is_driving = self.reached_by(run_id, &next.parent_generation)
+            || start.is_some_and(|s| s.spec.reach.is_some());
         if t.settled
             && !next.parent.is_empty()
             && self.lease_parents.load(Ordering::SeqCst)
@@ -1419,7 +1587,7 @@ impl Inner {
                 if let Some(old) = st.timers.remove(&key) {
                     old.abort();
                 }
-                let h = tokio::spawn(async move {
+                let h = self.active.spawn(async move {
                     tokio::time::sleep(delay).await;
                     let closed = {
                         let mut st = inner.rt();
