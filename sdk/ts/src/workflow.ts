@@ -1621,13 +1621,14 @@ export class Kairo {
 		let output: unknown;
 		let error: unknown;
 		let failed = false;
+		// ctx stays the replay's for as long as it lives (replayDrives holds it
+		// weakly): a branch the evaluation did not wait for, going on after
+		// the replay returned, reaches only records, never the drive's path.
 		try {
 			output = await fn(ctx, saved.input);
 		} catch (e) {
 			error = e;
 			failed = true;
-		} finally {
-			this.replayDrives.delete(ctx);
 		}
 		// Parallel reads the evaluation did not wait for are answered first.
 		await drive.settled();
@@ -1813,14 +1814,18 @@ export class Kairo {
 			}
 			if (isWorkflowRetry(e)) {
 				if (remote && claim) {
-					await remote.releaseWorkflow(claim, releaseRetry(e));
+					const retry = releaseRetry(e);
+					await remote.releaseWorkflow(claim, retry);
 					claim = undefined;
-					this.logger.warn('kairo: retrying a workflow after a transient error', { workflow: id, err: e });
+					// A drive that stopped as such was reported (run.stuck): it is
+					// not retried, and is not logged as if it were.
+					if (retry) this.logger.warn('kairo: retrying a workflow after a transient error', { workflow: id, err: e });
 					if (this.suspend) {
 						const r = stopOf(e);
 						if (r) throw new Suspended(`workflow ${id}: suspended: ${r.message}`, { cause: r });
 						throw new Suspended(`workflow ${id}: suspended after a transient error`, { cause: e });
 					}
+					if (!retry) throw new StoppedError(`workflow ${id}: stopped: ${(e as Error).message}`, { cause: e });
 					throw new StoppedError(`workflow ${id}: stopped for a transient error`, { cause: e });
 				}
 				if (!rt) {
@@ -1829,7 +1834,7 @@ export class Kairo {
 				}
 				const retry = rt.retryDrive(id, token, gen);
 				await retry.done.catch((err) => this.logger.warn('kairo: handing over a workflow for retry', { workflow: id, err }));
-				this.logger.warn('kairo: retrying a workflow after a transient error', { workflow: id, err: e, retryAt: retry.at });
+				if (releaseRetry(e)) this.logger.warn('kairo: retrying a workflow after a transient error', { workflow: id, err: e, retryAt: retry.at });
 				if (this.suspend) {
 					// Stopped at a call or child made for another request (ADR
 					// 0099), a child of a call-id rule unknown here (ADR 0101),

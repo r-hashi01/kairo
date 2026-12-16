@@ -136,6 +136,8 @@ interface World {
 	stuck: Observation[];
 	/** Times action act (a real effect) ran. */
 	acted: { n: number; other: number };
+	/** What the process warned of. */
+	warned: string[];
 	/** Makes a run of kind that stops its drives. */
 	makeStuck(kind: Kind, id: string): Promise<void>;
 	/** Submits workflow ok as another process would (no drive). */
@@ -147,11 +149,12 @@ async function world(mode: 'suspend' | 'wait', d: Daemon): Promise<World> {
 	const backend = new CountingBackend({ url: d.url, worker: d.sock, concurrency: 8, leaseMs: 30_000 });
 	const stuck: Observation[] = [];
 	const acted = { n: 0, other: 0 };
+	const warned: string[] = [];
 	let diverge = false;
 	const k = new Kairo({
 		backend,
 		mode,
-		logger: quiet,
+		logger: { warn: (msg: string) => void warned.push(msg), error: () => {} },
 		observe: (o) => {
 			if (o.kind === ObservationKind.runStuck) stuck.push(o);
 		},
@@ -180,6 +183,7 @@ async function world(mode: 'suspend' | 'wait', d: Daemon): Promise<World> {
 		backend,
 		stuck,
 		acted,
+		warned,
 		makeStuck: async (kind, id) => {
 			if (kind === 'unknown rule') {
 				await submit(id, 'rule', { call_id_rule: 2 });
@@ -262,6 +266,8 @@ describe('kairod: a drive that stopped as such is not claimed again at once', { 
 				await w.k.tick();
 				assert.equal(w.backend.count('s'), first + 1, `claims: ${w.backend.order.join(',')}`);
 				assert.equal(w.stuck.filter((o) => o.runId === 's').length, 2, 'one run.stuck per drive');
+				// A stopped drive is not retried, and is not logged as a retry.
+				assert.deepEqual(w.warned.filter((m) => m.includes('retrying')), []);
 				await w.k.tick();
 				assert.equal(w.backend.count('s'), first + 1);
 				// The operator cancels it.
@@ -284,7 +290,9 @@ describe('kairod: a drive that stopped as such is not claimed again at once', { 
 				await w.makeStuck(kind, 's');
 				const before = { ...w.acted };
 				// The stuck run first, then a normal one: its completion is the order.
-				await assert.rejects(w.k.run(kind === 'unknown rule' ? 'rule' : 'lost', null, { id: 's' }), StoppedError);
+				await assert.rejects(w.k.run(kind === 'unknown rule' ? 'rule' : 'lost', null, { id: 's' }), (e) => e instanceof StoppedError && !e.message.includes('transient'));
+				// A stopped drive is not retried, and is not logged as a retry.
+				assert.deepEqual(w.warned.filter((m) => m.includes('retrying')), []);
 				assert.equal(await w.k.run('ok', 'x', { id: 'fine' }), 'ok x');
 				assert.equal(w.backend.count('fine'), 1);
 				assert.equal(w.backend.count('s'), 1, `claims: ${w.backend.order.join(',')}`);

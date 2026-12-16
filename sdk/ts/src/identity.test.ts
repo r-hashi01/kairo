@@ -39,7 +39,7 @@ import {
 import { ObservationKind, type Observation } from './observe.ts';
 import { waitRoot } from './plans.ts';
 import { ParentUnavailableError, PostgresStore, SQLiteStore, WorkflowRetryError, type Changes, type LeaseRow, type RunRow, type Store, type TimerRow } from './store.ts';
-import { CancelledError, Context, Kairo, ResultLostError, Suspended, WorkflowError, type KairoOptions } from './workflow.ts';
+import { CancelledError, Context, Kairo, ReplayBoundaryError, ResultLostError, Suspended, WorkflowError, type KairoOptions } from './workflow.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 const repo = resolve(import.meta.dirname, '../../..');
@@ -1495,7 +1495,9 @@ describe("#216's review (ADR 0099)", { skip: !hasGo }, () => {
 
 	// A replay's evaluation can stop (at a call with no record) while a read
 	// of a call made in parallel has not its answer: the calls reached are
-	// given once all reads are answered, not in the order of the answers.
+	// given once all reads are answered, not in the order of the answers. A
+	// branch that goes on after the replay returned (here to pay 3) is still
+	// the replay's: it makes nothing.
 	test('Replay gives the calls reached in parallel', async () => {
 		const evaluated = gate();
 		let armed = false;
@@ -1519,14 +1521,23 @@ describe("#216's review (ADR 0099)", { skip: !hasGo }, () => {
 		const k = await open(store, { mode: 'suspend' });
 		try {
 			let parallel = false;
-			k.defineAction('pay', { effect: 'real', handler: async (n: number) => `paid ${n}` });
+			const made: number[] = [];
+			let branch: Promise<unknown> | undefined;
+			k.defineAction('pay', {
+				effect: 'real',
+				handler: async (n: number) => {
+					made.push(n);
+					return `paid ${n}`;
+				},
+			});
 			k.workflow('w', async (ctx) => {
 				if (!parallel) {
 					await ctx.call<string>('pay', 1);
 					throw new WorkflowRetryError('the process stops');
 				}
 				try {
-					return await Promise.all([ctx.call<string>('pay', 1), ctx.call<string>('pay', 2)]);
+					branch = ctx.call<string>('pay', 1).then(() => ctx.call<string>('pay', 3));
+					return await Promise.all([branch, ctx.call<string>('pay', 2)]);
 				} finally {
 					evaluated.open(); // the evaluation has stopped
 				}
@@ -1535,7 +1546,13 @@ describe("#216's review (ADR 0099)", { skip: !hasGo }, () => {
 			await assert.rejects(k.run('w', null, { id: 'w' }), Suspended);
 			parallel = true;
 			armed = true;
+			made.length = 0;
 			const res = await k.replay('w');
+			// The branch goes on to pay 3 after the replay returned: it stops
+			// at the replay's boundary, and nothing is made or written.
+			await assert.rejects(branch!, ReplayBoundaryError);
+			assert.deepEqual(made, [], 'a replay made a call');
+			assert.equal((await base.children('w')).length, 1, 'a replay wrote a call');
 			assert.equal(held, true, 'a read was held');
 			assert.equal(res.outcome, 'boundary', JSON.stringify(res));
 			assert.deepEqual([res.boundary?.input, res.boundary?.status], [2, 'missing']);
