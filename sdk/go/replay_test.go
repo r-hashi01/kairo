@@ -3,6 +3,8 @@ package kairo
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -84,4 +86,138 @@ func TestRecordOnlyReplayUsesSavedCallsAndStopsAtBoundary(t *testing.T) {
 	if after.Status != before.Status || !after.Updated.Equal(before.Updated) || string(after.Output) != string(before.Output) {
 		t.Fatalf("replay changed root: before %#v, after %#v", before, after)
 	}
+}
+
+// holdStore holds the read of one run's row until released, so that a test
+// decides which read of a replay is answered first.
+type holdStore struct {
+	Store
+	mu      sync.Mutex
+	id      string // the run whose Get is held
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *holdStore) Get(ctx context.Context, id string) (*RunRow, error) {
+	s.mu.Lock()
+	held := s.id != "" && id == s.id
+	s.mu.Unlock()
+	if held {
+		close(s.entered)
+		<-s.release
+	}
+	return s.Store.Get(ctx, id)
+}
+
+// replayOfPair opens a process on store with workflow "pair", which leaves
+// its call pay(1), in the second branch of Parallel, recorded and its run
+// unfinished the first time; then it replays it with par, which calls
+// pay(2) in the first branch and pay(1) in the second. The replay stops at
+// pay(2), whose record is missing. before is called with the run id of
+// pay(1) before the replay.
+func replayOfPair(t *testing.T, store Store, par func(ctx *Context) error, before func(k *Kairo, pay1 string)) ReplayResult {
+	t.Helper()
+	ctx := context.Background()
+	k, err := Open(ctx, Options{Store: store, Mode: Suspend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { k.Close() })
+	Action(k, "pay", Real, func(_ *TaskContext, n int) (int, error) { return n, nil })
+	var parallel atomic.Bool
+	Workflow(k, "pair", func(ctx *Context, _ int) (int, error) {
+		if !parallel.Load() {
+			// pay(1) in the branch it is replayed in (a call's id has its lane).
+			err := Parallel(ctx,
+				func(*Context) error { return nil },
+				func(b *Context) error { _, err := Call[int](b, "pay", 1); return err },
+			)
+			if err != nil {
+				return 0, err
+			}
+			return 0, RetryWorkflow(errors.New("the process stops"))
+		}
+		return 0, par(ctx)
+	})
+	if err := k.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run[int](ctx, k, "pair", 0, WithID("w")); !errors.Is(err, ErrSuspended) {
+		t.Fatalf("first drive: %v", err)
+	}
+	kids, err := k.Children(ctx, "w")
+	if err != nil || len(kids) != 1 {
+		t.Fatalf("children: %v, %v", kids, err)
+	}
+	before(k, kids[0].RunID)
+	parallel.Store(true)
+	res, err := k.Replay(ctx, "w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+// requireBothCalls: the replay stopped at pay(2), and has both calls it
+// reached in parallel, by input (the order they are read in is not theirs).
+func requireBothCalls(t *testing.T, res ReplayResult) {
+	t.Helper()
+	if res.Outcome != ReplayBoundary || res.Boundary == nil || string(res.Boundary.Input) != "2" || res.Boundary.Status != "missing" {
+		t.Fatalf("replay = %q, boundary %+v", res.Outcome, res.Boundary)
+	}
+	got := map[string]string{}
+	for _, c := range res.Calls {
+		got[string(c.Input)] = c.Status
+	}
+	if len(res.Calls) != 2 || got["1"] != "completed" || got["2"] != "missing" {
+		t.Fatalf("calls = %+v, want pay(1) completed and pay(2) missing, once each", res.Calls)
+	}
+}
+
+// A branch of Parallel that has not read its call when a branch beside it
+// stops the evaluation still reads it: the calls reached in parallel are
+// all in the outcome, however the scheduler ran the branches.
+func TestReplayGivesTheCallsOfABranchThatStartedLate(t *testing.T) {
+	res := replayOfPair(t, NewMemStore(), func(ctx *Context) error {
+		stopped := make(chan struct{})
+		return Parallel(ctx,
+			func(a *Context) error {
+				defer close(stopped)
+				_, err := Call[int](a, "pay", 2)
+				return err
+			},
+			func(b *Context) error {
+				<-stopped // its call is made after the evaluation stopped at the other's
+				_, err := Call[int](b, "pay", 1)
+				return err
+			},
+		)
+	}, func(*Kairo, string) {})
+	requireBothCalls(t, res)
+}
+
+// The outcome waits for the read of a branch that is answered after the
+// evaluation stopped: here the record of pay(1) is read only once pay(2)'s
+// missing record has stopped it.
+func TestReplayGivesTheCallsOfABranchAnsweredLate(t *testing.T) {
+	hold := &holdStore{Store: NewMemStore(), entered: make(chan struct{}), release: make(chan struct{})}
+	res := replayOfPair(t, hold, func(ctx *Context) error {
+		return Parallel(ctx,
+			func(a *Context) error {
+				<-hold.entered // the other branch's read is under way
+				_, err := Call[int](a, "pay", 2)
+				close(hold.release) // the evaluation has stopped
+				return err
+			},
+			func(b *Context) error {
+				_, err := Call[int](b, "pay", 1)
+				return err
+			},
+		)
+	}, func(_ *Kairo, pay1 string) {
+		hold.mu.Lock()
+		hold.id = pay1
+		hold.mu.Unlock()
+	})
+	requireBothCalls(t, res)
 }

@@ -180,11 +180,19 @@ func (d *replayDrive) call(ctx context.Context, id, kind, name string, q *reques
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// A branch of Parallel that began before the evaluation stopped reads its
+	// first call, whenever the scheduler runs it: the calls reached in
+	// parallel are all in the outcome, not those that happened to be read
+	// before a branch beside them stopped.
+	pass := false
+	if c, ok := ctx.(*Context); ok {
+		pass = c.replayPass.CompareAndSwap(true, false)
+	}
 	d.mu.Lock()
 	boundary := cloneReplayCall(d.boundary)
 	cause := d.cause
 	d.mu.Unlock()
-	if boundary != nil {
+	if boundary != nil && !pass {
 		return nil, &ReplayBoundaryError{Call: *boundary, Cause: cause}
 	}
 	row, err := d.k.rt.store.Get(ctx, id)
@@ -228,6 +236,13 @@ func (d *replayDrive) call(ctx context.Context, id, kind, name string, q *reques
 		return nil, &CallError{RunID: id, Action: calledAction(ri.Plan), Status: ri.Status, Message: ri.Error}
 	}
 	return ri.Output, nil
+}
+
+// stopped: the evaluation has stopped at a call.
+func (d *replayDrive) stopped() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.boundary != nil
 }
 
 func (d *replayDrive) append(call ReplayCall) {

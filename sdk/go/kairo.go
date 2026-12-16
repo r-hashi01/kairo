@@ -88,6 +88,19 @@ func retryWorkflow(err error) bool {
 	return errors.As(err, &retry)
 }
 
+// stuckDrive: err is a drive that stopped at something only a change can
+// move: a replay that left its record (ADR 0084), a request refused (ADR
+// 0099), a call-id rule version not here (ADR 0101), or a call's result
+// lost. Such a drive is given back to kairod without a retry: it is driven
+// again when something of it happens, not at once (ADR 0060, 0063).
+func stuckDrive(err error) bool {
+	return err != nil && (errors.Is(err, ErrDiverged) || refused(err) || errors.Is(err, ErrResultLost))
+}
+
+// retryDrive: kairod is asked to drive again at once: an explicit
+// RetryWorkflow or a transient error, not a stuck drive.
+func retryDrive(err error) bool { return retryWorkflow(err) && !stuckDrive(err) }
+
 // ErrTimedOut: a wait's timeout came before its signal (WaitTimeout).
 var ErrTimedOut = errors.New("kairo: the wait timed out")
 
@@ -1275,7 +1288,7 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			_ = k.remote.release(context.Background(), *claim, true)
 			return res, err
 		}
-		if releaseErr := k.remote.release(context.Background(), *claim, retryWorkflow(err)); releaseErr != nil && err == nil {
+		if releaseErr := k.remote.release(context.Background(), *claim, retryDrive(err)); releaseErr != nil && err == nil {
 			return nil, releaseErr
 		}
 		if retryWorkflow(err) {
@@ -1406,7 +1419,7 @@ func (k *Kairo) runChildAs(ctx context.Context, name string, in json.RawMessage,
 		_ = k.remote.release(context.Background(), *claim, true)
 		return res, runErr
 	}
-	if releaseErr := k.remote.release(context.Background(), *claim, retryWorkflow(runErr)); releaseErr != nil && runErr == nil {
+	if releaseErr := k.remote.release(context.Background(), *claim, retryDrive(runErr)); releaseErr != nil && runErr == nil {
 		return nil, releaseErr
 	}
 	return res, runErr
@@ -2436,7 +2449,7 @@ func (k *Kairo) Tick(ctx context.Context) (next time.Time, ok bool, err error) {
 				k.remote.drop(claim.Run.RunID)
 				return time.Time{}, false, driveErr
 			}
-			if releaseErr := k.remote.release(context.Background(), *claim, retryWorkflow(driveErr)); releaseErr != nil {
+			if releaseErr := k.remote.release(context.Background(), *claim, retryDrive(driveErr)); releaseErr != nil {
 				return time.Time{}, false, releaseErr
 			}
 			if driveErr != nil && !errors.Is(driveErr, ErrSuspended) && !retryWorkflow(driveErr) && !errors.Is(driveErr, errUnknownPlan) {

@@ -867,7 +867,7 @@ func (k *Kairo) driveRemoteClaim(ctx context.Context, claim remoteDriveClaim) {
 		_ = k.remote.release(context.Background(), claim, true)
 		return
 	}
-	if releaseErr := k.remote.release(context.Background(), claim, retryWorkflow(err)); releaseErr != nil {
+	if releaseErr := k.remote.release(context.Background(), claim, retryDrive(err)); releaseErr != nil {
 		k.rt.logger.Warn("kairo: releasing a workflow claim", "workflow", claim.Run.RunID, "err", releaseErr)
 	}
 	if err != nil && !errors.Is(err, ErrSuspended) && !errors.Is(err, errUnknownPlan) && !retryWorkflow(err) && !errors.Is(err, ErrCancelled) {
