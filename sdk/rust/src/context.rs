@@ -64,7 +64,8 @@ pub(crate) struct Ctx {
     /// This branch of parallel began in a Replay before it had stopped, so
     /// its first call is read even if a branch beside it stopped the
     /// evaluation first (see ReplayDrive::call). Shared with with_value.
-    pub(crate) replay_pass: Arc<AtomicBool>,
+    /// None outside a Replay: a drive does not pay for it (ADR 0041).
+    pub(crate) replay_pass: Option<Arc<AtomicBool>>,
 }
 
 /// Values a Context carries (Context::with_value).
@@ -106,7 +107,7 @@ impl Context {
             cancelled,
             div,
             token,
-            replay_pass: Arc::default(),
+            replay_pass: None,
         }))
     }
 
@@ -403,7 +404,10 @@ impl Context {
                 cancelled: c.cancelled.clone(),
                 div: c.div.clone(),
                 token: c.token.clone(),
-                replay_pass: Arc::new(AtomicBool::new(replay_pass)),
+                replay_pass: c
+                    .replay
+                    .as_ref()
+                    .map(|_| Arc::new(AtomicBool::new(replay_pass))),
             }));
             futs.push(b(ctx));
         }
