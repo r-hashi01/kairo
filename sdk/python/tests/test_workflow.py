@@ -6,6 +6,7 @@ Needs go. Also the serverless mode (suspend)."""
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import shutil
 import subprocess
@@ -1150,8 +1151,20 @@ class WorkflowTest(unittest.TestCase):
                 if o.kind == RUN_STUCK:
                     stuck[o.run_id] = stuck.get(o.run_id, 0) + 1
 
+            # What the processes warn of: a stopped drive is not logged as a
+            # retry.
+            warned: list[str] = []
+
+            class Warned(logging.Handler):
+                def emit(self, record: logging.LogRecord) -> None:
+                    warned.append(record.getMessage())
+
+            log = logging.getLogger("kairo.test.wspin")
+            log.propagate = False
+            log.addHandler(Warned())
+
             def process(mode: str) -> Kairo:
-                k = Kairo(self.url, worker=self.sock, mode=mode, observe=observe)
+                k = Kairo(self.url, worker=self.sock, mode=mode, observe=observe, logger=log)
 
                 @k.action("wspin-pay")
                 def pay(x, ctx):
@@ -1197,6 +1210,8 @@ class WorkflowTest(unittest.TestCase):
             try:
                 with self.assertRaises(StoppedError) as e:
                     await k.run("wspin-lost", "x", id=lost)
+                self.assertNotIn("transient", str(e.exception))
+                self.assertEqual([m for m in warned if "retrying" in m], [])
                 cause: BaseException | None = e.exception
                 while cause is not None and not isinstance(cause, ResultLostError):
                     cause = cause.__cause__
