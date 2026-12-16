@@ -18,7 +18,7 @@ use serde_json::json;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,6 +61,10 @@ pub(crate) struct Ctx {
     /// with an effect is made (ADR 0084); None in a diagnostic replay.
     div: Option<Arc<Divergence>>,
     token: CancelToken,
+    /// This branch of parallel began in a Replay before it had stopped, so
+    /// its first call is read even if a branch beside it stopped the
+    /// evaluation first (see ReplayDrive::call). Shared with with_value.
+    pub(crate) replay_pass: Arc<AtomicBool>,
 }
 
 /// Values a Context carries (Context::with_value).
@@ -102,6 +106,7 @@ impl Context {
             cancelled,
             div,
             token,
+            replay_pass: Arc::default(),
         }))
     }
 
@@ -127,6 +132,7 @@ impl Context {
             cancelled: c.cancelled.clone(),
             div: c.div.clone(),
             token: c.token.clone(),
+            replay_pass: c.replay_pass.clone(),
         }))
     }
 
@@ -370,6 +376,10 @@ impl Context {
         // for the first, p<i>@<k> for the k-th after it.
         let k = self.0.parallels.fetch_add(1, Ordering::SeqCst);
         let root = self.0.root.clone().unwrap_or_else(|| self.clone());
+        // Whether a Replay had stopped when this parallel began, decided once:
+        // every branch began before it stopped, even one made after an
+        // earlier branch stopped it.
+        let replay_pass = self.0.replay.as_ref().is_some_and(|r| !r.stopped());
         let mut futs = Vec::with_capacity(branches.len());
         for (i, b) in branches.into_iter().enumerate() {
             let mut lane = format!("p{i}");
@@ -393,6 +403,7 @@ impl Context {
                 cancelled: c.cancelled.clone(),
                 div: c.div.clone(),
                 token: c.token.clone(),
+                replay_pass: Arc::new(AtomicBool::new(replay_pass)),
             }));
             futs.push(b(ctx));
         }

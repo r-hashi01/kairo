@@ -9,6 +9,7 @@ use crate::kairo::{called_action, done, workflow_of, Kairo, PLAN_CALL, PLAN_WAIT
 use crate::runtime::{info, RunInfo};
 use crate::store::Store;
 use crate::sync::{CancelToken, CatchUnwind};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 /// How the evaluation ended.
@@ -78,6 +79,11 @@ pub(crate) fn replay_call_kind(plan: &str) -> (&'static str, String) {
 }
 
 impl ReplayDrive {
+    /// Whether the evaluation has stopped at a call.
+    pub(crate) fn stopped(&self) -> bool {
+        self.lock().boundary.is_some()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -106,10 +112,17 @@ impl ReplayDrive {
         q: &Request,
         input: &str,
     ) -> Result<Option<String>, Error> {
+        // A branch of parallel that began before the evaluation stopped reads
+        // its first call, however its branches were polled: the calls reached
+        // in parallel are all in the outcome, not only those read before a
+        // branch beside them stopped.
+        let pass = c.0.replay_pass.swap(false, Ordering::SeqCst);
         {
             let s = self.lock();
             if let Some(b) = &s.boundary {
-                return Err(Error::ReplayBoundary(Box::new(b.clone()), s.cause.clone()));
+                if !pass {
+                    return Err(Error::ReplayBoundary(Box::new(b.clone()), s.cause.clone()));
+                }
             }
         }
         let mut call = ReplayCall {

@@ -2011,6 +2011,114 @@ async fn replay_is_of_the_run_it_read() {
     b.close().await.unwrap();
 }
 
+/// Replays workflow pair, stopped with pay(1) recorded in the second branch of
+/// a parallel, with the branches of `par` (each pays its number): the
+/// outcome, and each call's status by its input.
+async fn replay_of_pair(par: Vec<u64>) -> (ReplayResult, HashMap<String, String>) {
+    let mem = Arc::new(MemStore::new());
+    let (now, _) = paused_clock();
+    let k = open_with(mem.clone(), &now, suspend).await;
+    k.action(
+        "pay",
+        Effect::Real,
+        |_t, n: u64| async move { ok(n) },
+        ActionOptions::default(),
+    );
+    let replaying = Arc::new(AtomicBool::new(false));
+    let r = replaying.clone();
+    k.workflow(
+        "pair",
+        move |ctx: Context, _: ()| {
+            let (r, par) = (r.clone(), par.clone());
+            async move {
+                if !r.load(Ordering::SeqCst) {
+                    // pay(1) in the branch it is replayed in (a call's id has
+                    // its lane).
+                    ctx.parallel(vec![
+                        branch(|_b: Context| async move { Ok(()) }),
+                        branch(|b: Context| async move {
+                            b.call::<u64, _>("pay", &1u64).await.map(|_| ())
+                        }),
+                    ])
+                    .await?;
+                    return Err(Error::retry_workflow(Error::msg("the process stops")));
+                }
+                let bs: Vec<Branch> = par
+                    .into_iter()
+                    .map(|n| {
+                        branch(move |b: Context| async move {
+                            b.call::<u64, _>("pay", &n).await.map(|_| ())
+                        })
+                    })
+                    .collect();
+                ctx.parallel(bs).await
+            }
+        },
+        WorkflowOptions::default(),
+    );
+    k.start().await.unwrap();
+    assert!(
+        k.run::<(), _>("pair", &(), id("w")).await.is_err(),
+        "the first drive stops"
+    );
+    replaying.store(true, Ordering::SeqCst);
+    let res = k.replay("w").await.unwrap();
+    let by_input = res
+        .calls
+        .iter()
+        .map(|c| (c.input.clone().unwrap_or_default(), c.status.clone()))
+        .collect();
+    (res, by_input)
+}
+
+/// A branch of parallel that has not read its call when a branch beside it
+/// stops the evaluation still reads it: the calls reached in parallel are all
+/// in the outcome, however the branches were polled. Here the first branch
+/// stops it at pay(2)'s missing record before the second reads pay(1)'s.
+#[tokio::test(start_paused = true)]
+async fn replay_gives_the_calls_of_a_branch_that_started_late() {
+    let (res, got) = replay_of_pair(vec![2, 1]).await;
+    assert_eq!(res.outcome, ReplayOutcome::Boundary, "{res:?}");
+    assert_eq!(
+        res.boundary
+            .as_ref()
+            .and_then(|b| b.input.clone())
+            .as_deref(),
+        Some("2")
+    );
+    assert_eq!(res.calls.len(), 2, "{:?}", res.calls);
+    assert_eq!(
+        got.get("1").map(String::as_str),
+        Some("completed"),
+        "{got:?}"
+    );
+    assert_eq!(got.get("2").map(String::as_str), Some("missing"), "{got:?}");
+}
+
+/// Whether a Replay had stopped is decided once, as parallel begins: every
+/// branch of a wide parallel reads its call. pay(1) has a record, the 63
+/// others none.
+#[tokio::test(start_paused = true)]
+async fn replay_gives_the_calls_of_every_branch_of_a_wide_parallel() {
+    const N: u64 = 64;
+    let (res, got) = replay_of_pair((0..N).collect()).await;
+    assert_eq!(res.outcome, ReplayOutcome::Boundary, "{res:?}");
+    assert_eq!(
+        (res.calls.len(), got.len()),
+        (N as usize, N as usize),
+        "{:?}",
+        res.calls
+    );
+    for i in 0..N {
+        let want = if i == 1 { "completed" } else { "missing" };
+        assert_eq!(
+            got.get(&i.to_string()).map(String::as_str),
+            Some(want),
+            "pay({i})"
+        );
+    }
+}
+
 /// An input that cannot be made JSON without losing a number (a NaN, an
 /// infinity: serde_json writes them as null) is not submitted or called,
 /// and nothing is made (ADR 0099, decision 3).
