@@ -44,6 +44,14 @@ type RunRow struct {
 	// ParentGeneration is Parent's Generation when this run was made under
 	// it (empty: no parent, or made before generations).
 	ParentGeneration string
+	// InputDigestVersion is the form of InputDigest (ADR 0099): 1, the
+	// digest of the request the run was made for (its kind, name and
+	// input), 64 lowercase hex digits; 0, a row of the form before it
+	// (written by an SDK that knows neither column), with no digest, checked
+	// by the input it keeps. Both are set when the run is made and never
+	// changed: a row's later writes keep them, and nothing writes them back.
+	InputDigestVersion int
+	InputDigest        string // empty: NULL
 }
 
 const maxCreationOrder int64 = 1<<53 - 1
@@ -263,7 +271,7 @@ type retryStore struct{ Store }
 // would otherwise be handed over to nobody for a lease period, so that the
 // process of the same name, opened again, could not take it up (issue #178).
 func storeRetry(ctx context.Context, err error) error {
-	if err == nil || errors.Is(err, ErrParentUnavailable) || errors.Is(err, errChildrenUnsettled) || errors.Is(err, errStaleRun) || retryWorkflow(err) {
+	if err == nil || errors.Is(err, ErrParentUnavailable) || errors.Is(err, errChildrenUnsettled) || errors.Is(err, errStaleRun) || refused(err) || retryWorkflow(err) {
 		return err
 	}
 	if cerr := ctx.Err(); cerr != nil {

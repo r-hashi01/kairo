@@ -14,6 +14,7 @@ import unittest
 
 from kairo_sdk.backend import EmbeddedBackend
 from kairo_sdk.embedded import Embedded, keep_finished_ms
+from kairo_sdk.identity import RequestMismatchError
 from kairo_sdk.protocol import Result
 from kairo_sdk.store import ParentUnavailableError, SQLiteStore, StaleRunError
 from kairo_sdk.workflow import Kairo, Suspended
@@ -78,7 +79,11 @@ class RetentionTest(unittest.TestCase):
             await k.submit("quick", "kept", id="external-child", parent="external-parent")
             self.assertEqual(await k.result("external-child"), "kept")
             self.assertEqual((await backend.get("external-child")).get("parent"), "external-parent")
-            await k.submit("quick", "ignored", id="external-child")
+            await k.submit("quick", "kept", id="external-child")
+            # Another input is another request: refused (ADR 0099).
+            with self.assertRaises(RequestMismatchError) as refused:
+                await k.submit("quick", "ignored", id="external-child")
+            self.assertEqual((refused.exception.run_id, refused.exception.differs), ("external-child", ["input"]))
             self.assertNotIn("external-child", [r["run_id"] for r in await k.list()])
 
             db = sqlite3.connect(path)
@@ -96,7 +101,7 @@ class RetentionTest(unittest.TestCase):
                 await k.submit("quick", "x", id="bad-finished", parent="finished-parent")
             await k.submit("hold", None, id="other-parent")
             with self.assertRaises(ParentUnavailableError):
-                await k.submit("quick", "x", id="external-child", parent="other-parent")
+                await k.submit("quick", "kept", id="external-child", parent="other-parent")
             for i in range(5):
                 parent = f"settlement-parent-{i}"
                 child = f"settlement-child-{i}"

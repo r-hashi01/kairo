@@ -32,9 +32,22 @@ from typing import Any
 
 from .client import KairoError
 from .core import Core
+from .identity import INPUT_DIGEST_VERSION, ReachMark, Request, RequestRefusedError, verify_request
 from .observe import LOGGER, RUN_SETTLED, RUN_STARTED, RUN_STUCK, STEP_FINISHED, STEP_STARTED, Observation, Observer, observe, step_status
 from .protocol import Result
-from .store import Changes, LeaseRow, RunRow, SharedRateRequest, SharedRateSettlement, StaleRunError, Store, TimerRow, is_workflow_retry, retrying_store
+from .store import (
+    Changes,
+    LeaseRow,
+    ParentUnavailableError,
+    RunRow,
+    SharedRateRequest,
+    SharedRateSettlement,
+    StaleRunError,
+    Store,
+    TimerRow,
+    is_workflow_retry,
+    retrying_store,
+)
 from .worker import Task, TaskContext
 
 #: Runs the action of a dispatched step here (it may block: it runs on a thread).
@@ -55,6 +68,12 @@ PLAN_WORKFLOW = "kairo.workflow"
 
 #: EffectWeakenedError's message, without the run.
 EFFECT_WEAKENED = "a real attempt is out and its action is no longer real"
+
+
+class ParentGenerationNeeded(Exception):
+    """The run is to be made under a parent made before generations, which is
+    given one first (ADR 0097), then the start tried again. Nothing was
+    written."""
 
 
 class _ParentNotReached(Exception):
@@ -219,7 +238,8 @@ class Embedded:
         self._named = owner is not None
         self.plans: dict[str, dict[str, Any]] = {}
         self.handler: ActionHandler | None = None
-        self._waiters: dict[str, set[asyncio.Future[dict[str, Any]]]] = {}
+        # Waiting for a run to settle: told its row as it settles.
+        self._waiters: dict[str, set[asyncio.Future[RunRow]]] = {}
         self._hooks: set[Callable[[dict[str, Any]], None]] = set()
         self._timers: dict[str, asyncio.TimerHandle] = {}
         self._running: dict[str, TaskContext] = {}
@@ -346,6 +366,11 @@ class Embedded:
         then: list[dict[str, Any]] | None = None,
         parent_gen: str = "",
         existing_gen: str = "",
+        request: Request | None = None,
+        check: bool = False,
+        reach: ReachMark | None = None,
+        submitted: bool = False,
+        need_parent_gen: bool = False,
     ) -> dict[str, Any]:
         """Starts a run of plan, or finds it: a run id is an idempotency key.
         parent: the run that makes this one, which it is kept and removed with
@@ -359,7 +384,22 @@ class Embedded:
         generation is found, and none is made; gone, or made again since:
         StaleRunError, checked in the transaction that would make it. The
         answer's "generation" is the run's ("" for one made before
-        generations)."""
+        generations).
+
+        ADR 0099: request is what the run is made for; a new run's row keeps
+        its digest (every run of the SDK's plans is made with one). With
+        check, a run of the id found is checked with it, in the transaction
+        that finds it: one made for another request (or that cannot be
+        checked) is refused (RequestMismatchError, RequestUnverifiableError),
+        and nothing changes; one made before generations, joined, is given
+        one there. reach, if given, is published once the transaction that
+        checked the run, or made it, has committed (ADR 0062): not before,
+        and not if it did not. submitted (a submission from outside a drive):
+        a run found under another parent than parent is refused before
+        anything of it is written, and one made before generations it joins
+        is given one only if its parent can still have it. need_parent_gen:
+        the parent has no generation yet; a run is not made under it here
+        (ParentGenerationNeeded), but one there is checked."""
         p = self._plan(plan)
         if p is None:
             raise KairoError(404, f"no plan {plan}")
@@ -376,22 +416,29 @@ class Embedded:
             "drive": drive,
             "parent_gen": parent_gen,
             "existing_gen": existing_gen,
+            "request": request,
+            "check": check,
+            "reach": reach,
+            "submitted": submitted,
+            "need_parent_gen": need_parent_gen,
         }
+        events = [ev] + [dict(e, at=at) for e in then or ()]
         try:
-            out = await self._process_report(run_id, ANY_RUN, [ev] + [dict(e, at=at) for e in then or ()], begin=begin)
-            existing, gen = out["existing"], out["generation"]
-        except StaleRunError:
-            raise  # not a race lost: a run found now would be another's
+            out = await self._process_report(run_id, ANY_RUN, events, begin=begin)
+        except (StaleRunError, RequestRefusedError):
+            raise  # not a race lost: a run found now would be another's, or is refused
         except Exception:
-            # Two processes starting one id at once: the one that lost finds it.
+            # Two processes starting one id at once: the one that lost finds
+            # it, in a transaction of its own, where it is checked with the
+            # run it finds (ADR 0099), not taken as its own.
             try:
                 found = await self.store.get(run_id)
             except Exception:
                 found = None
             if found is None:
                 raise
-            existing, gen = True, found.generation
-        return {"run_id": run_id, "existing": existing, "generation": gen}
+            out = await self._process_report(run_id, ANY_RUN, events, begin=begin)
+        return {"run_id": run_id, "existing": out["existing"], "generation": out["generation"]}
 
     @property
     def lease(self) -> int:
@@ -431,16 +478,25 @@ class Embedded:
         """Fallback for absent or lost process notifications (ADR 0059, 0079)."""
         for id in list(self._waiters):
             try:
-                r = await self.get(id)
+                row = await self.row(id)
             except KairoError:
                 continue
-            if r["status"] in SETTLED:
+            if row.status in SETTLED:
                 for f in list(self._waiters.get(id, ())):
                     if not f.done():
-                        f.set_result(r)
+                        f.set_result(row)
 
     async def get(self, run_id: str) -> dict[str, Any]:
         return info(await self.row(run_id))
+
+    async def get_gen(self, run_id: str, gen: str) -> dict[str, Any]:
+        """get of the run of run_id of generation gen, the one a request was
+        checked with or made (ADR 0097, 0099): StaleRunError if the run there
+        is another, or there is none."""
+        row = await self.store.get(run_id)
+        if row is None or row.generation != gen:
+            raise StaleRunError(f"{run_id}: the run of this generation is no longer there")
+        return info(row)
 
     async def row(self, run_id: str) -> RunRow:
         """Run run_id's row (with its generations, ADR 0097)."""
@@ -560,19 +616,25 @@ class Embedded:
             await self.ensure_generation(id)
         return bool(runs)
 
-    async def wait(self, run_id: str, until: frozenset[str] | set[str] = SETTLED) -> dict[str, Any]:
+    async def wait(self, run_id: str, until: frozenset[str] | set[str] = SETTLED, gen: str = "") -> dict[str, Any]:
         """Waits until the run has finished or stopped for review (in this
         process's view, and other processes' with a store that listens);
-        with until DONE, only until it has finished."""
+        with until DONE, only until it has finished. With gen, of the run of
+        that generation (ADR 0097, 0099): another run of the id there (or
+        none) is not it, and its outcome is not this run's: StaleRunError."""
         while True:
-            fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+            fut: asyncio.Future[RunRow] = asyncio.get_running_loop().create_future()
             self._waiters.setdefault(run_id, set()).add(fut)
             try:
                 # Registered first, then read: an end between the two still wakes us.
-                now = await self.get(run_id)
+                now = await (self.get_gen(run_id, gen) if gen else self.get(run_id))
                 if now["status"] in until:
                     return now
-                r = await fut
+                row = await fut
+                if gen and row.generation != gen:
+                    # Another run of the id settled: the one waited for is gone.
+                    raise StaleRunError(f"{run_id}: the run of this generation is no longer there")
+                r = info(row)
                 if r["status"] in until:
                     return r
                 # Woken as it stopped for review: wait on, from a new read.
@@ -583,10 +645,10 @@ class Embedded:
                     if not ws:
                         del self._waiters[run_id]
 
-    async def wait_done(self, run_id: str) -> dict[str, Any]:
+    async def wait_done(self, run_id: str, gen: str = "") -> dict[str, Any]:
         """Waits until the run has finished: one stopped for review waits for
-        its review (ADR 0058)."""
-        return await self.wait(run_id, DONE)
+        its review (ADR 0058). gen: as wait's."""
+        return await self.wait(run_id, DONE, gen)
 
     async def signal(self, run_id: str, name: str, payload: Any = None) -> None:
         await self.signal_applied(run_id, name, payload)
@@ -772,11 +834,11 @@ class Embedded:
             return
 
         async def wake() -> None:
-            r = await self.get(run_id)
-            if r["status"] in SETTLED:
+            row = await self.row(run_id)
+            if row.status in SETTLED:
                 for f in list(self._waiters.get(run_id, ())):
                     if not f.done():
-                        f.set_result(r)
+                        f.set_result(row)
 
         self._track(wake())
 
@@ -990,11 +1052,44 @@ class Embedded:
             # #192 review).
             end_leases = [e["act"] for e in events if e["kind"] in OUTCOMES and e.get("act") is not None]
             none: dict[str, Any] = {"existing": False, "applied": False, "started": False, "settled": False, "commands": [], "row": row,
-                                    "stale": False, "generation": ""}
+                                    "stale": False, "generation": "", "reached": False}
             if start is not None and begin["existing_gen"] and (row is None or row.generation != begin["existing_gen"]):  # type: ignore[index]
                 return Changes(dict(none, stale=True))  # the run driven is gone: no other is made for it
             if row is not None and start is not None:
-                return Changes(dict(none, existing=True, generation=row.generation))
+                assert begin is not None
+                found = row.generation
+                adopt_ch: Changes[dict[str, Any]] | None = None
+                if begin["check"]:
+                    # The run found was made for this request, or nothing of
+                    # it changes (ADR 0099).
+                    verify_request(run_id, row, begin["request"])
+                    if begin["submitted"] and begin["parent"] and row.parent != begin["parent"]:
+                        # Under another parent: refused as the request is,
+                        # before anything is written (ADR 0065, 0099).
+                        raise ParentUnavailableError(f"parent {begin['parent']}: run {run_id} already belongs to parent {row.parent!r}")
+                    if not found:
+                        # Joined, a run made before generations is given its
+                        # own in the same transaction (ADR 0097): what the
+                        # request goes on with is this run, not one of the id
+                        # made after (ADR 0099).
+                        found = new_generation()
+                        adopt_ch = Changes(dict(none), row=_adopted(row, found), adopt_generation=True, generation=found)
+                        if begin["submitted"] and row.parent and row.status not in DONE:
+                            # Only if its parent can still have it: the
+                            # submission is refused otherwise (ADR 0065), and
+                            # this is not written.
+                            adopt_ch.guard_parent = row.parent
+                result = dict(none, existing=True, generation=found, reached=True)
+                if adopt_ch is not None:
+                    adopt_ch.result = result
+                    return adopt_ch
+                return Changes(result)
+            if row is None and start is not None and begin["request"] is None and _sdk_plan(start["name"]):  # type: ignore[index]
+                # Every run of the SDK's plans is made with its request's
+                # digest (ADR 0099).
+                raise RuntimeError(f"kairo: run {run_id} made without its request")
+            if row is None and start is not None and begin["need_parent_gen"]:  # type: ignore[index]
+                raise ParentGenerationNeeded(run_id)
             # The run's generation; a run made before them is given one now.
             adopt = False
             run_gen = ""
@@ -1093,9 +1188,14 @@ class Embedded:
                 generation=run_gen,
                 parent_generation=row.parent_generation if row is not None else begin["parent_gen"],  # type: ignore[index]
             )
+            if row is None and begin is not None and begin["request"] is not None:
+                # Written when it is made only (ADR 0099): with_run keeps them.
+                nxt.input_digest_version, nxt.input_digest = INPUT_DIGEST_VERSION, begin["request"].digest
             settled = res["status"] in SETTLED and res["status"] != (row.status if row else None)
             ch = Changes(
-                dict(none, applied=True, started=row is None, settled=settled, commands=commands, row=nxt, generation=run_gen),
+                # Made: reached by the replay that made it.
+                dict(none, applied=True, started=row is None, settled=settled, commands=commands, row=nxt, generation=run_gen,
+                     reached=start is not None),
                 events=recorded,
                 row=nxt,
                 guard_parent=begin["parent"] if row is None and begin is not None and begin["guard_parent"] else None,
@@ -1123,8 +1223,11 @@ class Embedded:
             if row is None and begin is not None and begin["drive"] and not done:
                 ch.set_leases.append(LeaseRow(run_id, 0, begin["drive"], self.owner, at + self.lease_ms, run_gen))
             # Its workflow is to be driven on: by this process, or, if it
-            # stops first, by whichever takes the lease up (ADR 0059).
-            if settled and nxt.parent and self.lease_parents and not self.reached_by(run_id, nxt.parent_generation):
+            # stops first, by whichever takes the lease up (ADR 0059). Not if
+            # the parent's replay reached it: published, or (a run made now,
+            # its reach published once this commits) the start says so.
+            parent_is_driving = self.reached_by(run_id, nxt.parent_generation) or (begin is not None and begin["reach"] is not None)
+            if settled and nxt.parent and self.lease_parents and not parent_is_driving:
                 ch.set_leases.append(LeaseRow(nxt.parent, 0, new_token(), self.owner, at + self.lease_ms, nxt.parent_generation))
             return ch
 
@@ -1144,6 +1247,13 @@ class Embedded:
         if out["stale"]:
             self.logger.warning("kairo: run %s: work for an earlier run of the id changed nothing (ADR 0097)", run_id)
             raise StaleRunError(f"{run_id}: the work is for an earlier run of the same id")
+        mark: ReachMark | None = begin["reach"] if begin is not None else None
+        if out["reached"] and mark is not None and not mark.on:
+            # Committed: the reach is published, before what the run does
+            # next (its step, carried out below) can settle it or be
+            # recovered (ADR 0062, 0099).
+            self.reach(run_id, mark.gen, True)
+            mark.on = True
         report = {"existing": bool(out["existing"]), "applied": bool(out["applied"]), "generation": run_gen}
         if self._closed:
             return report
@@ -1168,7 +1278,7 @@ class Embedded:
             r = info(row)
             for f in list(self._waiters.get(run_id, ())):
                 if not f.done():
-                    f.set_result(r)
+                    f.set_result(row)
             for h in list(self._hooks):
                 h(r)
         # Along the way: what no process is doing (at most once a lease period).

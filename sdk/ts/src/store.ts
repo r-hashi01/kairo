@@ -4,6 +4,7 @@
 // the events, replace the state and arm or disarm timers.
 
 import type { CoreEvent } from './core.ts';
+import { refused } from './identity.ts';
 import { PgLiveness, SQLiteLiveness, type Liveness } from './liveness.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readdir, realpath, rm, rmdir } from 'node:fs/promises';
@@ -77,6 +78,17 @@ export interface RunRow {
 	generation?: string;
 	/** parent's generation when this run was made under it (empty: no parent, or made before generations). */
 	parentGeneration?: string;
+	/**
+	 * The form of inputDigest (ADR 0099): 1, the digest of the request the
+	 * run was made for (its kind, name and input), 64 lowercase hex digits;
+	 * 0, a row of the form before it (written by an SDK that knows neither
+	 * column), with no digest, checked by the input it keeps. Both are set
+	 * when the run is made and never changed: a row's later writes keep
+	 * them, and nothing writes them back.
+	 */
+	inputDigestVersion?: number;
+	/** Empty: NULL. */
+	inputDigest?: string;
 }
 
 /** Root runs for list (ADR 0059): of workflow, in status, created in [since, until), after the run after, at most limit. */
@@ -273,7 +285,7 @@ export function retryingStore(store: Store): Store {
 				try {
 					return await Reflect.apply(value, target, args);
 				} catch (e) {
-					if (e === callbackError || e instanceof ParentUnavailableError || e instanceof ChildrenUnsettledError || e instanceof StaleRunError || isWorkflowRetry(e)) throw e;
+					if (e === callbackError || e instanceof ParentUnavailableError || e instanceof ChildrenUnsettledError || e instanceof StaleRunError || refused(e) || isWorkflowRetry(e)) throw e;
 					throw new WorkflowRetryError(`kairo store: ${String((e as Error)?.message ?? e)}`, { cause: e });
 				}
 			};
@@ -342,11 +354,15 @@ function rateExpiry(r: SharedRateRow, now: number): number {
 /**
  * Columns added to tables made before them (table, column, type): parent
  * (ADR 0054), workflow and meta (ADR 0059), created_order (ADR 0083), the
- * generations (ADR 0097; NULL: made before them).
+ * generations (ADR 0097; NULL: made before them), the input digest and its
+ * form (ADR 0099; 0 and NULL: a row of the form before it, which an SDK that
+ * does not know the columns still writes). The same columns as the Go and
+ * Python SDKs'.
  */
 const ADDED = (big: string): [string, string, string][] => [
 	['run', 'parent', 'TEXT'], ['run', 'workflow', 'TEXT'], ['run', 'meta', 'TEXT'], ['run', 'created_order', `${big} NOT NULL DEFAULT 0`],
 	['run', 'generation', 'TEXT'], ['run', 'parent_generation', 'TEXT'], ['timer', 'generation', 'TEXT'], ['lease', 'generation', 'TEXT'],
+	['run', 'input_digest_version', 'INTEGER NOT NULL DEFAULT 0'], ['run', 'input_digest', 'TEXT'],
 ];
 
 /** After the tables (and the columns added to older ones): the indexes for removal (ADR 0054) and listing (ADR 0059). */
@@ -357,17 +373,18 @@ const DDL_REMOVAL = (p: string) => [
 	`CREATE INDEX IF NOT EXISTS ${p}run_roots_order ON ${p}run (created_order, created_at, id) WHERE parent IS NULL`,
 ];
 
-const RUN_COLS = 'id, plan, hash, state, input, status, output, error, seq, created_at, updated_at, parent, workflow, meta, created_order, generation, parent_generation';
+const RUN_COLS = 'id, plan, hash, state, input, status, output, error, seq, created_at, updated_at, parent, workflow, meta, created_order, generation, parent_generation, input_digest_version, input_digest';
 const RUN_ORDER = 'created_order, created_at, id';
 const MAX_CREATION_ORDER = Number.MAX_SAFE_INTEGER;
 
 /**
- * A new run's row, or the changes to it: workflow, meta and the parent's
- * generation are set once (ADR 0059, 0097); the generation is given to a
+ * A new run's row, or the changes to it: workflow, meta, the parent's
+ * generation and the input digest and its form are set once (ADR 0059,
+ * 0097, 0099: an update does not set them); the generation is given to a
  * run made before generations (the store keeps one already set).
  */
 const PUT = (p: string, ph: (i: number) => string) =>
-	`INSERT INTO ${p}run (${RUN_COLS}) VALUES (${Array.from({ length: 17 }, (_, i) => ph(i + 1)).join(', ')})
+	`INSERT INTO ${p}run (${RUN_COLS}) VALUES (${Array.from({ length: 19 }, (_, i) => ph(i + 1)).join(', ')})
 	 ON CONFLICT (id) DO UPDATE SET state = excluded.state, status = excluded.status, output = excluded.output, error = excluded.error,
 	 seq = excluded.seq, updated_at = excluded.updated_at, generation = excluded.generation`;
 
@@ -442,7 +459,8 @@ function runRow(r: any): RunRow | undefined {
 	if (!r) return undefined;
 	return { id: r.id, plan: r.plan, hash: r.hash, state: new Uint8Array(r.state), input: r.input ?? null, status: r.status, output: r.output, error: r.error,
 		seq: Number(r.seq), createdOrder: Number(r.created_order), createdAt: Number(r.created_at), updatedAt: Number(r.updated_at), parent: r.parent ?? null,
-		workflow: r.workflow ?? null, meta: r.meta ?? null, generation: r.generation ?? '', parentGeneration: r.parent_generation ?? '' };
+		workflow: r.workflow ?? null, meta: r.meta ?? null, generation: r.generation ?? '', parentGeneration: r.parent_generation ?? '',
+		inputDigestVersion: Number(r.input_digest_version ?? 0), inputDigest: r.input_digest ?? '' };
 }
 
 /** A timer row as the database gives it. */
@@ -655,6 +673,8 @@ export class SQLiteStore implements Store {
 				if (before) {
 					r.createdOrder = before.createdOrder;
 					r.parentGeneration = before.parentGeneration;
+					r.inputDigestVersion = before.inputDigestVersion;
+					r.inputDigest = before.inputDigest;
 					if (before.generation) r.generation = before.generation;
 				} else if (r.parent || r.workflow) {
 					const next = this.db.prepare(`UPDATE ${this.p}counter SET value = value + 1 WHERE name = 'run_order' AND value < ? RETURNING value`).get(MAX_CREATION_ORDER);
@@ -662,7 +682,7 @@ export class SQLiteStore implements Store {
 					r.createdOrder = Number(next.value);
 				}
 				this.q.put.run(r.id, r.plan, r.hash, r.state, r.input, r.status, r.output, r.error, seq, r.createdAt, r.updatedAt, r.parent, r.workflow, r.meta, r.createdOrder ?? 0,
-					nullGen(r.generation), nullGen(r.parentGeneration));
+					nullGen(r.generation), nullGen(r.parentGeneration), r.inputDigestVersion ?? 0, nullGen(r.inputDigest));
 				if (c.adoptGeneration && r.generation) for (const q of this.q.adopt) q.run(r.generation, id);
 			}
 			if (c.clearTimers) {
@@ -1020,6 +1040,8 @@ export class PostgresStore implements Store {
 				if (before) {
 					r.createdOrder = before.createdOrder;
 					r.parentGeneration = before.parentGeneration;
+					r.inputDigestVersion = before.inputDigestVersion;
+					r.inputDigest = before.inputDigest;
 					if (before.generation) r.generation = before.generation;
 				} else if (r.parent || r.workflow) {
 					const next = (await c.query(`UPDATE ${p}counter SET value = value + 1 WHERE name = 'run_order' AND value < $1 RETURNING value`, [MAX_CREATION_ORDER])).rows[0];
@@ -1028,9 +1050,11 @@ export class PostgresStore implements Store {
 				}
 				// A new run's row: two submissions racing for one id insert it
 				// once; the loser's insert fails and its transaction rolls back.
+				// The input digest and its form are written when it is made
+				// only: an update does not set them (ADR 0099).
 				await c.query(PUT(p, dollar),
 					[r.id, r.plan, r.hash, Buffer.from(r.state), r.input, r.status, r.output, r.error, seq, r.createdAt, r.updatedAt, r.parent, r.workflow, r.meta, r.createdOrder ?? 0,
-						nullGen(r.generation), nullGen(r.parentGeneration)]);
+						nullGen(r.generation), nullGen(r.parentGeneration), r.inputDigestVersion ?? 0, nullGen(r.inputDigest)]);
 				if (ch.adoptGeneration && r.generation) for (const q of ADOPT(p, dollar)) await c.query(q, [r.generation, id]);
 			}
 			if (ch.clearTimers) {

@@ -8,10 +8,12 @@ API); ``Kairo`` declares actions and workflows written as code.
 """
 
 from .backend import Backend, EmbeddedBackend, HttpBackend
+from .callrule import CALL_ID_RULE_UNKNOWN, CallIdRuleError
 from .client import Client, KairoError
 from .divergence import DivergedError
 from .embedded import EFFECT_WEAKENED, EffectWeakenedError
 from .http import SignatureError
+from .identity import REQUEST_MISMATCH, REQUEST_UNVERIFIABLE, RequestMismatchError, RequestRefusedError, RequestUnverifiableError
 from .observe import (
     RUN_SETTLED,
     RUN_STARTED,
@@ -115,6 +117,13 @@ __all__ = [
     "ReplayCall",
     "ReplayResult",
     "ParentUnavailableError",
+    "REQUEST_MISMATCH",
+    "REQUEST_UNVERIFIABLE",
+    "RequestMismatchError",
+    "RequestRefusedError",
+    "RequestUnverifiableError",
+    "CALL_ID_RULE_UNKNOWN",
+    "CallIdRuleError",
     "ProgressRunKind",
     "RunEvent",
     "RunEventKind",

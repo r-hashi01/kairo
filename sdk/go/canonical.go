@@ -20,6 +20,13 @@ func canonical(v any) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return canonicalText(raw)
+}
+
+// canonicalText is canonical of the value JSON text raw is: of the text a
+// call's input was made once into, so that its id is of the text its row
+// keeps and its handler gets (ADR 0099).
+func canonicalText(raw []byte) (string, error) {
 	var x any
 	if err := json.Unmarshal(raw, &x); err != nil {
 		return "", err

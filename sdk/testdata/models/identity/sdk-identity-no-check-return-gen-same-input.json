@@ -1,0 +1,12 @@
+[
+  ["submit", "s2", "v1", "big1"],
+  ["check", "s2"],
+  ["cancel"],
+  ["remove"],
+  ["submit", "s3", "v2", "big1"],
+  ["begin", 2],
+  ["reach", 2],
+  ["complete", 1],
+  ["wait-p", 2],
+  ["return", "s2"]
+]
