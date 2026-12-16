@@ -359,14 +359,16 @@ func externallyAttached(input json.RawMessage) bool {
 	return json.Unmarshal(input, &w) == nil && w.ExternalParent
 }
 
-// workflowOf reads a workflow run's input.
+// workflowOf reads a workflow run's input, its start record. Every start
+// record holds its input, null when there is none: one without is not read
+// (ADR 0102, decision 4). A version missing is none.
 func workflowOf(input json.RawMessage) (name, version string, in json.RawMessage, ok bool) {
 	var w struct {
 		Workflow string          `json:"workflow"`
 		Version  string          `json:"version"`
-		Input    json.RawMessage `json:"input"`
+		Input    json.RawMessage `json:"input"` // null: "null"; missing: nil
 	}
-	if json.Unmarshal(input, &w) != nil || w.Workflow == "" {
+	if json.Unmarshal(input, &w) != nil || w.Workflow == "" || w.Input == nil {
 		return "", "", nil, false
 	}
 	return w.Workflow, w.Version, w.Input, true

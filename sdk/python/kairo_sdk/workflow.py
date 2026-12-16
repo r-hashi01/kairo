@@ -482,8 +482,16 @@ def _externally_attached(input: Any) -> bool:
 
 
 def _workflow_of(input: Any) -> tuple[str, str, Any] | None:
-    """Reads a workflow run's input: its workflow, version and input."""
-    if not isinstance(input, dict) or not isinstance(input.get("workflow"), str) or not input["workflow"]:
+    """Reads a workflow run's input, its start record: its workflow, version
+    and input. Every start record holds its input, None when there is none:
+    one without is not read (ADR 0102, decision 4). A version missing is
+    none."""
+    if (
+        not isinstance(input, dict)
+        or not isinstance(input.get("workflow"), str)
+        or not input["workflow"]
+        or "input" not in input
+    ):
         return None
     v = input.get("version")
     return input["workflow"], v if isinstance(v, str) else "", input.get("input")

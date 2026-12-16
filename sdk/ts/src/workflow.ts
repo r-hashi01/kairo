@@ -113,10 +113,14 @@ function workflowInput(name: string, version: string, input: unknown, externalPa
 	};
 }
 
-/** Reads a workflow run's input. */
+/**
+ * Reads a workflow run's input, its start record. Every start record holds
+ * its input, null when there is none: one without is not read (ADR 0102,
+ * decision 4). A version missing is none.
+ */
 function workflowOf(input: unknown): { name: string; version: string; input: unknown; externalParent: boolean } | undefined {
 	const w = input as { workflow?: unknown; version?: unknown; input?: unknown; external_parent?: unknown } | null | undefined;
-	if (!w || typeof w.workflow !== 'string' || !w.workflow) return undefined;
+	if (!w || typeof w.workflow !== 'string' || !w.workflow || w.input === undefined) return undefined;
 	return { name: w.workflow, version: typeof w.version === 'string' ? w.version : '', input: w.input, externalParent: w.external_parent === true };
 }
 

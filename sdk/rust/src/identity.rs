@@ -96,7 +96,7 @@ pub(crate) fn row_request(row: &RunRow) -> RowRequest {
                 kind: REQUEST_WORKFLOW.into(),
                 name,
                 destination: None,
-                input: workflow_input_kept(row.input.as_deref()).then_some(input),
+                input: Some(input),
             },
             None => RowRequest {
                 kind: REQUEST_WORKFLOW.into(),
@@ -142,22 +142,6 @@ pub(crate) fn row_request(row: &RunRow) -> RowRequest {
             input: None,
         },
     }
-}
-
-/// Whether a workflow row's input keeps the workflow's input ({"input"}
-/// present, null included): one without it cannot be read.
-fn workflow_input_kept(input: Option<&str>) -> bool {
-    #[derive(Deserialize)]
-    struct W {
-        #[serde(default, deserialize_with = "present")]
-        input: Option<()>,
-    }
-    fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<()>, D::Error> {
-        serde::de::IgnoredAny::deserialize(d).map(|_| Some(()))
-    }
-    input
-        .and_then(|i| serde_json::from_str::<W>(i).ok())
-        .is_some_and(|w| w.input.is_some())
 }
 
 /// 64 lowercase hex digits, as digest_of writes it.

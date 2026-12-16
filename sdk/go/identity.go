@@ -129,7 +129,7 @@ func rowRequest(row *RunRow) (kind, name string, destination *string, input json
 		if !ok {
 			return requestWorkflow, row.Workflow, nil, nil, false
 		}
-		return requestWorkflow, name, nil, in, in != nil
+		return requestWorkflow, name, nil, in, true
 	}
 	kind, name, ok := planRequest(row.Plan)
 	if !ok {

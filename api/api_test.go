@@ -205,3 +205,47 @@ func TestPreservedList(t *testing.T) {
 		t.Fatalf("listed %s", w.Body.String())
 	}
 }
+
+// A run's input is given back as it was submitted (ADR 0060): it is never a
+// blob reference, so nothing in it is resolved, and a number keeps every
+// digit, whatever strings or objects named "$blob" it holds (ADR 0102).
+func TestRunInputIsGivenAsSubmitted(t *testing.T) {
+	e, err := engine.New(engine.Config{Shards: 1, NoSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	var def ir.Definition
+	if err := json.Unmarshal([]byte(`{"name":"kairo.workflow","root":{"kind":"wait","id":"done","signal":"done"}}`), &def); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RegisterPlan(&def); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for i, in := range []string{
+		`{"workflow":"pay","input":{"n":9007199254740993,"note":"$blob"}}`,
+		`{"workflow":"pay","input":{"n":9007199254740993,"ref":{"$blob":"sha256:none"}}}`,
+	} {
+		id := fmt.Sprintf("r%d", i)
+		if _, err := e.Submit(context.Background(), engine.SubmitRequest{Plan: "kairo.workflow", RunID: id, Input: json.RawMessage(in)}); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		(&API{E: e}).Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/runs/"+id+"?input=true", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body.String())
+		}
+		var got struct {
+			Input json.RawMessage `json:"input"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if string(got.Input) != in {
+			t.Fatalf("input given back as %s, submitted as %s", got.Input, in)
+		}
+	}
+}

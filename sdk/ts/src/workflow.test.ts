@@ -582,27 +582,44 @@ function suite(name: string, backend: () => Promise<Backend>) {
 
 		// ADR 0099, decision 1: kairod does not give the run's saved input; the
 		// run is not driven with the caller's input in its place.
-		test('a run without its saved input is not driven', { skip: name !== 'kairod' }, async () => {
-			const b = await backend();
-			const get = b.get.bind(b);
-			b.get = async (id, opts) => {
-				const { input: _, ...info } = await get(id, opts);
-				return info;
-			};
-			const k = new Kairo({ backend: b, concurrency: 8 });
-			const evaluated: unknown[] = [];
-			k.workflow('pay-unread', async (_ctx, input: unknown) => {
-				evaluated.push(input);
-				return 'paid';
+		// ADR 0102, decision 4: a run whose saved workflow and input kairod does
+		// not give is not driven, with the caller's input in their place or none.
+		// A start record always holds its input, null when there is none: one
+		// without is not read. One with a null input and no version is driven.
+		for (const [i, [what, rewrite, driven]] of ([
+			['no input given', (info: Record<string, unknown>) => void delete info.input, false],
+			['a start record without its input', (info: Record<string, unknown>) => void ('input' in info && (info.input = { workflow: 'pay-unread' })), false],
+			['a null input and no version', (info: Record<string, unknown>) => void ('input' in info && (info.input = { workflow: 'pay-unread', input: null })), true],
+		] as const).entries()) {
+			test(`a run with ${what} ${driven ? 'is driven' : 'is not driven'}`, { skip: name !== 'kairod' }, async () => {
+				const b = await backend();
+				const get = b.get.bind(b);
+				b.get = async (id, opts) => {
+					const info = (await get(id, opts)) as unknown as Record<string, unknown>;
+					rewrite(info);
+					return info as unknown as Awaited<ReturnType<typeof get>>;
+				};
+				const k = new Kairo({ backend: b, concurrency: 8 });
+				const evaluated: unknown[] = [];
+				k.workflow('pay-unread', async (_ctx, input: unknown) => {
+					evaluated.push(input);
+					return 'paid';
+				});
+				await k.start();
+				try {
+					const run = k.run('pay-unread', { approved: true }, { id: `wf-unread-${i}-${name.replace(/\W/g, '')}` });
+					if (driven) {
+						assert.equal(await run, 'paid');
+						assert.ok(evaluated.length > 0 && evaluated.every((e) => e === null), JSON.stringify(evaluated));
+					} else {
+						await assert.rejects(run, /no saved workflow input/);
+						assert.deepEqual(evaluated, []);
+					}
+				} finally {
+					await k.close();
+				}
 			});
-			await k.start();
-			try {
-				await assert.rejects(k.run('pay-unread', { approved: true }, { id: `wf-unread-${name.replace(/\W/g, '')}` }), /no saved workflow input/);
-				assert.deepEqual(evaluated, []);
-			} finally {
-				await k.close();
-			}
-		});
+		}
 
 		test('progress gives the tree and its recorded attempts, and changes nothing (ADR 0088)', { skip: name === 'kairod' }, async () => {
 			const k = await kairo();

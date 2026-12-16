@@ -748,35 +748,60 @@ class WorkflowTest(unittest.TestCase):
         asyncio.run(main())
 
     def test_a_run_without_its_saved_input_is_not_driven(self) -> None:
-        """ADR 0099, decision 1: kairod does not give the run's saved input;
-        the run is not driven with the caller's input in its place."""
+        """ADR 0102, decision 4: a run whose saved workflow and input kairod
+        does not give is not driven, with the caller's input in their place
+        or none. A start record always holds its input, None when there is
+        none: one without is not read. One with a None input and no version
+        is driven."""
         if type(self) is not WorkflowTest:
             self.skipTest("kairod only")
-        evaluated: list[object] = []
 
-        async def main() -> None:
-            k = Kairo(self.url, worker=self.sock, concurrency=8)
-            get = k.backend.get
+        def no_input(info: dict) -> None:
+            info.pop("input", None)
 
-            async def without_input(run_id: str, *, input: bool = False) -> dict:
-                info = await get(run_id, input=input)
-                info.pop("input", None)
-                return info
+        def without_its_input(info: dict) -> None:
+            if "input" in info:
+                info["input"] = {"workflow": "pay-unread"}
 
-            k.backend.get = without_input  # type: ignore[method-assign]
+        def none_and_no_version(info: dict) -> None:
+            if "input" in info:
+                info["input"] = {"workflow": "pay-unread", "input": None}
 
-            @k.workflow("pay-unread")
-            async def pay(ctx, input):
-                evaluated.append(input)
-                return "paid"
+        for i, (rewrite, driven) in enumerate([(no_input, False), (without_its_input, False), (none_and_no_version, True)]):
+            with self.subTest(rewrite.__name__):
+                evaluated: list[object] = []
 
-            await k.start()
-            with self.assertRaises(RuntimeError):
-                await asyncio.wait_for(k.run("pay-unread", {"approved": True}, id=f"wf-unread-{type(self).__name__}"), 30)
-            self.assertEqual(evaluated, [])
-            await k.close()
+                async def main() -> None:
+                    k = Kairo(self.url, worker=self.sock, concurrency=8)
+                    get = k.backend.get
 
-        asyncio.run(main())
+                    async def rewritten(run_id: str, *, input: bool = False) -> dict:
+                        info = await get(run_id, input=input)
+                        rewrite(info)
+                        return info
+
+                    k.backend.get = rewritten  # type: ignore[method-assign]
+
+                    @k.workflow("pay-unread")
+                    async def pay(ctx, input):
+                        evaluated.append(input)
+                        return "paid"
+
+                    await k.start()
+                    try:
+                        run = k.run("pay-unread", {"approved": True}, id=f"wf-unread-{i}-{type(self).__name__}")
+                        if driven:
+                            self.assertEqual(await asyncio.wait_for(run, 30), "paid")
+                            self.assertTrue(evaluated)
+                            self.assertTrue(all(e is None for e in evaluated), evaluated)
+                        else:
+                            with self.assertRaises(RuntimeError):
+                                await asyncio.wait_for(run, 30)
+                            self.assertEqual(evaluated, [])
+                    finally:
+                        await k.close()
+
+                asyncio.run(main())
 
     def test_record_only_replay_reads_saved_calls_and_stops_at_boundary(self) -> None:
         if type(self) is WorkflowTest:

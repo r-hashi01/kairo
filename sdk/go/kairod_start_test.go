@@ -84,9 +84,35 @@ func TestKairodDrivesARunWithTheInputItStartedWith(t *testing.T) {
 	}
 }
 
-// A kairod that does not give the run's saved input: the run is not driven
-// with the caller's input in its place.
-func TestKairodRunWithoutItsSavedInputIsNotDriven(t *testing.T) {
+// A run's saved input is read as kairod keeps it: a number keeps every
+// digit, whatever strings named "$blob" the input holds (ADR 0102).
+func TestKairodDrivesARunWithItsInputAsSubmitted(t *testing.T) {
+	url, sock := startKairod(t)
+	ctx := context.Background()
+	k, err := kairo.Connect(ctx, url, sock, kairo.Options{Mode: kairo.Suspend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	type order struct {
+		N    int64  `json:"n"`
+		Note string `json:"note"`
+	}
+	kairo.Workflow(k, "echo", func(ctx *kairo.Context, in order) (int64, error) { return in.N, nil })
+	if err := k.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, note := range []string{"plain", "$blob"} {
+		if n, err := kairo.Run[int64](ctx, k, "echo", order{N: 9007199254740993, Note: note}, kairo.WithID(note)); err != nil || n != 9007199254740993 {
+			t.Fatalf("note %q: driven with n=%d (err %v)", note, n, err)
+		}
+	}
+}
+
+// kairodRewritingRuns is kairod, with each run's saved input that GET
+// /v1/runs/{id} gives rewritten by rewrite.
+func kairodRewritingRuns(t *testing.T, rewrite func(run map[string]json.RawMessage)) (url_, sock string) {
+	t.Helper()
 	target, sock := startKairod(t)
 	u, err := url.Parse(target)
 	if err != nil {
@@ -104,7 +130,7 @@ func TestKairodRunWithoutItsSavedInputIsNotDriven(t *testing.T) {
 		}
 		var run map[string]json.RawMessage
 		if json.Unmarshal(body, &run) == nil {
-			delete(run, "input")
+			rewrite(run)
 			if body, err = json.Marshal(run); err != nil {
 				return err
 			}
@@ -115,29 +141,67 @@ func TestKairodRunWithoutItsSavedInputIsNotDriven(t *testing.T) {
 		return nil
 	}
 	srv := httptest.NewServer(rp)
-	defer srv.Close()
-	k, err := kairo.Connect(context.Background(), srv.URL, sock, kairo.Options{Mode: kairo.Suspend})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer k.Close()
-	var mu sync.Mutex
-	evaluated := 0
-	kairo.Workflow(k, "pay", func(ctx *kairo.Context, in payment) (string, error) {
-		mu.Lock()
-		evaluated++
-		mu.Unlock()
-		return "paid", nil
-	})
-	if err := k.Start(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := kairo.Run[string](context.Background(), k, "pay", payment{Approved: true}, kairo.WithID("w")); err == nil {
-		t.Fatalf("driven without its saved input: out=%q", out)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if evaluated != 0 {
-		t.Fatalf("evaluated %d times with the caller's input", evaluated)
+	t.Cleanup(srv.Close)
+	return srv.URL, sock
+}
+
+// A run whose saved workflow and input kairod does not give is not driven,
+// with the caller's input in their place or none (ADR 0102, decision 4). A
+// start record always holds its input, null when there is none: one without
+// is not read. One with a null input and no version is driven.
+func TestKairodRunWithoutItsSavedInputIsNotDriven(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		rewrite func(run map[string]json.RawMessage)
+		driven  bool
+	}{
+		{"no input given", func(run map[string]json.RawMessage) { delete(run, "input") }, false},
+		{"start record without its input", func(run map[string]json.RawMessage) {
+			if _, ok := run["input"]; ok {
+				run["input"] = json.RawMessage(`{"workflow":"pay"}`)
+			}
+		}, false},
+		{"null input and no version", func(run map[string]json.RawMessage) {
+			if _, ok := run["input"]; ok {
+				run["input"] = json.RawMessage(`{"workflow":"pay","input":null}`)
+			}
+		}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			url, sock := kairodRewritingRuns(t, c.rewrite)
+			k, err := kairo.Connect(context.Background(), url, sock, kairo.Options{Mode: kairo.Suspend})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k.Close()
+			var mu sync.Mutex
+			var seen []payment
+			kairo.Workflow(k, "pay", func(ctx *kairo.Context, in payment) (string, error) {
+				mu.Lock()
+				seen = append(seen, in)
+				mu.Unlock()
+				return "paid", nil
+			})
+			if err := k.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			out, err := kairo.Run[string](context.Background(), k, "pay", payment{Approved: true}, kairo.WithID("w"))
+			mu.Lock()
+			defer mu.Unlock()
+			if !c.driven {
+				if err == nil || len(seen) != 0 {
+					t.Fatalf("driven without its saved input: out=%q err=%v, evaluated with %v", out, err, seen)
+				}
+				return
+			}
+			if err != nil || out != "paid" || len(seen) == 0 {
+				t.Fatalf("out=%q err=%v, evaluated with %v", out, err, seen)
+			}
+			for _, in := range seen {
+				if in.Approved {
+					t.Fatalf("evaluated with the caller's input: %v", seen)
+				}
+			}
+		})
 	}
 }
