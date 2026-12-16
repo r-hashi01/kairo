@@ -9,7 +9,24 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { HttpBackend, type Backend } from './backend.ts';
 import { BodyTooLargeError, SignatureError, checkURL, normalizeMaxBody, post, readBody, sign, verify } from './http.ts';
 import { KairoError, finished, type EffectName, type NodeSpec, type RunInfo } from './client.ts';
-import { EffectWeakenedError, Embedded, generationsOf, newToken } from './embedded.ts';
+import { EffectWeakenedError, Embedded, generationsOf, info as rowInfo, newToken, ParentGenNeededError, type RunStart } from './embedded.ts';
+import {
+	CALL_ID_RULE,
+	callIdRuleOf,
+	CallIdRuleError,
+	callRequest,
+	exactValue,
+	jsonText,
+	newRequest,
+	refusalOf,
+	refused,
+	REQUEST_WORKFLOW,
+	verifyRequest,
+	type RequestMismatchError,
+	type RequestUnverifiableError,
+	type CallIdRule,
+	type RunRequest,
+} from './identity.ts';
 import type { Result, Task } from './protocol.ts';
 import { consoleLogger, observe, stepStatus, type Logger, type Observer } from './observe.ts';
 import { MetricEmitter, MetricName, type MetricSink } from './metrics.ts';
@@ -80,9 +97,20 @@ interface WorkflowDef {
 	currents: number;
 }
 
-/** A workflow run's input: the workflow, its version (when it has one) and the input it was given. */
+/**
+ * A workflow run's input, its start record: the workflow, its version (when
+ * it has one), the input it was given, and the call-id rule version its
+ * call ids are made with to its end (ADR 0101): every workflow run made
+ * here, top-level, child, attached from outside, embedded or on kairod.
+ */
 function workflowInput(name: string, version: string, input: unknown, externalParent = false): Record<string, unknown> {
-	return { workflow: name, input: input ?? null, ...(version ? { version } : {}), ...(externalParent ? { external_parent: true } : {}) };
+	return {
+		workflow: name,
+		input: input ?? null,
+		...(version ? { version } : {}),
+		...(externalParent ? { external_parent: true } : {}),
+		call_id_rule: CALL_ID_RULE,
+	};
 }
 
 /** Reads a workflow run's input. */
@@ -181,8 +209,83 @@ export interface DestinationLimits {
 	shared?: boolean;
 }
 
-/** The workflow ran into a call whose result kairo no longer keeps. */
-export class ResultLostError extends Error {}
+/**
+ * A result kairo no longer keeps (ADR 0099). lost tells whose:
+ *
+ *	workflow  the result of workflow runId, asked for (run, result): the run
+ *	          the request made or was checked with finished, and its tree
+ *	          was removed (another run of the id may be there now: its
+ *	          result is not given for this one); or kairod no longer keeps it
+ *	call      the result of call runId (an action call, a child workflow, a
+ *	          wait) that workflow workflowId made: the workflow is not
+ *	          failed for it, and the call is not made again, by this drive
+ *	          or any later one; the drive stops, as one that left its record
+ *	          does (ADR 0084), until someone cancels or resolves (README)
+ *
+ * reason is why it is lost.
+ */
+export class ResultLostError extends Error {
+	override name = 'ResultLostError';
+	readonly lost: 'workflow' | 'call';
+	/** The run whose result is lost: the workflow's, or the call's. */
+	readonly runId: string;
+	/** Of a call: the workflow that made it ("" otherwise). */
+	readonly workflowId: string;
+	/** Why it is lost ("" if not told). */
+	readonly reason: string;
+
+	constructor(message?: string, opts: ErrorOptions & { lost?: 'workflow' | 'call'; runId?: string; workflowId?: string; reason?: string } = {}) {
+		super(message, opts.cause !== undefined ? { cause: opts.cause } : undefined);
+		this.lost = opts.lost ?? 'workflow';
+		this.runId = opts.runId ?? '';
+		this.workflowId = opts.workflowId ?? '';
+		this.reason = opts.reason ?? '';
+	}
+}
+
+/** The result of workflow id is lost, for why. */
+function lostWorkflow(id: string, why: string, cause?: unknown): ResultLostError {
+	return new ResultLostError(`the result of workflow ${id} is lost: ${why}`, { lost: 'workflow', runId: id, reason: why, ...(cause !== undefined ? { cause } : {}) });
+}
+
+/** The result of call runId of workflow workflowId is lost, for why: the workflow is not failed for it. */
+function lostCall(runId: string, workflowId: string, why: string, cause?: unknown): ResultLostError {
+	return new ResultLostError(
+		`the result of call ${runId} of workflow ${workflowId} is lost: ${why}; the workflow is not failed, and the call is not made again automatically: to go on, cancel the workflow`,
+		{ lost: 'call', runId, workflowId, reason: why, ...(cause !== undefined ? { cause } : {}) },
+	);
+}
+
+/**
+ * What stops a drive, as one that left its record does (ADR 0084), and
+ * fails nothing: a call or child reached that was made for another request
+ * (ADR 0099), a child of a call-id rule unknown here (ADR 0101), a call's
+ * result lost (ADR 0099). The drive is pinned to it (Divergence.fix). e
+ * itself, not its causes.
+ */
+function stopsDrive(e: unknown): e is RequestMismatchError | RequestUnverifiableError | CallIdRuleError | ResultLostError {
+	return refused(e) || e instanceof CallIdRuleError || (e instanceof ResultLostError && e.lost === 'call');
+}
+
+/** What of e, or of its causes, stopsDrive (undefined: none). */
+function stopOf(e: unknown): Error | undefined {
+	for (let i = 0; i < 64 && e instanceof Error; i++, e = e.cause) if (stopsDrive(e)) return e;
+	return undefined;
+}
+
+/**
+ * Whether a drive that ended with e is given back to kairod to be driven
+ * again at once (release retry=true): a retry asked for, or a transient
+ * error, but not one that stopped as such (stopOf), nor a replay that left
+ * its record (ADR 0084). Those wait for an event (a call's result, a child's
+ * end, a signal, a drive of the same id), as ADR 0060 and 0063 decide: kairod
+ * takes retry=true as ready now, and the drive would spin.
+ */
+function releaseRetry(e: unknown): boolean {
+	if (!isWorkflowRetry(e) || stopOf(e)) return false;
+	for (let i = 0; i < 64 && e instanceof Error; i++, e = e.cause) if (e instanceof DivergedError) return false;
+	return true;
+}
 /** kairod's error_code of a run an operator abandoned (ADR 0094). */
 export const CODE_RUN_ABANDONED = 'run_abandoned';
 /**
@@ -229,7 +332,12 @@ export interface ReplayCall {
 	error?: string;
 }
 
-/** A read-only diagnostic evaluation; run is the authoritative durable root. */
+/**
+ * A read-only diagnostic evaluation; run is the authoritative durable root.
+ * Outcome boundary without a boundary: the run's start record keeps a
+ * call-id rule version unknown here (error is a CallIdRuleError, ADR 0101),
+ * and nothing was evaluated.
+ */
 export interface ReplayResult {
 	run: RunInfo;
 	calls: ReplayCall[];
@@ -239,13 +347,18 @@ export interface ReplayResult {
 	boundary?: ReplayCall;
 }
 
-/** The replay reached a call that has no saved terminal result. */
+/**
+ * The replay reached a call that has no saved terminal result, or (ADR 0099)
+ * one made for another request (status "mismatch") or whose request cannot
+ * be checked ("unverifiable"): then cause is why, a RequestMismatchError or
+ * a RequestUnverifiableError.
+ */
 export class ReplayBoundaryError extends Error {
 	override name = 'ReplayBoundaryError';
 	readonly call: ReplayCall;
 
-	constructor(call: ReplayCall) {
-		super(`record-only replay stopped at ${call.runId} (${call.kind}: ${call.status})`);
+	constructor(call: ReplayCall, cause?: Error) {
+		super(`record-only replay stopped at ${call.runId} (${call.kind}: ${call.status})${cause ? `: ${cause.message}` : ''}`, cause ? { cause } : undefined);
 		this.call = call;
 	}
 }
@@ -370,31 +483,69 @@ const PLAN_CALL = 'kairo.call/';
 const PLAN_WAIT = 'kairo.wait/';
 const PLAN_WORKFLOW = 'kairo.workflow';
 const BUILTIN = { now: 'kairo.now', random: 'kairo.random', sleep: 'kairo.sleep' };
+/** Tries of a new id for a run given none: one found taken is another's run (ADR 0099). */
+const GENERATED_ID_ATTEMPTS = 16;
 
 class ReplayDrive {
 	readonly calls: ReplayCall[] = [];
 	boundary?: ReplayCall;
+	/** Why it stopped at boundary, if refused (ADR 0099). */
+	cause?: Error;
 	fatal?: unknown;
 	hasFatal = false;
-	private readonly backend: Backend;
+	/** Reads without their answer yet, and who waits for none (settled). */
+	private reading = 0;
+	private readonly idle: Array<() => void> = [];
+	private readonly rt: Embedded;
 	private readonly root: string;
+	/**
+	 * The generation of the run of root read first: the records used are of
+	 * that run only, not of one of the id made since (ADR 0097, 0099).
+	 */
+	private readonly rootGen: string;
 
-	constructor(backend: Backend, root: string) {
-		this.backend = backend;
+	constructor(rt: Embedded, root: string, rootGen: string) {
+		this.rt = rt;
 		this.root = root;
+		this.rootGen = rootGen;
 	}
 
-	async read(runId: string, kind: ReplayCall['kind'], name: string, input: unknown): Promise<unknown> {
-		if (this.boundary) throw new ReplayBoundaryError(this.boundary);
-		let info: RunInfo;
+	/**
+	 * Reaches the record of call runId, made for request q with input. A
+	 * record made for another request, or that cannot be checked, is not
+	 * used: the evaluation stops at it (ADR 0099). Nothing is written.
+	 */
+	async read(runId: string, kind: ReplayCall['kind'], name: string, input: unknown, q: RunRequest): Promise<unknown> {
+		this.reading++;
 		try {
-			info = await this.backend.get(runId);
+			return await this.readOne(runId, kind, name, input, q);
+		} finally {
+			if (--this.reading === 0) for (const w of this.idle.splice(0)) w();
+		}
+	}
+
+	/**
+	 * Resolves once every read made has its answer. The evaluation is over
+	 * when the function returns, but a read of calls made in parallel may
+	 * still wait for its row: the calls reached would lack it, by the order of
+	 * the answers (ADR 0099).
+	 */
+	async settled(): Promise<void> {
+		while (this.reading > 0) await new Promise<void>((resolve) => this.idle.push(resolve));
+	}
+
+	private async readOne(runId: string, kind: ReplayCall['kind'], name: string, input: unknown, q: RunRequest): Promise<unknown> {
+		if (this.boundary) throw new ReplayBoundaryError(this.boundary, this.cause);
+		let row;
+		try {
+			row = await this.rt.row(runId);
 		} catch (e) {
-			if (e instanceof KairoError && e.status === 404) return this.stop({ runId, kind, name, status: 'missing', input });
 			this.fatal = e;
 			this.hasFatal = true;
 			throw e;
 		}
+		if (!row) return this.stop({ runId, kind, name, status: 'missing', input });
+		const info = rowInfo(row);
 		const call: ReplayCall = {
 			runId,
 			kind,
@@ -404,7 +555,16 @@ class ReplayDrive {
 			...('output' in info ? { output: info.output } : {}),
 			...(info.error ? { error: info.error } : {}),
 		};
-		if (info.parent !== this.root) return this.stop({ runId, kind, name, status: 'missing', input });
+		// Not a record of the run replayed: of another parent, or made under
+		// another run of its id (one made again since it was read).
+		if (info.parent !== this.root || (row.parentGeneration ?? '') !== this.rootGen) return this.stop({ runId, kind, name, status: 'missing', input });
+		try {
+			verifyRequest(runId, row, q);
+		} catch (e) {
+			const r = refusalOf(e);
+			if (!r) throw e;
+			return this.stop({ runId, kind, name, input, status: r.kind === 'request_mismatch' ? 'mismatch' : 'unverifiable', error: r.message }, r);
+		}
 		if (info.trimmed) return this.stop({ ...call, status: 'trimmed', output: undefined });
 		if (!finished(info)) return this.stop(call);
 		this.calls.push(call);
@@ -413,10 +573,13 @@ class ReplayDrive {
 		return info.output;
 	}
 
-	private stop(call: ReplayCall): never {
+	private stop(call: ReplayCall, cause?: Error): never {
 		this.calls.push(call);
-		this.boundary ??= call;
-		throw new ReplayBoundaryError(call);
+		if (!this.boundary) {
+			this.boundary = call;
+			this.cause = cause;
+		}
+		throw new ReplayBoundaryError(call, cause);
 	}
 }
 
@@ -840,7 +1003,7 @@ export class Kairo {
 					await this.runAs(w.name, w.input, claim.run.run_id, claim.run.parent ? { id: claim.run.parent } : undefined);
 					await this.backend.releaseWorkflow(claim);
 				} catch (e) {
-					await this.backend.releaseWorkflow(claim, isWorkflowRetry(e));
+					await this.backend.releaseWorkflow(claim, releaseRetry(e));
 					if (!(e instanceof Suspended) && !(e instanceof KairoError && e.status === 404) && !isWorkflowRetry(e)) throw e;
 				}
 			}
@@ -1302,27 +1465,43 @@ export class Kairo {
 	 * Suspended. meta is kept with a new workflow (RunInfo.meta, list).
 	 */
 	async run<O = any>(name: string, input: unknown, opts: { id?: string; meta?: Record<string, unknown>; signal?: AbortSignal; parent?: string } = {}): Promise<O> {
-		const id = opts.id ?? randomUUID();
+		let id = opts.id ?? '';
 		try {
-			const { token, parent, gen } = await this.begin(name, input, id, opts.meta, opts.parent, opts.signal);
+			const begun = await this.begin(name, input, opts.id, opts.meta, opts.parent, opts.signal);
+			const { token, parent, gen, value } = begun;
+			id = begun.id;
 			if (this.suspend) {
 				try {
-					return (await this.drive(id, gen, name, input, parent, token)) as O;
+					return (await this.drive(id, gen, name, value, parent, token)) as O;
 				} catch (e) {
 					if (e instanceof DrivenElsewhere) throw new Suspended(e.message);
-					throw e;
+					throw this.lostRun(id, e);
 				}
 			}
 			// kairod: driven here, as the caller waits.
-			if (!this.rt) return (await this.drive(id, gen, name, input, parent, 0)) as O;
-			this.driveBackground(id, gen, name, input, parent, token);
-			return await this.result<O>(id, { signal: opts.signal });
+			if (!this.rt) return (await this.drive(id, gen, name, value, parent, 0)) as O;
+			this.driveBackground(id, gen, name, value, parent, token);
+			// The result of the run its start made or checked the request with
+			// (gen), not that of a run of the id made after it (ADR 0097, 0099).
+			return await this.awaitResult<O>(id, gen, opts.signal);
 		} catch (e) {
 			if (opts.signal?.aborted || this.draining || this.closing) throw new StoppedError(`workflow ${id}: stopped waiting for it`);
 			throw e;
 		} finally {
 			await this.wakeUp();
 		}
+	}
+
+	/**
+	 * e, unless it says that the run a request made or was checked with (the
+	 * run run went on with) is no longer the run of its id: it finished, and
+	 * its tree was removed. Its result is then lost: no other run's is
+	 * returned for it (ADR 0099).
+	 */
+	private lostRun(id: string, e: unknown): unknown {
+		if (this.rt && e instanceof StaleRunError)
+			return lostWorkflow(id, 'the run the request was made or checked with finished, and its tree was removed', e);
+		return e;
 	}
 
 	/**
@@ -1333,13 +1512,12 @@ export class Kairo {
 	 * nothing is thrown). The id is an idempotency key, as in run.
 	 */
 	async submit(name: string, input: unknown, opts: { id?: string; meta?: Record<string, unknown>; parent?: string } = {}): Promise<string> {
-		const id = opts.id ?? randomUUID();
-		const { token, parent, gen } = await this.begin(name, input, id, opts.meta, opts.parent);
+		const { id, token, parent, gen, value } = await this.begin(name, input, opts.id, opts.meta, opts.parent);
 		if (!this.suspend) {
-			this.driveBackground(id, gen, name, input, parent, token);
+			this.driveBackground(id, gen, name, value, parent, token);
 			return id;
 		}
-		await this.drive(id, gen, name, input, parent, token).catch(() => {});
+		await this.drive(id, gen, name, value, parent, token).catch(() => {});
 		await this.wakeUp();
 		return id;
 	}
@@ -1356,7 +1534,16 @@ export class Kairo {
 			if (!finished(info)) throw new Suspended(`workflow ${id} has not finished`);
 			return done(id, info) as O;
 		}
-		const signal = opts.signal ? AbortSignal.any([opts.signal, this.life.signal]) : this.life.signal;
+		return this.awaitResult<O>(id, '', opts.signal);
+	}
+
+	/**
+	 * Wait mode: workflow id's result once it has finished. Embedded, with
+	 * gen, of the run of id of that generation only (ADR 0097, 0099): another
+	 * run of the id is not it, and its result is lost (ResultLostError).
+	 */
+	private async awaitResult<O>(id: string, gen: string, given?: AbortSignal): Promise<O> {
+		const signal = given ? AbortSignal.any([given, this.life.signal]) : this.life.signal;
 		let info: RunInfo;
 		// The workflow may be driven by a process that stopped: the sweep
 		// takes it up once its lease expires. Until then the sweep's timer
@@ -1365,10 +1552,10 @@ export class Kairo {
 		// nothing still ends without close).
 		if (this.awaiting++ === 0) this.sweepTimer?.ref?.();
 		try {
-			info = await this.backend.wait(id, signal);
+			info = this.rt && gen ? await this.rt.waitGen(id, gen, signal) : await this.backend.wait(id, signal);
 		} catch (e) {
 			if (signal.aborted) throw new StoppedError(`workflow ${id}: stopped waiting for it`);
-			throw e;
+			throw this.lostRun(id, e);
 		} finally {
 			if (--this.awaiting === 0) this.sweepTimer?.unref?.();
 		}
@@ -1416,21 +1603,35 @@ export class Kairo {
 		if (!saved) throw new Error(`workflow ${id} has no saved workflow input`);
 		const fn = this.fnFor(saved.name, saved.version);
 		if (!fn) throw notHere(saved.name, saved.version);
-		const drive = new ReplayDrive(this.backend, id);
+		// With the call-id rule its start record keeps (ADR 0101); a version
+		// unknown here, nothing is evaluated: the reason is the diagnostic.
+		let rule: CallIdRule;
+		try {
+			rule = callIdRuleOf(id, run.input);
+		} catch (e) {
+			if (!(e instanceof CallIdRuleError)) throw e;
+			return { run, calls: [], outcome: 'boundary', error: e };
+		}
+		// Of the run of id read now (its generation): records of a run of the
+		// id made since are not mixed in (ADR 0097, 0099).
+		const drive = new ReplayDrive(this.rt, id, generationsOf(run).generation);
 		const signal = opts.signal ?? new AbortController().signal;
-		const ctx = new Context(this, id, signal);
+		const ctx = new Context(this, id, signal, undefined, undefined, '', rule);
 		this.replayDrives.set(ctx, drive);
 		let output: unknown;
 		let error: unknown;
 		let failed = false;
+		// ctx stays the replay's for as long as it lives (replayDrives holds it
+		// weakly): a branch the evaluation did not wait for, going on after
+		// the replay returned, reaches only records, never the drive's path.
 		try {
 			output = await fn(ctx, saved.input);
 		} catch (e) {
 			error = e;
 			failed = true;
-		} finally {
-			this.replayDrives.delete(ctx);
 		}
+		// Parallel reads the evaluation did not wait for are answered first.
+		await drive.settled();
 		if (opts.signal?.aborted) throw new StoppedError(`replay ${id}: stopped`);
 		if (drive.hasFatal) throw drive.fatal;
 		if (drive.boundary) {
@@ -1439,7 +1640,7 @@ export class Kairo {
 				calls: [...drive.calls],
 				outcome: 'boundary',
 				boundary: drive.boundary,
-				error: new ReplayBoundaryError(drive.boundary),
+				error: new ReplayBoundaryError(drive.boundary, drive.cause),
 			};
 		}
 		if (failed) return { run, calls: [...drive.calls], outcome: 'failed', error };
@@ -1447,64 +1648,112 @@ export class Kairo {
 	}
 
 	/**
-	 * Makes workflow name's run as id (or finds it). A new one is leased to
-	 * this process to drive, in the same transaction: its token (0: it
-	 * existed, or no leases here). gen: the embedded run's generation (ADR
-	 * 0097), from the same transaction.
+	 * Makes workflow name's run as id (or finds it; id undefined: a new id).
+	 * A new one is leased to this process to drive, in the same transaction:
+	 * its token (0: it existed, or no leases here). gen: the embedded run's
+	 * generation (ADR 0097), from the same transaction. Embedded, a run of
+	 * the id found is checked with this request first, in the transaction
+	 * that finds it (ADR 0099): refused, nothing of it changes. value is the
+	 * input as its JSON text (made once) reads; a run found is driven with
+	 * its own input, not this one (runAs reads it from its row).
 	 */
 	private async begin(
 		name: string,
 		input: unknown,
-		id: string,
+		id: string | undefined,
 		meta?: Record<string, unknown>,
 		requestedParent?: string,
 		signal?: AbortSignal,
-	): Promise<{ token: number; parent?: string; gen: string }> {
+	): Promise<{ id: string; token: number; parent?: string; gen: string; value: unknown }> {
 		const version = this.currentVersion(name);
 		if (version === undefined) throw new Error(`no workflow ${name}`);
+		// The input is made JSON once: the run's row keeps this text, and its
+		// digest is of it (ADR 0099). An input with no canonical form is not
+		// submitted.
+		const text = jsonText(input);
+		const value = JSON.parse(text) as unknown;
+		const rt = this.rt;
+		// The request a run of the id was started for is checked with this one
+		// (ADR 0099): with the JSON text the run's input keeps, not the call
+		// ids' rounded form.
+		const request = rt ? newRequest(REQUEST_WORKFLOW, name, null, text) : undefined;
 		await this.plan(WORKFLOW_PLAN.name, WORKFLOW_PLAN.root, WORKFLOW_PLAN.vars);
-		const token = this.rt || this.backend instanceof HttpBackend ? newToken() : 0;
+		const data = workflowInput(name, version, exactValue(text), !!requestedParent);
 		// Made under the parent run of now (ADR 0097): its generation also goes
-		// on the drive lease the parent gets when this one settles.
-		const parentGen = requestedParent ? await this.generationOf(requestedParent) : '';
-		let started: Awaited<ReturnType<Backend['run']>>;
-		try {
-			started = await this.backend.run(
-				PLAN_WORKFLOW,
-				workflowInput(name, version, input, !!requestedParent),
-				{
-					runId: id,
-					vars: { started_at: this.clock() },
-					workflow: name,
-					...(requestedParent ? { parent: requestedParent, guardParent: true } : {}),
-					...(parentGen ? { parentGen } : {}),
-					...(meta ? { meta } : {}),
-					...(token ? { drive: token } : {}),
-					...(signal ? { signal } : {}),
-				},
-			);
-		} catch (e) {
-			// The parent's id was used again meanwhile.
-			if (e instanceof StaleRunError && requestedParent) throw new ParentUnavailableError(`parent ${requestedParent}: it was started again`, { cause: e });
-			throw e;
+		// on the drive lease the parent gets when this one settles. Read only:
+		// a parent made before generations is given one only if a run is to be
+		// made under it, not for a request a run there now refuses (ADR 0099).
+		let parentGen = '';
+		let needParentGen = false;
+		if (requestedParent && rt) {
+			const p = await rt.row(requestedParent);
+			if (p) [parentGen, needParentGen] = [p.generation ?? '', !p.generation];
 		}
-		if (!started.existing) return { token, parent: requestedParent, gen: started.generation ?? '' };
-		const info = await this.backend.get(id);
-		const parent = info.parent;
-		if (requestedParent && requestedParent !== parent)
-			throw new ParentUnavailableError(`parent ${requestedParent}: run ${id} already belongs to parent ${JSON.stringify(parent ?? '')}`);
-		if (parent && !finished(info)) {
-			let p: RunInfo;
+		const generated = id === undefined;
+		for (let attempt = 0; attempt < (generated ? GENERATED_ID_ATTEMPTS : 1); attempt++) {
+			const runId = id ?? randomUUID();
+			const token = rt || this.backend instanceof HttpBackend ? newToken() : 0;
+			const start: RunStart = {
+				runId,
+				vars: { started_at: this.clock() },
+				workflow: name,
+				...(requestedParent ? { parent: requestedParent, guardParent: true } : {}),
+				...(parentGen ? { parentGen } : {}),
+				...(meta ? { meta } : {}),
+				...(token ? { drive: token } : {}),
+				...(signal ? { signal } : {}),
+				// A generated id found taken is another's: tried again, not checked.
+				...(rt ? { request, check: !generated, submitted: true, needParentGen } : {}),
+			};
+			let started: Awaited<ReturnType<Backend['run']>>;
 			try {
-				p = await this.backend.get(parent);
+				try {
+					started = await this.backend.run(PLAN_WORKFLOW, data, start);
+				} catch (e) {
+					if (!(e instanceof ParentGenNeededError)) throw e;
+					// No run of the id: the parent is given its generation, and the
+					// run made under it.
+					start.parentGen = await rt!.ensureGeneration(requestedParent!);
+					start.needParentGen = false;
+					started = await this.backend.run(PLAN_WORKFLOW, data, start);
+				}
 			} catch (e) {
-				if (e instanceof KairoError && e.status === 404) throw new ParentUnavailableError(`parent ${parent}: it does not exist`);
+				// The parent's id was used again meanwhile.
+				if (e instanceof StaleRunError && requestedParent) throw new ParentUnavailableError(`parent ${requestedParent}: it was started again`, { cause: e });
 				throw e;
 			}
-			if (p.plan !== PLAN_WORKFLOW || !p.workflow) throw new ParentUnavailableError(`parent ${parent}: it is not a workflow`);
-			if (finished(p)) throw new ParentUnavailableError(`parent ${parent}: it has finished`);
+			if (generated && started.existing) continue;
+			if (!started.existing) return { id: runId, token, parent: requestedParent, gen: started.generation ?? '', value };
+			const gen = started.generation ?? '';
+			let info: RunInfo;
+			try {
+				// The run checked, not one of the id made since (ADR 0097, 0099).
+				info = rt ? await rt.getGen(runId, gen) : await this.backend.get(runId);
+			} catch (e) {
+				throw this.lostRun(runId, e);
+			}
+			// Joining a run is to drive it: one unfinished of a call-id rule
+			// version unknown here is refused at once, in either mode, and
+			// nothing of it is written (ADR 0101). Finished, its result is
+			// given; a read-only wait for it (result) still waits.
+			if (!finished(info)) callIdRuleOf(runId, info.input);
+			const parent = info.parent;
+			if (requestedParent && requestedParent !== parent)
+				throw new ParentUnavailableError(`parent ${requestedParent}: run ${runId} already belongs to parent ${JSON.stringify(parent ?? '')}`);
+			if (parent && !finished(info)) {
+				let p: RunInfo;
+				try {
+					p = await this.backend.get(parent);
+				} catch (e) {
+					if (e instanceof KairoError && e.status === 404) throw new ParentUnavailableError(`parent ${parent}: it does not exist`);
+					throw e;
+				}
+				if (p.plan !== PLAN_WORKFLOW || !p.workflow) throw new ParentUnavailableError(`parent ${parent}: it is not a workflow`);
+				if (finished(p)) throw new ParentUnavailableError(`parent ${parent}: it has finished`);
+			}
+			return { id: runId, token: 0, parent, gen: gen || (await this.generationOf(runId)), value };
 		}
-		return { token: 0, parent, gen: started.generation || (await this.generationOf(id)) };
+		throw new Error(`kairo: generating id: ${GENERATED_ID_ATTEMPTS} consecutive collisions`);
 	}
 
 	/**
@@ -1539,10 +1788,18 @@ export class Kairo {
 		let claim = remote ? await remote.claimWorkflow(this.supportedWorkflows(), id, this.suspend ? 0 : 60_000) : undefined;
 		if (remote && !claim) throw new DrivenElsewhere(`workflow ${id} is driven by another process`);
 		if (rt && token === 0) {
-			const info = await this.backend.get(id);
+			const info = await rt.getGen(id, gen); // the run driven, not one of the id after it
 			if (finished(info)) return done(id, info);
 			const w = workflowOf(info.input);
-			if (w && !this.fnFor(name, w.version)) throw notHere(name, w.version); // not claimed: another process's
+			if (w && !this.fnFor(w.name, w.version)) throw notHere(w.name, w.version); // not claimed: another process's
+			// Of a call-id rule version unknown here: not claimed, nothing of
+			// it changed (ADR 0101); each drive of it stops so.
+			try {
+				callIdRuleOf(id, info.input);
+			} catch (e) {
+				if (e instanceof CallIdRuleError) throw this.ruleStopped(id, e);
+				throw e;
+			}
 			token = newToken();
 			if (!(await rt.claimDrive(id, token, gen))) throw new DrivenElsewhere(`workflow ${id} is driven by another process`);
 		}
@@ -1557,10 +1814,18 @@ export class Kairo {
 			}
 			if (isWorkflowRetry(e)) {
 				if (remote && claim) {
-					await remote.releaseWorkflow(claim, true);
+					const retry = releaseRetry(e);
+					await remote.releaseWorkflow(claim, retry);
 					claim = undefined;
-					this.logger.warn('kairo: retrying a workflow after a transient error', { workflow: id, err: e });
-					if (this.suspend) throw new Suspended(`workflow ${id}: suspended after a transient error`, { cause: e });
+					// A drive that stopped as such was reported (run.stuck): it is
+					// not retried, and is not logged as if it were.
+					if (retry) this.logger.warn('kairo: retrying a workflow after a transient error', { workflow: id, err: e });
+					if (this.suspend) {
+						const r = stopOf(e);
+						if (r) throw new Suspended(`workflow ${id}: suspended: ${r.message}`, { cause: r });
+						throw new Suspended(`workflow ${id}: suspended after a transient error`, { cause: e });
+					}
+					if (!retry) throw new StoppedError(`workflow ${id}: stopped: ${(e as Error).message}`, { cause: e });
 					throw new StoppedError(`workflow ${id}: stopped for a transient error`, { cause: e });
 				}
 				if (!rt) {
@@ -1569,8 +1834,16 @@ export class Kairo {
 				}
 				const retry = rt.retryDrive(id, token, gen);
 				await retry.done.catch((err) => this.logger.warn('kairo: handing over a workflow for retry', { workflow: id, err }));
-				this.logger.warn('kairo: retrying a workflow after a transient error', { workflow: id, err: e, retryAt: retry.at });
-				if (this.suspend) throw new Suspended(`workflow ${id}: suspended after a transient error`, { cause: e });
+				if (releaseRetry(e)) this.logger.warn('kairo: retrying a workflow after a transient error', { workflow: id, err: e, retryAt: retry.at });
+				if (this.suspend) {
+					// Stopped at a call or child made for another request (ADR
+					// 0099), a child of a call-id rule unknown here (ADR 0101),
+					// or a call's result lost: the caller can tell why (the
+					// Suspended's cause).
+					const r = stopOf(e);
+					if (r) throw new Suspended(`workflow ${id}: suspended: ${r.message}`, { cause: r });
+					throw new Suspended(`workflow ${id}: suspended after a transient error`, { cause: e });
+				}
 				throw e;
 			}
 			if (rt) await rt.endDrive(id, token, gen, !(e instanceof Suspended)).catch((err) => this.logger.warn('kairo: ending a drive lease', { workflow: id, err }));
@@ -1613,6 +1886,18 @@ export class Kairo {
 				this.background.delete(p);
 			});
 		this.background.add(p);
+	}
+
+	/**
+	 * What a drive of workflow id stops with, its start record keeping a
+	 * call-id rule version unknown here (ADR 0101): nothing of the run
+	 * changed, and each drive of it stops so (suspend mode: Suspended; else
+	 * as for a transient error).
+	 */
+	private ruleStopped(id: string, e: CallIdRuleError): Error {
+		this.reportStuck(id, e);
+		if (this.suspend) return new Suspended(`workflow ${id}: suspended: ${e.message}`, { cause: e });
+		return new WorkflowRetryError(e.message, { cause: e });
 	}
 
 	/** Takes up workflow l.run, whose driver stopped: its drive lease expired (ADR 0059). */
@@ -1753,6 +2038,9 @@ export class Kairo {
 			runId,
 			parent: id,
 			...(parentGen ? { parentGen } : {}),
+			// Made with the request the wait's own is (ADR 0099); one there is
+			// the wait's to check when the workflow reaches it.
+			...(this.rt ? { request: callRequest(PLAN_WAIT + name, 'null', '') } : {}),
 			...(this.rt
 				? { then: [{ kind: 'signal', name, data: payload ?? null, meta: signalMeta(signalId, true, false) }] }
 				: { initialSignal: { name, payload: payload ?? null, signal_id: signalId } }),
@@ -1829,15 +2117,17 @@ export class Kairo {
 		name: string,
 		input: unknown,
 		id: string,
-		parent?: { id: string; gen?: string; signal?: AbortSignal; cancelled?: () => boolean },
+		parent?: { id: string; gen?: string; signal?: AbortSignal; cancelled?: () => boolean; text?: string },
 		gen = '',
 	): Promise<unknown> {
-		// The generation of the parent run it was reached for, once marked.
-		const reached: { parentGen?: string } = {};
+		// The reach of the run, once published: by the parent's replay that
+		// checked or made it (mark), or by a drive of a child run (parentGen).
+		const reached: { parentGen?: string; mark?: { gen: string; on: boolean } } = {};
 		try {
 			return await this.runAsReached(name, input, id, parent, gen, reached);
 		} finally {
 			if (this.rt && reached.parentGen !== undefined) this.rt.reach(id, reached.parentGen, false);
+			if (this.rt && reached.mark?.on) this.rt.reach(id, reached.mark.gen, false);
 		}
 	}
 
@@ -1845,20 +2135,33 @@ export class Kairo {
 		name: string,
 		input: unknown,
 		id: string,
-		parent: { id: string; gen?: string; signal?: AbortSignal; cancelled?: () => boolean } | undefined,
+		parent: { id: string; gen?: string; signal?: AbortSignal; cancelled?: () => boolean; text?: string } | undefined,
 		gen: string,
-		reached: { parentGen?: string },
+		reached: { parentGen?: string; mark?: { gen: string; on: boolean } },
 	): Promise<unknown> {
 		const current = this.currentVersion(name);
 		if (current === undefined) throw new Error(`no workflow ${name}`);
+		// Reached by the parent's replay (not a drive of the run of the id).
+		const byParent = !!parent && !gen;
 		await this.plan(WORKFLOW_PLAN.name, WORKFLOW_PLAN.root, WORKFLOW_PLAN.vars);
+		// A child workflow the parent's replay reaches (embedded, gen not
+		// given) is made for this request, or found and checked with it: one
+		// started for another is neither driven nor its result used (ADR
+		// 0099). Its input is the JSON text the parent made once.
+		const text = parent?.text ?? jsonText(input);
+		let request: RunRequest | undefined;
+		if (this.rt && !gen) {
+			request = newRequest(REQUEST_WORKFLOW, name, null, text);
+			// Reached by the parent's replay once checked, or made (ADR 0062, 0099).
+			if (parent) reached.mark = { gen: parent.gen ?? '', on: false };
+		}
 		// A new run starts with the current version; one that exists goes on
 		// with the version it started with (ADR 0060). Of a run of the id (gen
 		// given): found only if it is still there, as that run; none is made
 		// for it (ADR 0097).
 		const started = await this.backend.run(
 			PLAN_WORKFLOW,
-			workflowInput(name, current, input),
+			workflowInput(name, current, exactValue(text)),
 			{
 				runId: id,
 				vars: { started_at: this.clock() },
@@ -1867,6 +2170,7 @@ export class Kairo {
 				...(parent?.gen ? { parentGen: parent.gen } : {}),
 				...(this.rt && gen ? { existingGen: gen } : {}),
 				...(parent?.signal ? { signal: parent.signal } : {}),
+				...(request ? { request, check: true, ...(reached.mark ? { reach: reached.mark } : {}) } : {}),
 			},
 		);
 		// Made before generations: given one first (ADR 0097).
@@ -1876,25 +2180,49 @@ export class Kairo {
 			const g = generationsOf(info);
 			if (g.generation !== gen || (parent?.gen && g.parentGeneration !== parent.gen))
 				throw new StaleRunError(`kairo: the work is for an earlier run of the same id: workflow ${id}`);
-			if (parent) {
-				// Reached, as a child of the parent run it was made under (ADR
-				// 0062, 0097); unmarked by runAs.
+			if (parent && !reached.mark) {
+				// A drive of a child run: reached, as a child of the parent run it
+				// was made under (ADR 0062, 0097); unmarked by runAs. One the
+				// parent's replay reached was published as it was checked.
 				this.rt.reach(id, g.parentGeneration, true);
 				reached.parentGen = g.parentGeneration;
 			}
 		}
 		if (finished(info)) return done(id, info);
+		const saved = 'input' in info ? workflowOf(info.input) : undefined;
+		if (this.rt) {
+			if (!saved) throw new Error(`kairo: workflow ${id} has no saved workflow input`);
+			// Driven with the workflow, version and input it started with,
+			// whoever drives it: not the input of a submission that found it
+			// (ADR 0099, decision 1).
+			name = saved.name;
+			input = saved.input;
+		}
 		// A kairod before ADR 0060's GetInput reports no input: there, the current version.
-		const version = 'input' in info ? (workflowOf(info.input)?.version ?? '') : current;
+		const version = 'input' in info ? (saved?.version ?? '') : current;
 		const fn = this.fnFor(name, version);
 		if (!fn) throw notHere(name, version);
+		// Its call ids are made with the rule its start record keeps, to its
+		// end; a version unknown here, it is not driven, and nothing of it
+		// changes (ADR 0101). A child the parent's replay reached stops the
+		// parent's drive (childWorkflow); another, its own (as for a
+		// transient error).
+		let rule: CallIdRule;
+		try {
+			rule = callIdRuleOf(id, info.input);
+		} catch (e) {
+			if (!(e instanceof CallIdRuleError)) throw e;
+			this.reportStuck(id, e);
+			if (byParent) throw e;
+			throw new WorkflowRetryError(e.message, { cause: e });
+		}
 		if (started.existing && !this.backend.keepsCalls) {
 			// Resuming: the calls' records must still be there (ADR 0049).
 			// (The embedded runtime keeps them while the workflow runs, ADR 0054.)
 			const at = Number((info.vars as { started_at?: number } | undefined)?.started_at ?? 0);
 			const ttl = this.opts.idempotencyTTL ?? 24 * 3600 * 1000;
 			if (at > 0 && this.clock() - at > ttl) {
-				throw new ResultLostError(`workflow ${id} started more than ${ttl}ms ago: its calls' records may be gone`);
+				throw lostWorkflow(id, `it started more than ${ttl}ms ago: its calls' records may be gone`);
 			}
 		}
 		// Closing: close has stopped the drives already, and would not stop
@@ -1924,7 +2252,7 @@ export class Kairo {
 		}
 		this.drivingIds.add(driveKey(id, gen));
 		const div = new Divergence(id, () => this.backend.children(id), (r) => this.hasEffect(id, r));
-		const ctx = new Context(this, id, abort.signal, cancelled, div, gen);
+		const ctx = new Context(this, id, abort.signal, cancelled, div, gen, rule);
 		// Left its record (ADR 0084): nothing more was made, and no outcome
 		// is recorded, even if the workflow caught the error. The drive is
 		// given up for a lease period, as for a transient error (ADR 0063).
@@ -1951,7 +2279,11 @@ export class Kairo {
 				value = await Promise.race([running, aborted(abort.signal)]);
 				leftRecord();
 			} catch (e) {
-				if (isWorkflowRetry(e) && (e as Error).cause instanceof DivergedError) throw e;
+				// Left its record (ADR 0084), or stopped as such (stopsDrive: a
+				// call or child made for another request, a child of a call-id
+				// rule unknown here, a call's result lost): given up as
+				// leftRecord did.
+				if (isWorkflowRetry(e) && ((e as Error).cause instanceof DivergedError || stopsDrive((e as Error).cause))) throw e;
 				leftRecord();
 				// Driven for an earlier run of the id: it changes nothing of the
 				// run of the id now (ADR 0097).
@@ -1965,7 +2297,7 @@ export class Kairo {
 				if (abort.signal.aborted) {
 					const request = this.cancelRequests.get(id);
 					if (request) {
-						if (await request.done) return this.workflowOutcome(id, e);
+						if (await request.done) return this.workflowOutcome(id, gen, e);
 						throw new StoppedError(`workflow ${id}: not driven here any more`);
 					}
 					if (cancelled()) {
@@ -1984,15 +2316,15 @@ export class Kairo {
 					// A cancellation the function did not catch cancels the
 					// workflow, from whichever process it came (ADR 0089).
 					await this.cancelTree(id, gen);
-					return await this.workflowOutcome(id, cause);
+					return await this.workflowOutcome(id, gen, cause);
 				}
 				const error = String((cause as Error)?.message ?? cause);
 				await this.finishWorkflow(id, gen, { ok: false, error });
-				return await this.workflowOutcome(id, cause);
+				return await this.workflowOutcome(id, gen, cause);
 			}
 			abort.abort();
 			await this.finishWorkflow(id, gen, { ok: true, value: value ?? null });
-			return await this.workflowOutcome(id);
+			return await this.workflowOutcome(id, gen);
 		} finally {
 			parent?.signal?.removeEventListener('abort', stop);
 			this.driving.delete(abort);
@@ -2087,26 +2419,38 @@ export class Kairo {
 		}
 	}
 
-	/** The durable outcome, even when cancellation beat the local function (ADR 0061). */
-	private async workflowOutcome(id: string, cause?: unknown): Promise<unknown> {
-		return done(id, await this.backend.wait(id), cause);
+	/**
+	 * The durable outcome, even when cancellation beat the local function
+	 * (ADR 0061). Embedded, gen is the generation of the run of id driven: its
+	 * outcome, not that of a run of the id made after it (ADR 0097).
+	 */
+	private async workflowOutcome(id: string, gen: string, cause?: unknown): Promise<unknown> {
+		return done(id, this.rt && gen ? await this.rt.waitGen(id, gen) : await this.backend.wait(id), cause);
 	}
 
-	/** One call of workflow ctx: a run of its own, found again by its id. */
-	async callRun(plan: string, root: unknown | null, input: unknown, runId: string, ctx: Context, destination = ''): Promise<unknown> {
+	/**
+	 * One call of workflow ctx: a run of its own, found again by its id. text
+	 * is the JSON text of the call's input, made once (its id, its digest, its
+	 * row and its handler all have that text, ADR 0099).
+	 */
+	async callRun(plan: string, root: unknown | null, text: string, runId: string, ctx: Context, destination = ''): Promise<unknown> {
 		const replay = this.replayDrives.get(ctx);
 		if (replay) {
-			if (plan.startsWith(PLAN_WAIT)) return replay.read(runId, 'wait', plan.slice(PLAN_WAIT.length).split('@', 1)[0], input);
-			return replay.read(runId, 'call', calledAction(plan), input);
+			const q = callRequest(plan, text, destination);
+			if (plan.startsWith(PLAN_WAIT)) return replay.read(runId, 'wait', plan.slice(PLAN_WAIT.length).split('@', 1)[0]!, JSON.parse(text), q);
+			return replay.read(runId, 'call', calledAction(plan), JSON.parse(text), q);
 		}
 		const kind = plan.startsWith(PLAN_WAIT) ? 'wait' : plan.startsWith(PLAN_CALL) && this.actionHasEffect(calledAction(plan)) ? 'effect' : 'call';
 		await ctx.div?.enter(runId, kind);
-		// Reached by a replay of the run driven (ADR 0062, 0097).
-		this.rt?.reach(runId, ctx.gen, true);
 		try {
-			return await this.callRunReached(plan, root, input, runId, ctx, destination);
+			return await this.callRunReached(plan, root, text, runId, ctx, destination);
+		} catch (e) {
+			// Its result lost: the drive stops with it, as one that left its
+			// record (ADR 0084), even if the workflow catches it: the workflow
+			// is not failed, and nothing more is made (ADR 0099).
+			if (e instanceof ResultLostError && e.lost === 'call' && ctx.div) throw ctx.div.fix(e);
+			throw e;
 		} finally {
-			this.rt?.reach(runId, ctx.gen, false);
 			ctx.div?.leave(runId);
 		}
 	}
@@ -2136,7 +2480,7 @@ export class Kairo {
 		if (this.opts.observe) observe(this.opts.observe, this.logger, this.clock, { kind: 'run.stuck', runId, error: e.message });
 	}
 
-	private async callRunReached(plan: string, root: unknown | null, input: unknown, runId: string, ctx: Context, destination: string): Promise<unknown> {
+	private async callRunReached(plan: string, root: unknown | null, text: string, runId: string, ctx: Context, destination: string): Promise<unknown> {
 		if (ctx.signal.aborted) throw new StoppedError(`call ${runId}: stopped before it started`);
 		if (this.draining) {
 			// Draining: no new call starts here (its step would be
@@ -2149,13 +2493,45 @@ export class Kairo {
 			}
 		}
 		if (root) await this.plan(plan, root);
-		// Kept and removed with the workflow that makes it (ADR 0054), made
-		// only under the run driven (ADR 0097).
-		const made = await this.backend.run(plan, { in: input, ...(destination ? { destination } : {}) },
-			{ runId, parent: ctx.id, signal: ctx.signal, ...(ctx.gen ? { parentGen: ctx.gen } : {}) });
-		// One made before is resumed only if made under this run; and only
-		// what is of the run checked (ADR 0097).
-		await this.rt?.resumeReached(runId, made.existing ? ctx.gen : '', made.generation ?? '');
+		const rt = this.rt;
+		// Made for this request, or found and checked with it: call ids do not
+		// tell all inputs apart (ADR 0099). Reached by this replay once it is
+		// checked, or made: not before, so that a call made for another
+		// request is not recovered (ADR 0062, 0099).
+		const request = rt ? callRequest(plan, text, destination) : undefined;
+		const reach = rt ? { gen: ctx.gen, on: false } : undefined;
+		try {
+			// Kept and removed with the workflow that makes it (ADR 0054), made
+			// only under the run driven (ADR 0097).
+			let made: Awaited<ReturnType<Backend['run']>>;
+			try {
+				made = await this.backend.run(plan, { in: exactValue(text), ...(destination ? { destination } : {}) },
+					{ runId, parent: ctx.id, signal: ctx.signal, ...(ctx.gen ? { parentGen: ctx.gen } : {}), ...(request ? { request, check: true, reach } : {}) });
+			} catch (e) {
+				// A call this replay reached was made for another request: neither
+				// it goes on nor its result is used, and the drive stops with it,
+				// as one that left its record (ADR 0084, 0099).
+				if (refused(e) && ctx.div) throw ctx.div.fix(e);
+				throw e;
+			}
+			// One made before is resumed only if made under this run; and only
+			// what is of the run checked (ADR 0097): gone, its result is lost.
+			try {
+				await rt?.resumeReached(runId, made.existing ? ctx.gen : '', made.generation ?? '');
+			} catch (e) {
+				throw await this.lostCallRun(runId, ctx, e);
+			}
+			// The outcome of the call made or checked, not of another run of its
+			// id (ADR 0097, 0099).
+			return await this.callOutcome(plan, runId, ctx, rt ? (made.generation ?? '') : '');
+		} finally {
+			if (reach?.on) rt!.reach(runId, reach.gen, false);
+		}
+	}
+
+	/** The outcome of call runId of ctx: embedded, of its run of generation gen ("": whichever run has the id). */
+	private async callOutcome(plan: string, runId: string, ctx: Context, gen: string): Promise<unknown> {
+		const rt = this.rt;
 		let r: RunInfo;
 		if (this.suspend) {
 			// Whatever this process can do for the call is done once it is
@@ -2163,14 +2539,19 @@ export class Kairo {
 			if (this.backend instanceof HttpBackend) r = await this.backend.waitQuiescent(runId, ctx.signal);
 			else {
 				await this.backend.idle!();
-				r = await this.backend.get(runId);
+				try {
+					r = rt && gen ? await rt.getGen(runId, gen) : await this.backend.get(runId);
+				} catch (e) {
+					throw await this.lostCallRun(runId, ctx, e);
+				}
 			}
 			// Waiting, or stopped for review until it is resolved (ADR 0058).
 			if (!finished(r)) throw new Suspended(`call ${runId} waits`);
 		} else {
 			try {
 				// A call stopped for review waits for it (ADR 0058, 0066).
-				r = this.backend.waitDone ? await this.backend.waitDone(runId, ctx.signal) : await this.backend.wait(runId, ctx.signal);
+				if (rt && gen) r = await rt.waitDoneGen(runId, gen, ctx.signal);
+				else r = this.backend.waitDone ? await this.backend.waitDone(runId, ctx.signal) : await this.backend.wait(runId, ctx.signal);
 			} catch (e) {
 				if (ctx.signal.aborted) {
 					// The workflow was cancelled in kairo: so is the call. If not,
@@ -2182,38 +2563,64 @@ export class Kairo {
 					}
 					throw new StoppedError(`call ${runId}: stopped waiting for it`);
 				}
-				throw e;
+				throw await this.lostCallRun(runId, ctx, e);
 			}
 		}
 		return callResult(runId, plan, r);
 	}
 
-	async childWorkflow(name: string, input: unknown, id: string, ctx: Context): Promise<unknown> {
+	/**
+	 * e, unless it says that the run of call runId made or checked is not
+	 * the run of its id any more while the run of workflow ctx driven still
+	 * is: then the call's result is lost (ADR 0099). Not another run's
+	 * result, and not the workflow's failure; the call is not made again.
+	 */
+	private async lostCallRun(runId: string, ctx: Context, e: unknown): Promise<unknown> {
+		if (!this.rt || !(e instanceof StaleRunError)) return e;
+		const w = await this.rt.row(ctx.id).catch(() => undefined);
+		if (!w || (w.generation ?? '') !== ctx.gen) return e; // the workflow's drive is the stale one
+		return lostCall(runId, ctx.id, 'the run of it made or checked was removed, and another run of its id may be there now', e);
+	}
+
+	/** Child workflow name of ctx with input text (its JSON text, made once: ADR 0099), as run id. */
+	async childWorkflow(name: string, text: string, id: string, ctx: Context): Promise<unknown> {
 		const replay = this.replayDrives.get(ctx);
-		if (replay) return replay.read(id, 'workflow', name, input);
+		if (replay) return replay.read(id, 'workflow', name, JSON.parse(text), newRequest(REQUEST_WORKFLOW, name, null, text));
 		await ctx.div?.enter(id, 'effect');
 		try {
-			return await this.childWorkflowReached(name, input, id, ctx);
+			return await this.childWorkflowReached(name, text, id, ctx);
+		} catch (e) {
+			// The child's result lost is a call's result lost (ADR 0099).
+			const err =
+				e instanceof ResultLostError && e.lost === 'workflow' && e.runId === id
+					? lostCall(id, ctx.id, 'the child workflow finished, but its result is no longer kept', e)
+					: await this.lostCallRun(id, ctx, e);
+			// The child reached was started for another request (ADR 0099), is
+			// of a call-id rule unknown here (ADR 0101), or its result is lost:
+			// the drive stops with it. One its own drive refused comes as a
+			// retry of it, and is its.
+			if (stopsDrive(err) && ctx.div) throw ctx.div.fix(err);
+			throw err;
 		} finally {
 			ctx.div?.leave(id);
 		}
 	}
 
-	private async childWorkflowReached(name: string, input: unknown, id: string, ctx: Context): Promise<unknown> {
+	private async childWorkflowReached(name: string, text: string, id: string, ctx: Context): Promise<unknown> {
 		if (this.backend instanceof HttpBackend) {
 			const version = this.currentVersion(name);
 			if (version === undefined) throw new Error(`no workflow ${name}`);
 			await this.plan(WORKFLOW_PLAN.name, WORKFLOW_PLAN.root, WORKFLOW_PLAN.vars);
-			await this.backend.run(PLAN_WORKFLOW, workflowInput(name, version, input), {
+			await this.backend.run(PLAN_WORKFLOW, workflowInput(name, version, exactValue(text)), {
 				runId: id,
 				parent: ctx.id,
 				signal: ctx.signal,
 				vars: { started_at: this.clock() },
 				drive: newToken(),
 			});
-			return this.drive(id, '', name, input, ctx.id, 0);
+			return this.drive(id, '', name, JSON.parse(text), ctx.id, 0);
 		}
-		return this.runAs(name, input, id, { id: ctx.id, gen: ctx.gen, signal: ctx.signal, cancelled: ctx.cancelled });
+		return this.runAs(name, JSON.parse(text), id, { id: ctx.id, gen: ctx.gen, signal: ctx.signal, cancelled: ctx.cancelled, text });
 	}
 }
 
@@ -2465,7 +2872,7 @@ function causedByCancellation(e: unknown): boolean {
  */
 export function callResult(runId: string, plan: string, r: RunInfo): unknown {
 	if (r.error_code === CODE_RUN_ABANDONED) throw new CallError(runId, calledAction(plan), r.status, r.error ?? '', CODE_RUN_ABANDONED);
-	if (r.trimmed) throw new ResultLostError(`call ${runId} finished, but kairo no longer keeps its result`);
+	if (r.trimmed) throw lostCall(runId, r.parent ?? '', 'it finished, but kairo no longer keeps its result');
 	if (r.status !== 'completed') throw new CallError(runId, calledAction(plan), r.status, r.error ?? '');
 	return r.output;
 }
@@ -2481,7 +2888,7 @@ export function workflowResult(id: string, info: RunInfo): unknown {
 /** The result of a finished workflow run. */
 function done(id: string, info: RunInfo, cause?: unknown): unknown {
 	if (info.error_code === CODE_RUN_ABANDONED) throw new WorkflowError(id, `${info.status}: ${info.error ?? ''}`, { code: CODE_RUN_ABANDONED });
-	if (info.trimmed) throw new ResultLostError(`workflow ${id} finished, but kairo no longer keeps its result`);
+	if (info.trimmed) throw lostWorkflow(id, 'it finished, but kairo no longer keeps its result');
 	if (info.status === 'cancelled') throw new CancelledError(`workflow ${id} cancelled`);
 	const out = (info.output as { payload?: { ok: boolean; value?: unknown; error?: string } } | undefined)?.payload;
 	if (!out) throw new WorkflowError(id, `${info.status}: ${info.error ?? ''}`);
@@ -2516,14 +2923,29 @@ export class Context {
 	 * @internal
 	 */
 	readonly gen: string;
+	/**
+	 * The call-id rule of the run, from its start to its end (ADR 0101): of
+	 * the JSON text of an input made once (json, rule version 1), or, of a
+	 * run whose start record keeps no version, of the input as given, its
+	 * own keys walked (oldTS). Either way, the digest, the row and the
+	 * handler have the JSON text.
+	 * @internal
+	 */
+	readonly rule: CallIdRule;
 
-	constructor(k: Kairo, id: string, signal: AbortSignal, cancelled: () => boolean = () => false, div?: Divergence, gen = '') {
+	constructor(k: Kairo, id: string, signal: AbortSignal, cancelled: () => boolean = () => false, div?: Divergence, gen = '', rule: CallIdRule = 'json') {
 		this.k = k;
 		this.id = id;
 		this.signal = signal;
 		this.cancelled = cancelled;
 		this.div = div;
 		this.gen = gen;
+		this.rule = rule;
+	}
+
+	/** What the id of a call of input, made JSON as text, is of: by the run's rule. */
+	private idValue(input: unknown, text: string): unknown {
+		return this.rule === 'json' ? JSON.parse(text) : input;
 	}
 
 	private next(kind: string, input: unknown): string {
@@ -2537,8 +2959,11 @@ export class Context {
 	async call<O = any>(action: string, input: unknown = null, opts: { destination?: string } = {}): Promise<O> {
 		const destination = opts.destination ?? '';
 		const kind = PLAN_CALL + action + (destination ? `\0destination:${destination}` : '');
-		const id = this.next(kind, input);
-		return (await this.k.callRun(PLAN_CALL + action, null, input, id, this, destination)) as O;
+		// The input is made JSON once: its id (by the run's rule, ADR 0101),
+		// digest, row and handler all have this text (ADR 0099).
+		const text = jsonText(input);
+		const id = this.next(kind, this.idValue(input, text));
+		return (await this.k.callRun(PLAN_CALL + action, null, text, id, this, destination)) as O;
 	}
 
 	/** Runs the calls at once; their results in order. */
@@ -2557,7 +2982,7 @@ export class Context {
 		const id = this.next(PLAN_WAIT + name, null);
 		const ms = Math.floor(opts.timeout ?? 0);
 		const plan = ms > 0 ? `${PLAN_WAIT}${name}@${ms}` : PLAN_WAIT + name;
-		const out = (await this.k.callRun(plan, waitRoot(name, ms), null, id, this)) as { timed_out?: boolean; payload: P };
+		const out = (await this.k.callRun(plan, waitRoot(name, ms), 'null', id, this)) as { timed_out?: boolean; payload: P };
 		if (out.timed_out) throw new TimedOutError(`wait for ${name} timed out`);
 		return out.payload;
 	}
@@ -2579,7 +3004,8 @@ export class Context {
 
 	/** Runs workflow name as a child of this one. */
 	async workflow<O = any>(name: string, input: unknown = null): Promise<O> {
-		const id = this.next('kairo.workflow/' + name, input);
-		return (await this.k.childWorkflow(name, input, id, this)) as O;
+		const text = jsonText(input); // made once (ADR 0099)
+		const id = this.next('kairo.workflow/' + name, this.idValue(input, text));
+		return (await this.k.childWorkflow(name, text, id, this)) as O;
 	}
 }

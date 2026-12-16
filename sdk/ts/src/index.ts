@@ -14,3 +14,5 @@ export * from './http.ts';
 export * from './testing.ts';
 export * from './version.ts';
 export { DivergedError } from './divergence.ts';
+export { CallIdRuleError, RequestMismatchError, RequestUnverifiableError, refusalOf } from './identity.ts';
+export { InputError, type InputErrorKind } from './digest.ts';

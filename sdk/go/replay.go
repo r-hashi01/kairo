@@ -24,8 +24,10 @@ const (
 
 // ReplayCall describes one call reached while replaying saved records.
 // Status is the record's, or why the replay stopped at it: "missing",
-// "trimmed", or (ADR 0099) "mismatch" (it was made for another request)
-// and "unverifiable" (its request cannot be checked).
+// "trimmed", (ADR 0099) "mismatch" (it was made for another request) and
+// "unverifiable" (its request cannot be checked), or (ADR 0101), of the
+// workflow replayed itself, CallIDRuleUnknown (it started with a call-id
+// rule version unknown here).
 type ReplayCall struct {
 	RunID  string          `json:"run_id"`
 	Kind   string          `json:"kind"` // "call", "wait", or "workflow"
@@ -49,7 +51,8 @@ type ReplayResult struct {
 
 // ReplayBoundaryError reports the call where saved records stopped being
 // sufficient to continue the diagnostic evaluation.
-// Cause, if set, is why: ErrRequestMismatch or ErrRequestUnverifiable.
+// Cause, if set, is why: ErrRequestMismatch, ErrRequestUnverifiable or
+// ErrCallIDRule.
 type ReplayBoundaryError struct {
 	Call  ReplayCall
 	Cause error
@@ -96,6 +99,15 @@ func (k *Kairo) Replay(ctx context.Context, id string) (ReplayResult, error) {
 	name, version, in, ok := workflowOf(ri.Input)
 	if !ok {
 		return ReplayResult{}, fmt.Errorf("kairo: workflow %s has no saved workflow input", id)
+	}
+	var rule *CallIDRuleError
+	if err := checkCallIDRule(id, ri.Input); errors.As(err, &rule) {
+		// Its calls' ids are of a rule version unknown here (ADR 0101): the
+		// evaluation stops at its start, before any call.
+		start := ReplayCall{RunID: id, Kind: "workflow", Name: name, Status: rule.Kind, Input: in}
+		boundary := start
+		return ReplayResult{Run: ri, Calls: []ReplayCall{start}, Outcome: ReplayBoundary, Boundary: &boundary,
+			Err: &ReplayBoundaryError{Call: start, Cause: err}}, nil
 	}
 	fn := k.fnFor(name, version)
 	if fn == nil {
@@ -168,11 +180,19 @@ func (d *replayDrive) call(ctx context.Context, id, kind, name string, q *reques
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// A branch of Parallel that began before the evaluation stopped reads its
+	// first call, whenever the scheduler runs it: the calls reached in
+	// parallel are all in the outcome, not those that happened to be read
+	// before a branch beside them stopped.
+	pass := false
+	if c, ok := ctx.(*Context); ok {
+		pass = c.replayPass.CompareAndSwap(true, false)
+	}
 	d.mu.Lock()
 	boundary := cloneReplayCall(d.boundary)
 	cause := d.cause
 	d.mu.Unlock()
-	if boundary != nil {
+	if boundary != nil && !pass {
 		return nil, &ReplayBoundaryError{Call: *boundary, Cause: cause}
 	}
 	row, err := d.k.rt.store.Get(ctx, id)
@@ -216,6 +236,13 @@ func (d *replayDrive) call(ctx context.Context, id, kind, name string, q *reques
 		return nil, &CallError{RunID: id, Action: calledAction(ri.Plan), Status: ri.Status, Message: ri.Error}
 	}
 	return ri.Output, nil
+}
+
+// stopped: the evaluation has stopped at a call.
+func (d *replayDrive) stopped() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.boundary != nil
 }
 
 func (d *replayDrive) append(call ReplayCall) {

@@ -88,6 +88,19 @@ func retryWorkflow(err error) bool {
 	return errors.As(err, &retry)
 }
 
+// stuckDrive: err is a drive that stopped at something only a change can
+// move: a replay that left its record (ADR 0084), a request refused (ADR
+// 0099), a call-id rule version not here (ADR 0101), or a call's result
+// lost. Such a drive is given back to kairod without a retry: it is driven
+// again when something of it happens, not at once (ADR 0060, 0063).
+func stuckDrive(err error) bool {
+	return err != nil && (errors.Is(err, ErrDiverged) || refused(err) || errors.Is(err, ErrResultLost))
+}
+
+// retryDrive: kairod is asked to drive again at once: an explicit
+// RetryWorkflow or a transient error, not a stuck drive.
+func retryDrive(err error) bool { return retryWorkflow(err) && !stuckDrive(err) }
+
 // ErrTimedOut: a wait's timeout came before its signal (WaitTimeout).
 var ErrTimedOut = errors.New("kairo: the wait timed out")
 
@@ -326,10 +339,11 @@ func WorkflowVersion(v string) WorkflowOption { return func(o *workflowOpts) { o
 // runs start with the workflow's current version (the one not Draining).
 func Draining() WorkflowOption { return func(o *workflowOpts) { o.draining = true } }
 
-// workflowInput is a workflow run's input: the workflow, its version (when
-// it has one) and the input it was given.
+// workflowInput is a workflow run's input, its start record: the
+// workflow, its version (when it has one), the input it was given, and the
+// call-id rule it starts with (ADR 0101), whatever makes it.
 func workflowInput(name, version string, in json.RawMessage) map[string]any {
-	m := map[string]any{"workflow": name, "input": in}
+	m := map[string]any{"workflow": name, "input": in, callIDRuleKey: callIDRuleVersion}
 	if version != "" {
 		m["version"] = version
 	}
@@ -1066,7 +1080,7 @@ func (k *Kairo) runResult(ctx context.Context, id, gen string) (json.RawMessage,
 // run's is returned for it (ADR 0099).
 func lostRun(id string, err error) error {
 	if errors.Is(err, errStaleRun) {
-		return fmt.Errorf("workflow %s: %w", id, ErrResultLost)
+		return &ResultLostError{Workflow: id, Reason: ReasonRunReplaced}
 	}
 	return err
 }
@@ -1205,6 +1219,9 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 				if getErr != nil {
 					return "", 0, nil, "", "", lostRun(o.id, getErr)
 				}
+				if err := joinable(o.id, ri); err != nil {
+					return "", 0, nil, "", "", err
+				}
 				parent = ri.Parent
 				if o.parent != "" && o.parent != parent {
 					return "", 0, nil, "", "", fmt.Errorf("%w: %s: run %s already belongs to parent %q", ErrParentUnavailable, o.parent, o.id, parent)
@@ -1223,6 +1240,14 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 					if p.Finished() {
 						return "", 0, nil, "", "", fmt.Errorf("%w: %s: it has finished", ErrParentUnavailable, parent)
 					}
+				}
+			} else {
+				ri, getErr := k.runs.getInput(ctx, o.id)
+				if getErr != nil {
+					return "", 0, nil, "", "", getErr
+				}
+				if err := joinable(o.id, ri); err != nil {
+					return "", 0, nil, "", "", err
 				}
 			}
 		}
@@ -1263,11 +1288,15 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			_ = k.remote.release(context.Background(), *claim, true)
 			return res, err
 		}
-		if releaseErr := k.remote.release(context.Background(), *claim, retryWorkflow(err)); releaseErr != nil && err == nil {
+		if releaseErr := k.remote.release(context.Background(), *claim, retryDrive(err)); releaseErr != nil && err == nil {
 			return nil, releaseErr
 		}
 		if retryWorkflow(err) {
-			k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err)
+			// A stuck drive was reported (run.stuck): it is not retried, and
+			// is not logged as if it were.
+			if !stuckDrive(err) {
+				k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err)
+			}
 			if k.mode == Suspend {
 				return nil, fmt.Errorf("%w: %v", ErrSuspended, err)
 			}
@@ -1294,6 +1323,9 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 		if wname, version, _, ok := workflowOf(ri.Input); ok && k.fnFor(wname, version) == nil {
 			return nil, notHere(wname, version) // not claimed: another process's
 		}
+		if err := k.drivable(id, ri.Input); err != nil {
+			return nil, err // not claimed: of a call-id rule version not here (ADR 0101)
+		}
 		token, err = k.rt.random.token()
 		if err != nil {
 			return nil, err
@@ -1319,11 +1351,15 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			if eerr := k.rt.store.HandOver(context.Background(), LeaseRow{Run: id, Attempt: token, Owner: "", Until: retryAt, Generation: gen}); eerr != nil {
 				k.rt.logger.Warn("kairo: handing over a workflow for retry", "workflow", id, "err", eerr)
 			}
-			k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err, "retry_at", time.UnixMilli(retryAt))
+			if !stuckDrive(err) {
+				k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err, "retry_at", time.UnixMilli(retryAt))
+			}
 			if k.mode == Suspend {
-				if refused(err) {
+				if refused(err) || errors.Is(err, ErrResultLost) {
 					// Stopped at a call or child made for another request
-					// (ADR 0099): the caller can tell why.
+					// (ADR 0099), not driven by its call-id rule (ADR 0101),
+					// or at a call whose result is lost: the caller can tell
+					// why.
 					return nil, fmt.Errorf("%w: %w", ErrSuspended, errors.Unwrap(err))
 				}
 				return nil, fmt.Errorf("%w: %v", ErrSuspended, err)
@@ -1389,7 +1425,7 @@ func (k *Kairo) runChildAs(ctx context.Context, name string, in json.RawMessage,
 		_ = k.remote.release(context.Background(), *claim, true)
 		return res, runErr
 	}
-	if releaseErr := k.remote.release(context.Background(), *claim, retryWorkflow(runErr)); releaseErr != nil && runErr == nil {
+	if releaseErr := k.remote.release(context.Background(), *claim, retryDrive(runErr)); releaseErr != nil && runErr == nil {
 		return nil, releaseErr
 	}
 	return res, runErr
@@ -1550,6 +1586,11 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 	fn := k.fnFor(name, version)
 	if fn == nil {
 		return nil, notHere(name, version)
+	}
+	if err := k.drivable(id, ri.Input); err != nil {
+		// A child the parent's replay reached, or a run kairod gave: of a
+		// call-id rule version not here, it is not driven (ADR 0101).
+		return nil, err
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1806,7 +1847,7 @@ func done(id string, ri RunInfo) (json.RawMessage, error) {
 		return nil, &WorkflowError{ID: id, Message: ri.Status + ": " + ri.Error, Err: ErrRunAbandoned}
 	}
 	if ri.trimmed {
-		return nil, fmt.Errorf("workflow %s: %w", id, ErrResultLost)
+		return nil, &ResultLostError{Workflow: id, Reason: ReasonNotKept}
 	}
 	if ri.Status == "cancelled" {
 		return nil, fmt.Errorf("workflow %s: %w", id, ErrCancelled)
@@ -1906,7 +1947,7 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 			parentGen = c.gen
 		}
 		if err := k.rt.resumeReached(c, runID, parentGen, made); err != nil {
-			return nil, err
+			return nil, c.lostCall(runID, err)
 		}
 	}
 	// The outcome of the call made or checked, not of another run of its
@@ -1931,7 +1972,7 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 			k.remote.noteNext(r.nextAt)
 		}
 		if err != nil {
-			return nil, err
+			return nil, c.lostCall(runID, err)
 		}
 		if !r.Finished() {
 			// Waiting, or stopped for review until it is resolved.
@@ -1947,21 +1988,22 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 			}
 			return nil, fmt.Errorf("call %s: %w", runID, ErrStopped)
 		}
-		return nil, err
+		return nil, c.lostCall(runID, err)
 	}
-	return callResult(runID, plan, r)
+	out, err := callResult(c.id, runID, plan, r)
+	return out, c.lostCall(runID, err)
 }
 
-// callResult is what a finished call r returns. An abandoned run (kairod,
-// ADR 0094) is told apart from a run whose result is no longer kept and
-// from an ordinary failure, though it is trimmed and failed too: nothing
-// is retried for it.
-func callResult(runID, plan string, r RunInfo) (json.RawMessage, error) {
+// callResult is what a finished call r of workflow returns. An abandoned
+// run (kairod, ADR 0094) is told apart from a run whose result is no
+// longer kept and from an ordinary failure, though it is trimmed and
+// failed too: nothing is retried for it.
+func callResult(workflow, runID, plan string, r RunInfo) (json.RawMessage, error) {
 	if r.abandoned() {
 		return nil, &CallError{RunID: runID, Action: calledAction(plan), Status: r.Status, Message: r.Error, Code: r.ErrorCode}
 	}
 	if r.trimmed {
-		return nil, fmt.Errorf("call %s: %w", runID, ErrResultLost)
+		return nil, &ResultLostError{Workflow: workflow, Call: runID, Reason: ReasonNotKept}
 	}
 	if r.Status != "completed" {
 		return nil, &CallError{RunID: runID, Action: calledAction(plan), Status: r.Status, Message: r.Error}
@@ -2401,7 +2443,9 @@ func (k *Kairo) Tick(ctx context.Context) (next time.Time, ok bool, err error) {
 				break
 			}
 			name, _, input, valid := workflowOf(claim.Run.Input)
-			if !valid {
+			if !valid || k.drivable(claim.Run.RunID, claim.Run.Input) != nil {
+				// Not driven here (of a call-id rule version not here, ADR
+				// 0101): given back until something of it happens.
 				_ = k.remote.release(context.Background(), *claim, false)
 				continue
 			}
@@ -2411,7 +2455,7 @@ func (k *Kairo) Tick(ctx context.Context) (next time.Time, ok bool, err error) {
 				k.remote.drop(claim.Run.RunID)
 				return time.Time{}, false, driveErr
 			}
-			if releaseErr := k.remote.release(context.Background(), *claim, retryWorkflow(driveErr)); releaseErr != nil {
+			if releaseErr := k.remote.release(context.Background(), *claim, retryDrive(driveErr)); releaseErr != nil {
 				return time.Time{}, false, releaseErr
 			}
 			if driveErr != nil && !errors.Is(driveErr, ErrSuspended) && !retryWorkflow(driveErr) && !errors.Is(driveErr, errUnknownPlan) {
