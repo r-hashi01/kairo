@@ -1003,7 +1003,7 @@ func TestAbandonedMarkerVersion(t *testing.T) {
 		b := encodeMarker(nil, m)
 		want := byte(markerVersionGen)
 		if m.abandoned {
-			want = markerVersion
+			want = markerVersionAbandoned
 		}
 		if b[0] != want {
 			t.Fatalf("%s: version %d, want %d", m.runID, b[0], want)

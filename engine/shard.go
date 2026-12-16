@@ -223,6 +223,7 @@ type startReq struct {
 }
 
 type startReply struct {
+	gen       runGen // the run answering: a new one's, or the existing one's
 	existing  bool
 	collision bool
 	err       error
@@ -315,7 +316,7 @@ type msg struct {
 	driveList     chan []DriveCandidate
 	// mFeedStart
 	feedReply chan [tierCount]uint64
-	// mKept: the marker to add once the output is kept (ADR 0050)
+	// mKept: adds the marker once the output is kept (ADR 0050)
 	after func()
 	// mAdmitted
 	task *task.Task
@@ -697,7 +698,7 @@ func (s *shard) handle(m *msg) {
 	case mKept:
 		// The output is durably kept (or could not be: then it is not, and
 		// the run reads as trimmed once forgotten): now the marker.
-		s.addMarker(m.run, string(m.data), m.err == nil, m.lsn, m.after)
+		m.after()
 	case mKeptDeleted:
 		delete(s.doneLog.deleting, m.lsn)
 	case mFeedBound:
@@ -839,6 +840,16 @@ func (s *shard) info(r *run) RunInfo {
 		ri.Output, ri.Error, ri.Exceptions = st.Output, st.Error, int(st.Exceptions)
 		ri.Vars = core.RunVars(st)
 	}
+	if r.done {
+		// Finished, its end durable or not: with the digest of its start
+		// input, as its marker will keep it (ADR 0102, decision 2). Not
+		// answered as one that keeps none, while its end becomes durable.
+		var input []byte
+		if r.st != nil {
+			input = r.st.Input
+		}
+		digestOfRun(r.plan.Name, input).info(&ri)
+	}
 	return ri
 }
 
@@ -956,18 +967,18 @@ func (s *shard) startRun(sr *startReq) {
 			s.driveReady(r.id)
 		}
 		if r.started {
-			sr.reply <- startReply{existing: true}
+			sr.reply <- startReply{existing: true, gen: r.gen}
 		} else {
 			r.startWait = append(r.startWait, sr.reply)
 		}
 		return
 	}
 	if d := s.doneLog; d != nil {
-		if _, ok := d.idx.get(sr.runID, s.markerCut()); ok {
+		if en, ok := d.idx.get(sr.runID, s.markerCut()); ok {
 			s.e.starts.Drop(sr.startTicket)
 			// Finished within IdempotencyTTL (ADR 0027).
 			s.e.adm.Release(sr.tenant)
-			sr.reply <- startReply{existing: !sr.generated, collision: sr.generated}
+			sr.reply <- startReply{existing: !sr.generated, collision: sr.generated, gen: en.answering()}
 			return
 		}
 	}
@@ -1362,7 +1373,7 @@ func (s *shard) release(h held) {
 		r := h.run
 		r.started = true
 		for i, w := range r.startWait {
-			w <- startReply{existing: i > 0} // the first waiter submitted it
+			w <- startReply{existing: i > 0, gen: r.gen} // the first waiter submitted it
 		}
 		r.startWait = nil
 	case hCallback:
@@ -1412,12 +1423,7 @@ func (s *shard) pin(r *run) {
 
 // genString is r's generation as RunInfo.Generation and FeedEntry say it.
 // It is made when asked, not kept: every run would pay for it (ADR 0041).
-func (r *run) genString() string {
-	if r.gen.legacy() {
-		return ""
-	}
-	return r.gen.String()
-}
+func (r *run) genString() string { return r.gen.public() }
 
 func (r *run) pin() uint64 {
 	if r.cpRec == 0 {
@@ -1544,6 +1550,9 @@ func (s *shard) done(r *run) {
 func (s *shard) finish(r *run) {
 	ri := s.info(r)
 	ri.FinishedAt = time.UnixMilli(r.updated)
+	// Its input digest, as info gave it: the same in what Get answers now
+	// and in its marker (ADR 0102, decision 2).
+	digest := digestOfInfo(ri)
 	s.e.childDone(r.parent, r.id)
 	if r.tier < TierFile || s.doneLog == nil {
 		s.forgetTree(r.id)
@@ -1665,7 +1674,7 @@ func (s *shard) finish(r *run) {
 	// Clean up only once the marker is durable: until then the records
 	// are what tells a restart that the run finished (ADR 0027).
 	if !r.keep {
-		s.addMarker(r, ri.Status, false, 0, start)
+		s.addMarker(r, ri.Status, false, 0, digest, start)
 		return
 	}
 	// Its output first, then the marker that says it is there: a marker
@@ -1679,7 +1688,8 @@ func (s *shard) finish(r *run) {
 		if err != nil {
 			log.Printf("kairo: run %s: keeping its output: %v", id, err)
 		}
-		s.inbox.Push(msg{kind: mKept, runID: id, run: r, data: []byte(status), lsn: lsn, err: err, after: start})
+		kept := err == nil
+		s.inbox.Push(msg{kind: mKept, runID: id, after: func() { s.addMarker(r, status, kept, lsn, digest, start) }})
 	})
 }
 

@@ -27,6 +27,15 @@ func newRunGen() (runGen, error) {
 
 func (g runGen) legacy() bool { return g == runGen{} }
 
+// public is g as RunInfo.Generation and SubmitResult.Generation give it:
+// empty for a legacy run.
+func (g runGen) public() string {
+	if g.legacy() {
+		return ""
+	}
+	return g.String()
+}
+
 func (g runGen) String() string {
 	if g.legacy() {
 		return "legacy"

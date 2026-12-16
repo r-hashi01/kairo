@@ -294,6 +294,15 @@ type RunInfo struct {
 	// FeedEntry.Generation names. Empty for a run without one, or a marker
 	// written before generations.
 	Generation string `json:"generation,omitempty"`
+	// InputDigestVersion and InputDigest are what a finished run of an
+	// SDK's plan keeps of its start input to check a request against (ADR
+	// 0102): the digest's form (1), and the digest, empty when it has none
+	// (its input has no canonical form, or it was abandoned without its
+	// state). A version of 0 is a run that keeps none: a graph run's, one
+	// not finished (its input is what to check against), or one finished
+	// before digests were kept.
+	InputDigestVersion int    `json:"input_digest_version,omitempty"`
+	InputDigest        string `json:"input_digest,omitempty"`
 	// Exceptions counts steps that failed into their on_error strategy;
 	// Dify reports such a run as partial-succeeded (ADR 0030).
 	Exceptions int `json:"exceptions,omitempty"`
@@ -914,6 +923,10 @@ type SubmitResult struct {
 	Existing bool `json:"existing"`
 	// ErrorCode: the existing run failed for this reason (RunInfo.ErrorCode).
 	ErrorCode string `json:"error_code,omitempty"`
+	// Generation is the generation of the run answering (ADR 0092, 0099
+	// decision 5): the new one's, or the existing one's (RunInfo.Generation).
+	// Empty for a legacy run, or a marker written before generations.
+	Generation string `json:"generation,omitempty"`
 }
 
 var (
@@ -1014,20 +1027,22 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			return SubmitResult{}, errGeneratedRunIDCollision
 		}
 		var parent string
+		var gen runGen
 		e.waitMu.Lock()
-		if ri, ok := e.finished[id]; ok {
-			parent = ri.Parent
+		ri, finished := e.finished[id]
+		if finished {
+			parent, gen = ri.Parent, ri.gen
 		}
 		e.waitMu.Unlock()
-		if parent == "" {
+		if !finished {
 			if en, ok := e.marker(id); ok {
-				parent = en.parent
+				parent, gen = en.parent, en.answering()
 			}
 		}
 		if req.Parent != "" && req.Parent != parent {
 			return SubmitResult{}, ErrParentUnavailable
 		}
-		return SubmitResult{RunID: id, Existing: true}, nil
+		return SubmitResult{RunID: id, Existing: true, Generation: gen.public()}, nil
 	}
 	attached := false
 	if req.Parent != "" {
@@ -1160,7 +1175,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			}
 			return SubmitResult{}, errGeneratedRunIDCollision
 		}
-		return SubmitResult{RunID: id, Existing: r.existing}, nil
+		return SubmitResult{RunID: id, Existing: r.existing, Generation: r.gen.public()}, nil
 	case <-ctx.Done():
 		if startTicket != nil && startTicket.Cancel() {
 			e.adm.Release(req.Tenant)
@@ -1603,6 +1618,9 @@ func (e *Engine) trimmed(runID string) (RunInfo, bool, error) {
 	}
 	if en.abandoned {
 		ri.Error, ri.ErrorCode = errRunAbandoned.Error(), ErrorCodeRunAbandoned
+	}
+	if en.digest != nil {
+		en.digest.info(&ri)
 	}
 	if en.kept {
 		if !en.known {
