@@ -2189,17 +2189,14 @@ export class Kairo {
 			}
 		}
 		if (finished(info)) return done(id, info);
+		// Driven with the workflow, version and input it started with, whoever
+		// drives it, embedded or on kairod: not the input of a submission that
+		// found it, even when the saved one cannot be read (ADR 0099, decision 1).
 		const saved = 'input' in info ? workflowOf(info.input) : undefined;
-		if (this.rt) {
-			if (!saved) throw new Error(`kairo: workflow ${id} has no saved workflow input`);
-			// Driven with the workflow, version and input it started with,
-			// whoever drives it: not the input of a submission that found it
-			// (ADR 0099, decision 1).
-			name = saved.name;
-			input = saved.input;
-		}
-		// A kairod before ADR 0060's GetInput reports no input: there, the current version.
-		const version = 'input' in info ? (saved?.version ?? '') : current;
+		if (!saved) throw new Error(`kairo: workflow ${id} has no saved workflow input`);
+		name = saved.name;
+		input = saved.input;
+		const version = saved.version;
 		const fn = this.fnFor(name, version);
 		if (!fn) throw notHere(name, version);
 		// Its call ids are made with the rule its start record keeps, to its

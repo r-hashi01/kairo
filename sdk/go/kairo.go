@@ -1571,18 +1571,14 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 	if ri.Finished() {
 		return done(id, ri)
 	}
+	// Driven with the workflow, version and input it started with, whoever
+	// drives it, embedded or on kairod: not the input of a submission that
+	// found it, even when the saved one cannot be read (ADR 0099, decision 1).
 	wname, version, started, ok := workflowOf(ri.Input)
-	switch {
-	case k.remote == nil && !ok:
+	if !ok {
 		return nil, fmt.Errorf("kairo: workflow %s has no saved workflow input", id)
-	case k.remote == nil:
-		// Driven with the workflow, version and input it started with,
-		// whoever drives it: not the input of a submission that found it
-		// (ADR 0099, decision 1).
-		name, in = wname, started
-	case !ok:
-		version = current // a kairod that does not report the input
 	}
+	name, in = wname, started
 	fn := k.fnFor(name, version)
 	if fn == nil {
 		return nil, notHere(name, version)

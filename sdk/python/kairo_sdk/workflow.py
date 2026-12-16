@@ -2509,19 +2509,14 @@ class Kairo:
             reached.append((id, run_parent_gen))
         if finished(info):
             return _done(id, info)
+        # Driven with the workflow, version and input it started with, whoever
+        # drives it, embedded or on kairod: not the input of a submission that
+        # found it, even when the saved one cannot be read (ADR 0099, decision 1).
         w = _workflow_of(info.get("input")) if "input" in info else None
-        if rt is not None:
-            if w is None:
-                raise RuntimeError(f"kairo: workflow {id} has no saved workflow input")
-            # Driven with the workflow, version and input it started with,
-            # whoever drives it: not the input of a submission that found it
-            # (ADR 0099, decision 1).
-            name, version, input = w
-        else:
-            # A kairod before ADR 0060's GetInput reports no input: there, the
-            # current version.
-            version = w[1] if w is not None else ("" if "input" in info else current)
-        fn = self._fn_for(name, version)
+        if w is None:
+            raise RuntimeError(f"kairo: workflow {id} has no saved workflow input")
+        name, version, input = w
+        fn =self._fn_for(name, version)
         if fn is None:
             raise _NotHere(name, version)
         try:

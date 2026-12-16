@@ -544,6 +544,66 @@ function suite(name: string, backend: () => Promise<Backend>) {
 			}
 		});
 
+		// ADR 0099, decision 1; through kairod too: a submission that finds the
+		// run does not drive it with its own workflow and input, so the approval
+		// the run waits for is not skipped. (Embedded, the submission is
+		// refused: decision 2, in identity.test.ts.)
+		test('a resubmission drives the run with the input it started with', { skip: name !== 'kairod' }, async () => {
+			const seen: string[] = [];
+			const approving = async () => {
+				const k = new Kairo({ backend: await backend(), concurrency: 8 });
+				for (const wf of ['pay', 'refund']) {
+					k.workflow(wf, async (ctx, input: { approved: boolean }) => {
+						seen.push(`${wf}:${input.approved ? 'approved' : 'unapproved'}`);
+						if (input.approved) return `${wf} without approval`;
+						return `${wf} approved by ${await ctx.waitFor<string>('approve')}`;
+					});
+				}
+				await k.start();
+				return k;
+			};
+			const id = `wf-start-input-${name.replace(/\W/g, '')}`;
+			const k1 = await approving();
+			k1.run('pay', { approved: false }, { id }).catch(() => {});
+			await waitUntil(() => seen.length > 0);
+			await k1.close();
+			// Submitted again by another process, approved and under another
+			// workflow's name: the run still waits for its approval.
+			const k2 = await approving();
+			try {
+				const out = k2.run('refund', { approved: true }, { id });
+				await waitUntil(() => k2.signal(id, 'approve', 'alice').then(() => true, () => false));
+				assert.equal(await out, 'pay approved by alice');
+				assert.ok(seen.every((s) => s === 'pay:unapproved'), seen.join(' '));
+			} finally {
+				await k2.close();
+			}
+		});
+
+		// ADR 0099, decision 1: kairod does not give the run's saved input; the
+		// run is not driven with the caller's input in its place.
+		test('a run without its saved input is not driven', { skip: name !== 'kairod' }, async () => {
+			const b = await backend();
+			const get = b.get.bind(b);
+			b.get = async (id, opts) => {
+				const { input: _, ...info } = await get(id, opts);
+				return info;
+			};
+			const k = new Kairo({ backend: b, concurrency: 8 });
+			const evaluated: unknown[] = [];
+			k.workflow('pay-unread', async (_ctx, input: unknown) => {
+				evaluated.push(input);
+				return 'paid';
+			});
+			await k.start();
+			try {
+				await assert.rejects(k.run('pay-unread', { approved: true }, { id: `wf-unread-${name.replace(/\W/g, '')}` }), /no saved workflow input/);
+				assert.deepEqual(evaluated, []);
+			} finally {
+				await k.close();
+			}
+		});
+
 		test('progress gives the tree and its recorded attempts, and changes nothing (ADR 0088)', { skip: name === 'kairod' }, async () => {
 			const k = await kairo();
 			const id = `ts-progress-${name.replace(/\W/g, '')}`;

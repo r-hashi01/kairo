@@ -696,6 +696,88 @@ class WorkflowTest(unittest.TestCase):
 
         asyncio.run(main())
 
+    def test_a_resubmission_drives_the_run_with_the_input_it_started_with(self) -> None:
+        """ADR 0099, decision 1; through kairod too: a submission that finds
+        the run does not drive it with its own workflow and input, so the
+        approval the run waits for is not skipped. (Embedded, the submission
+        is refused: decision 2, in test_identity.)"""
+        if type(self) is not WorkflowTest:
+            self.skipTest("kairod only")
+        seen: list[str] = []
+
+        async def approving() -> Kairo:
+            b = await self.backend()
+            k = Kairo(self.url, worker=self.sock, concurrency=8) if b is None else Kairo(backend=b)
+            for name in ("pay", "refund"):
+
+                async def pay(ctx, input, name=name):
+                    seen.append(f"{name}:{'approved' if input['approved'] else 'unapproved'}")
+                    if input["approved"]:
+                        return f"{name} without approval"
+                    return f"{name} approved by {await ctx.wait_for('approve')}"
+
+                k.workflow(name)(pay)
+            await k.start()
+            return k
+
+        async def main() -> None:
+            id = f"wf-start-input-{type(self).__name__}"
+            k1 = await approving()
+            first = asyncio.ensure_future(k1.run("pay", {"approved": False}, id=id))
+            for _ in range(400):
+                if seen:
+                    break
+                await asyncio.sleep(0.025)
+            await k1.close()
+            with self.assertRaises((StoppedError, asyncio.CancelledError)):
+                await first
+            # Submitted again by another process, approved and under another
+            # workflow's name: the run still waits for its approval.
+            k2 = await approving()
+            out = asyncio.ensure_future(k2.run("refund", {"approved": True}, id=id))
+            for _ in range(400):
+                try:
+                    await k2.signal(id, "approve", "alice")
+                    break
+                except LookupError:
+                    await asyncio.sleep(0.025)
+            self.assertEqual(await asyncio.wait_for(out, 30), "pay approved by alice")
+            self.assertTrue(all(s == "pay:unapproved" for s in seen), seen)
+            await k2.close()
+
+        asyncio.run(main())
+
+    def test_a_run_without_its_saved_input_is_not_driven(self) -> None:
+        """ADR 0099, decision 1: kairod does not give the run's saved input;
+        the run is not driven with the caller's input in its place."""
+        if type(self) is not WorkflowTest:
+            self.skipTest("kairod only")
+        evaluated: list[object] = []
+
+        async def main() -> None:
+            k = Kairo(self.url, worker=self.sock, concurrency=8)
+            get = k.backend.get
+
+            async def without_input(run_id: str, *, input: bool = False) -> dict:
+                info = await get(run_id, input=input)
+                info.pop("input", None)
+                return info
+
+            k.backend.get = without_input  # type: ignore[method-assign]
+
+            @k.workflow("pay-unread")
+            async def pay(ctx, input):
+                evaluated.append(input)
+                return "paid"
+
+            await k.start()
+            with self.assertRaises(RuntimeError):
+                await asyncio.wait_for(k.run("pay-unread", {"approved": True}, id=f"wf-unread-{type(self).__name__}"), 30)
+            self.assertEqual(evaluated, [])
+            await k.close()
+
+        asyncio.run(main())
+
     def test_record_only_replay_reads_saved_calls_and_stops_at_boundary(self) -> None:
         if type(self) is WorkflowTest:
             self.skipTest("embedded only")
