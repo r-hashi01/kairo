@@ -356,42 +356,61 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、21 本の軌跡を sdk
 
 | 軌跡 | 内容 | Go | TypeScript | Python | Rust |
 |---|---|---|---|---|---|
-| `sdk-identity-completes.json` | 正の確認：承認・支払い・再起動の後、リプレイが終わった P の結果を使って完了する | 再生 | 未 | 未 | 未 |
-| `sdk-identity-completes-legacy.json` | 正の確認：旧い形式の P の結果を、更新後のリプレイが使う | 部分（埋め込みの写し。契約は段階 4） | 未 | 未 | 未 |
-| `sdk-identity-no-keep-start.json` | `KeepStart` を外した反例 | 再生 | 未 | 未 | 未 |
-| `sdk-identity-no-check-resubmit.json` | `CheckResubmit` を外した反例 | 再生 | 未 | 未 | 未 |
-| `sdk-identity-no-lossless.json` | `Lossless` を外した反例 | 再生 | 未 | 未 | 未 |
-| `sdk-identity-no-version-only-joins.json` | `VersionOnlyJoins` を外した反例 | 再生 | 未 | 未 | 未 |
-| `sdk-identity-no-refuse-leaves-run.json` | `RefuseLeavesRun` を外した反例 | 再生 | 未 | 未 | 未 |
-| `sdk-identity-no-check-call.json` | `CheckCall` を外した反例 | 再生 | 未 | 未 | 未 |
-| `sdk-identity-no-keep-digest.json` | `KeepDigest` を外した反例 | 部分（埋め込みの写し。契約は段階 4） | 未 | 未 | 未 |
-| `sdk-identity-no-same-gen.json` | `SameGen` を外した反例 | 部分（埋め込みの写し。契約は段階 4） | 未 | 未 | 未 |
-| `sdk-identity-no-same-gen-always.json` | `SameGenAlways` を外した反例 | 部分（埋め込みの写し。契約は段階 4） | 未 | 未 | 未 |
-| `sdk-identity-no-same-gen-always-same-input.json` | 同上（開始時の入力だけ） | 部分（埋め込みの写し。契約は段階 4） | 未 | 未 | 未 |
-| `sdk-identity-no-lost-is-unverifiable.json` | `LostIsUnverifiable` を外した反例 | 再生 | 未 | 未 | 未 |
-| `sdk-identity-no-lost-is-unverifiable-own.json` | 同上（外からの実行なし） | 再生 | 未 | 未 | 未 |
-| `sdk-identity-no-legacy-by-format.json` | `LegacyByFormat` を外した反例 | 再生 | 未 | 未 | 未 |
-| `sdk-identity-no-legacy-exception.json` | `LegacyException` を外した反例 | 部分（埋め込みの写し。契約は段階 4） | 未 | 未 | 未 |
-| `sdk-identity-no-stop-unverifiable.json` | `StopUnverifiable` を外した反例 | 再生 | 未 | 未 | 未 |
-| `sdk-identity-no-stop-unverifiable-foreign.json` | 同上（再投入の整合性で判定） | 再生 | 未 | 未 | 未 |
-| `sdk-identity-no-check-gen.json` | `CheckGen` を外した反例 | 再生 | 未 | 未 | 未 |
-| `sdk-identity-no-check-return-gen.json` | `CheckReturnGen` を外した反例 | 再生 | 未 | 未 | 未 |
-| `sdk-identity-no-check-return-gen-same-input.json` | 同上（開始時の入力だけ） | 再生 | 未 | 未 | 未 |
+| `sdk-identity-completes.json` | 正の確認：承認・支払い・再起動の後、リプレイが終わった P の結果を使って完了する | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-completes-legacy.json` | 正の確認：旧い形式の P の結果を、更新後のリプレイが使う | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4）（#220、保留中） |
+| `sdk-identity-no-keep-start.json` | `KeepStart` を外した反例 | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-no-check-resubmit.json` | `CheckResubmit` を外した反例 | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-no-lossless.json` | `Lossless` を外した反例 | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-no-version-only-joins.json` | `VersionOnlyJoins` を外した反例 | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-no-refuse-leaves-run.json` | `RefuseLeavesRun` を外した反例 | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-no-check-call.json` | `CheckCall` を外した反例 | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-no-keep-digest.json` | `KeepDigest` を外した反例 | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4）（#220、保留中） |
+| `sdk-identity-no-same-gen.json` | `SameGen` を外した反例 | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4）（#220、保留中） |
+| `sdk-identity-no-same-gen-always.json` | `SameGenAlways` を外した反例 | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4）（#220、保留中） |
+| `sdk-identity-no-same-gen-always-same-input.json` | 同上（開始時の入力だけ） | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4）（#220、保留中） |
+| `sdk-identity-no-lost-is-unverifiable.json` | `LostIsUnverifiable` を外した反例 | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-no-lost-is-unverifiable-own.json` | 同上（外からの実行なし） | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-no-legacy-by-format.json` | `LegacyByFormat` を外した反例 | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-no-legacy-exception.json` | `LegacyException` を外した反例 | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4） | 部分（埋め込みの写し。契約は段階 4）（#220、保留中） |
+| `sdk-identity-no-stop-unverifiable.json` | `StopUnverifiable` を外した反例 | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-no-stop-unverifiable-foreign.json` | 同上（再投入の整合性で判定） | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-no-check-gen.json` | `CheckGen` を外した反例 | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-no-check-return-gen.json` | `CheckReturnGen` を外した反例 | 再生 | 再生 | 再生 | 再生（#220、保留中） |
+| `sdk-identity-no-check-return-gen-same-input.json` | 同上（開始時の入力だけ） | 再生 | 再生 | 再生 | 再生（#220、保留中） |
 
 #### 故障の一覧と、検出するテスト
 
-#216 のレビューで見つかった故障です。どれも、修正を戻すと表のテストが落ちることを確かめています。
+#216 のレビューで見つかった故障（F1〜F8）と、#225 の CI で見つかった故障（F9）です。どれも、修正を戻すと表のテストが落ちることを確かめています。TypeScript のテストは `sdk/ts/src/identity.test.ts`、Python は `sdk/python/tests/test_identity.py`、Rust は `sdk/rust/tests/identity.rs` にあります。
 
 | | 故障 | 確かめること | Go | TypeScript | Python | Rust |
 |---|---|---|---|---|---|---|
-| F1 | 照合した世代と別の実行の結果を返す | 完了した実行に同じ入力で再投入して合流した直後、実行が消され、別のプロセスが同じ ID・別の入力で実行を完了する。最初の再投入は、別の実行の結果を返してはならない（Wait・Suspend） | kairotest `ResultIsOfTheRunChecked`、`TestCallWaitedForIsTheCallChecked`、軌跡 `no-check-return-gen`（2 本） | 未 | 未 | 未 |
-| F2 | 拒否した再投入が旧形式の親子を変える | 世代のない親と子で、Parent を付けた違う入力の再投入を拒む。親にも子にも何も書かない（世代の採用を含む） | `TestRefusedAttachedChildChangesNoGeneration`、storetest `TestSQLiteRefusalsOfAnOldChildChangeNothing` | 未 | 未 | 未 |
-| F3 | 照合の前に復旧を許可する | **期待：** 照合の直前で止めた時点で、呼び出しの復旧は許されない（`mayAdvance` 相当が false。ほかの駆動の照合がすでにコミットしていれば true でよい）。照合を拒んだトランザクションの中（コミットや巻き戻しの前）でも、到達の印は立たない。拒んだ後も false のまま。照合に成功したか作った呼び出しは、手順が動いている間 true | `TestReachIsPublishedOnceChecked` | 未 | 未 | 未 |
-| F4 | 読み取り専用の評価が違う入力の結果を使う | 記録 9007199254740992 に 9007199254740993 で到達しても、記録の結果を使わずに照合で止まる | `TestReplayChecksTheRecords` | 未 | 未 | 未 |
-| F5 | 同じ入力を何度も JSON にする | 呼ぶたびに値が変わる JSON 化でも、呼び出しの ID・保存した入力・ダイジェスト・ハンドラーの値が、1 回目の JSON テキストに揃う | `TestInputIsMadeJSONOnce` | 未 | 未 | 未 |
-| F6 | 未確定のトランザクションで到達を公開する | **期待：** 作成のトランザクションが確定する前（別の処理が同じ ID の行を先に作り、作成側が巻き戻る前）に、`mayAdvance` 相当は false。作成側は、その後の照合で不一致になる。到達の印は、コミットが成功した後、手順を実行に移す前に立つ | `TestReachIsPublishedAfterCommit` | 未 | 未 | 未 |
-| F7 | 違う親での拒否が旧形式の子を変える | 世代のない子 c が親 p に属するとき、同じ依頼で Parent(q) を付けた再投入、および親が終わった場合を拒み、子に世代を与えない | `TestRefusalsOfAnOldChildChangeNothing`、storetest `TestSQLiteRefusalsOfAnOldChildChangeNothing` | 未 | 未 | 未 |
-| F8 | 読み取り専用の評価が違う世代の記録を組み合わせる | 根を読んだ後に実行が消され、同じ ID・同じ入力で作り直されても、作り直した側の結果を使わない | `TestReplayIsOfTheRunItRead` | 未 | 未 | 未 |
+| F1 | 照合した世代と別の実行の結果を返す | 完了した実行に同じ入力で再投入して合流した直後、実行が消され、別のプロセスが同じ ID・別の入力で実行を完了する。最初の再投入は、別の実行の結果を返してはならない（Wait・Suspend） | kairotest `ResultIsOfTheRunChecked`、`TestCallWaitedForIsTheCallChecked`、軌跡 `no-check-return-gen`（2 本） | the result is of the run checked（wait・suspend）、result is never of another run | `test_result_is_of_the_run_checked`、`test_result_is_never_of_another_run` | `result_is_of_the_run_checked`（#220、保留中） |
+| F2 | 拒否した再投入が旧形式の親子を変える | 世代のない親と子で、Parent を付けた違う入力の再投入を拒む。親にも子にも何も書かない（世代の採用を含む） | `TestRefusedAttachedChildChangesNoGeneration`、storetest `TestSQLiteRefusalsOfAnOldChildChangeNothing` | a refusal of an old child changes nothing | `test_refused_attached_child_changes_no_generation` | `refusals_of_an_old_child_change_nothing`（別の入力）（#220、保留中） |
+| F3 | 照合の前に復旧を許可する | **期待：** 照合の直前で止めた時点で、呼び出しの復旧は許されない（`mayAdvance` 相当が false。ほかの駆動の照合がすでにコミットしていれば true でよい）。照合を拒んだトランザクションの中（コミットや巻き戻しの前）でも、到達の印は立たない。拒んだ後も false のまま。照合に成功したか作った呼び出しは、手順が動いている間 true | `TestReachIsPublishedOnceChecked` | a reach is published once checked | `test_reach_is_published_once_checked` | `reach_is_published_once_checked`（#220、保留中） |
+| F4 | 読み取り専用の評価が違う入力の結果を使う | 記録 9007199254740992 に 9007199254740993 で到達しても、記録の結果を使わずに照合で止まる | `TestReplayChecksTheRecords` | Replay checks the records it reaches | `test_replay_checks_the_records` | `replay_checks_the_records`（#220、保留中） |
+| F5 | 同じ入力を何度も JSON にする | 呼ぶたびに値が変わる JSON 化でも、呼び出しの ID・保存した入力・ダイジェスト・ハンドラーの値が、1 回目の JSON テキストに揃う | `TestInputIsMadeJSONOnce` | an input is made JSON once | `test_input_is_made_json_once` | `input_is_made_json_once`（#220、保留中） |
+| F6 | 未確定のトランザクションで到達を公開する | **期待：** 作成のトランザクションが確定する前（別の処理が同じ ID の行を先に作り、作成側が巻き戻る前）に、`mayAdvance` 相当は false。作成側は、その後の照合で不一致になる。到達の印は、コミットが成功した後、手順を実行に移す前に立つ | `TestReachIsPublishedAfterCommit` | a reach is published after the commit | `test_reach_is_published_after_commit` | `reach_is_published_after_commit`（#220、保留中） |
+| F7 | 違う親での拒否が旧形式の子を変える | 世代のない子 c が親 p に属するとき、同じ依頼で Parent(q) を付けた再投入、および親が終わった場合を拒み、子に世代を与えない | `TestRefusalsOfAnOldChildChangeNothing`、storetest `TestSQLiteRefusalsOfAnOldChildChangeNothing` | a refusal of an old child（another parent・its parent finished） | `test_refusals_of_an_old_child_change_nothing` | `refusals_of_an_old_child_change_nothing`（別の親・親が終わった）（#220、保留中） |
+| F8 | 読み取り専用の評価が違う世代の記録を組み合わせる | 根を読んだ後に実行が消され、同じ ID・同じ入力で作り直されても、作り直した側の結果を使わない | `TestReplayIsOfTheRunItRead` | Replay is of the run it read | `test_replay_is_of_the_run_it_read` | `replay_is_of_the_run_it_read`（#220、保留中） |
+| F9 | 読み取り専用の評価の診断が、並列の読み出しの答えの順で欠ける | 並列に呼んだ 2 つの呼び出しのうち、記録のある方の読み出しを、評価が記録のない方で止まるまで止めておく。結果には両方の呼び出しが載る（ID か入力ごとに比べ、ソートしない） | `TestReplayGivesTheCallsOfABranchAnsweredLate`、`TestReplayGivesTheCallsOfABranchThatStartedLate`・`TestReplayGivesTheCallsOfEveryBranchOfAWideParallel`（`Parallel` の枝が遅れて始まる場合） | Replay gives the calls reached in parallel（評価の後も続く枝が、作用を起こさず、何も書かないことを含む） | `test_replay_gives_the_calls_reached_in_parallel` | 未（#220、保留中） |
+
+### kairod に接続した形の、止まった駆動の返し方（ADR 0101 の追記）
+
+止まった駆動（ADR 0084 の逸脱、ADR 0099 の照合の拒否、ADR 0101 の知らない版、呼び出しの結果の消失）は、kairod に `retry=false` で返し、次の出来事まで取得の対象にしません。保存先の一時的な誤りと、利用者が明示した再試行は、`retry=true` のままです。
+
+- **確かめること：** 実際の kairod に接続して、時間でなく回数で確かめます。
+  - 止まった実行だけでも `tick` が終わる。その `tick` の中で、その実行の取得は 1 回、`run.stuck` も 1 回である。
+  - 同じ `tick` で、ほかの実行は完了する。
+  - 止まった実行は失敗にならず、作用は再実行されない。
+  - 明示した再試行は、再び取得されて完了する。
+  - 出来事（同じ ID の `Run` など）が来ると、取得は 1 回だけ増える。取り消すと、cancelled で終わる。
+- **空回りしたときの落ち方：** 同じ実行の取得が 10 回を超えたら、理由を付けて落とします。修正を戻すと、この形で落ちることを確かめています。
+- **照合の拒否：** kairod は依頼を照合しないので、kairod に接続した形では起きません。分類は、Go の単体テストで確かめます。
+- **待機モード：** 常駐の取得ループを持つのは Go だけです。TypeScript と Python は、ID を指定した駆動だけを確かめます。
+
+| | Go | TypeScript | Python | Rust |
+|---|---|---|---|---|
+| テスト | `TestKairodStuckRunsDoNotSpinTick`、`TestKairodStuckRunsDoNotSpinWaitMode`、`TestStuckDriveIsNotRetried` | `sdk/ts/src/kairod-spin.test.ts` | `tests/test_workflow.py` の `test_stopped_drives_are_not_claimed_again_in_the_tick_over_kairod`、`test_explicit_workflow_retry_is_claimed_again_over_kairod`、`test_stopped_drive_is_not_ready_again_in_wait_mode_over_kairod` | 対象外（kairod に接続する形を持たない） |
 
 ## 呼び出しの ID の規則の判定（ADR 0100・0101）
 
