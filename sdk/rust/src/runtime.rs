@@ -279,7 +279,7 @@ impl Inner {
     {
         self.busy.add();
         let inner = self.clone();
-        tokio::spawn(async move {
+        self.active.spawn(async move {
             let _g = BusyGuard(&inner.busy);
             f.await;
         });
@@ -942,7 +942,7 @@ impl Inner {
                 st.renew_stop = Some(stop.clone());
                 let every = Duration::from_millis((self.lease_ms / 3).max(10) as u64);
                 let inner = self.clone();
-                tokio::spawn(async move {
+                self.active.spawn(async move {
                     let mut t =
                         tokio::time::interval_at(tokio::time::Instant::now() + every, every);
                     loop {
@@ -1419,7 +1419,7 @@ impl Inner {
                 if let Some(old) = st.timers.remove(&key) {
                     old.abort();
                 }
-                let h = tokio::spawn(async move {
+                let h = self.active.spawn(async move {
                     tokio::time::sleep(delay).await;
                     let closed = {
                         let mut st = inner.rt();

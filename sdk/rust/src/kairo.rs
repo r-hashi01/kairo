@@ -5,14 +5,14 @@
 //! one database.
 
 use crate::canonical::call_id;
-use crate::context::Context;
+use crate::context::{Context, Values};
 use crate::core::Event;
 use crate::corethread::{CoreThread, Source};
 use crate::error::{Error, Internal, StepError, WorkflowError};
 use crate::random::{RandomFn, RandomSource, GENERATED_ID_ATTEMPTS};
 use crate::runtime::{info, or_any, raw, RtState, RunInfo, RunSpec, StepResult, Task, ANY_RUN};
 use crate::store::{LeaseRow, RetryStore, Store};
-use crate::sync::{Busy, BusyGuard, CancelToken};
+use crate::sync::{Active, Busy, BusyGuard, CancelToken};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -281,6 +281,8 @@ pub(crate) struct Inner {
     pub(crate) manual_timers: bool,
     rt: Mutex<RtState>,
     pub(crate) busy: Busy,
+    /// The runtime's work in progress (the models' replays wait on it).
+    pub(crate) active: Active,
     pub(crate) last_sweep: AtomicI64,
     /// A run that settles leases its parent workflow to this process, to be
     /// driven on (suspend mode).
@@ -568,6 +570,7 @@ impl Kairo {
             manual_timers: opts.manual_timers,
             rt: Mutex::new(RtState::default()),
             busy: Busy::default(),
+            active: Active::default(),
             last_sweep: AtomicI64::new(0),
             lease_parents: AtomicBool::new(false),
             settle_hook: AtomicBool::new(false),
@@ -714,7 +717,7 @@ impl Kairo {
         // not one for each run.
         inner.bg_tasks.add();
         let me = inner.clone();
-        tokio::spawn(async move {
+        inner.active.spawn(async move {
             let _g = BusyGuard(&me.bg_tasks);
             let every = Duration::from_millis(me.lease_ms.max(1) as u64);
             let mut t = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
@@ -1339,6 +1342,7 @@ impl Inner {
                 None,
                 gen.clone(),
                 String::new(),
+                Default::default(),
             )
             .await;
         if let Err(err) = &res {
@@ -1406,7 +1410,7 @@ impl Inner {
             self.bg_tasks.add();
         }
         let me = self.clone();
-        tokio::spawn(async move {
+        self.active.spawn(async move {
             let _g = BusyGuard(&me.bg_tasks);
             let r = me
                 .drive(&me.bg, &id, gen, &name, &input, &parent, token)
@@ -1490,6 +1494,7 @@ impl Inner {
         parent_cancelled: Option<CancelledFn>,
         gen: String,
         parent_gen: String,
+        values: Values,
     ) -> BoxFuture<'static, Result<String, Error>> {
         let me = self.clone();
         Box::pin(async move {
@@ -1502,6 +1507,7 @@ impl Inner {
                 parent_cancelled,
                 gen,
                 parent_gen,
+                values,
             )
             .await
         })
@@ -1518,6 +1524,7 @@ impl Inner {
         parent_cancelled: Option<CancelledFn>,
         gen: String,
         parent_gen: String,
+        values: Values,
     ) -> Result<String, Error> {
         let current = self
             .current_version(&name)
@@ -1635,7 +1642,7 @@ impl Inner {
                 cctx.clone(),
                 self_cancelled.clone(),
             );
-            tokio::spawn(async move {
+            self.active.spawn(async move {
                 if let Ok(r) = me.wait(&id, &c).await {
                     if r.status == "cancelled" {
                         sc.store(true, Ordering::SeqCst);
@@ -1651,6 +1658,7 @@ impl Inner {
             cctx.clone(),
             cancelled.clone(),
             None,
+            values,
         );
         let div = ctx.divergence();
         let value = match crate::sync::CatchUnwind(Box::pin(f(ctx, input))).await {
@@ -2043,7 +2051,7 @@ impl Inner {
             self.bg_tasks.add();
         }
         let me = self.clone();
-        tokio::spawn(async move {
+        self.active.spawn(async move {
             let _g = BusyGuard(&me.bg_tasks);
             let _unwake = {
                 let (me, id) = (me.clone(), id.clone());
@@ -2104,7 +2112,7 @@ impl Inner {
         }
         self.redrives.add();
         let me = self.clone();
-        tokio::spawn(async move {
+        self.active.spawn(async move {
             let _done = {
                 let (me, id) = (me.clone(), id.clone());
                 Unmark(move || {

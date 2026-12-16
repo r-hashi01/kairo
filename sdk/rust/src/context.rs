@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::value::RawValue;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,10 +42,15 @@ pub(crate) struct Ctx {
     /// Names a branch of parallel: its calls' ids carry it, so that branches
     /// running at once number their calls without racing.
     pub(crate) lane: String,
-    seen: Mutex<HashMap<String, usize>>,
+    /// Shared by the Contexts made with with_value from this one: they number
+    /// the same workflow's calls.
+    seen: Arc<Mutex<HashMap<String, usize>>>,
     /// The parallel calls made with this context: each call's branches have
     /// lanes of their own.
-    parallels: AtomicUsize,
+    parallels: Arc<AtomicUsize>,
+    /// Values of the drive (Go's context values): kept in this process only,
+    /// never recorded; a child workflow this Context calls starts with them.
+    values: Values,
     /// The workflow's own Context (None: this one): waits are numbered across
     /// the workflow, not by lane, so that Signal finds them.
     root: Option<Context>,
@@ -56,6 +61,9 @@ pub(crate) struct Ctx {
     div: Option<Arc<Divergence>>,
     token: CancelToken,
 }
+
+/// Values a Context carries (Context::with_value).
+pub(crate) type Values = Arc<BTreeMap<String, String>>;
 
 /// A branch of `parallel`: a function of its own Context.
 pub type Branch<'a> = Box<dyn FnOnce(Context) -> BoxFuture<'a, Result<(), Error>> + Send + 'a>;
@@ -85,6 +93,7 @@ impl Context {
         token: CancelToken,
         cancelled: CancelledFn,
         replay: Option<Arc<ReplayDrive>>,
+        values: Values,
     ) -> Context {
         let div = replay.is_none().then(|| Arc::new(Divergence::new()));
         Context(Arc::new(Ctx {
@@ -93,13 +102,44 @@ impl Context {
             gen,
             replay,
             lane: String::new(),
-            seen: Mutex::default(),
-            parallels: AtomicUsize::new(0),
+            seen: Arc::default(),
+            parallels: Arc::default(),
+            values,
             root: None,
             cancelled,
             div,
             token,
         }))
+    }
+
+    /// This Context with value `v` for `key`, as Go's context.WithValue: the
+    /// calls made with it are the workflow's, numbered as with this one, and
+    /// a child workflow it calls starts with its values. Values stay in this
+    /// process: they are not recorded, and a replay elsewhere does not have
+    /// them.
+    pub fn with_value(&self, key: &str, v: &str) -> Context {
+        let c = &self.0;
+        let mut values = (*c.values).clone();
+        values.insert(key.to_string(), v.to_string());
+        Context(Arc::new(Ctx {
+            k: c.k.clone(),
+            id: c.id.clone(),
+            gen: c.gen.clone(),
+            replay: c.replay.clone(),
+            lane: c.lane.clone(),
+            seen: c.seen.clone(),
+            parallels: c.parallels.clone(),
+            values: Arc::new(values),
+            root: c.root.clone(),
+            cancelled: c.cancelled.clone(),
+            div: c.div.clone(),
+            token: c.token.clone(),
+        }))
+    }
+
+    /// The value for `key` (with_value), if any.
+    pub fn value(&self, key: &str) -> Option<&str> {
+        self.0.values.get(key).map(String::as_str)
     }
 
     pub(crate) fn divergence(&self) -> Option<Arc<Divergence>> {
@@ -267,6 +307,7 @@ impl Context {
                     Some(c.cancelled.clone()),
                     String::new(),
                     c.gen.clone(),
+                    c.values.clone(),
                 )
                 .await?,
             )
@@ -298,8 +339,9 @@ impl Context {
                 gen: c.gen.clone(),
                 replay: c.replay.clone(),
                 lane,
-                seen: Mutex::default(),
-                parallels: AtomicUsize::new(0),
+                seen: Arc::default(),
+                parallels: Arc::default(),
+                values: c.values.clone(),
                 root: Some(root.clone()),
                 cancelled: c.cancelled.clone(),
                 div: c.div.clone(),

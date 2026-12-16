@@ -199,6 +199,30 @@ go test -race -tags qualification ./sdk/go -run '^TestSDKGenerationQualification
 - シード 1000 列も、TypeScript（4354 手）と Python（4455 手）の両方で、SQLite で通りました。
 - 行を消す故障では、Go と違い、シード 30 列は落ちませんでした。シードの乱数が言語ごとに違うためです。この故障は、old204 の軌跡が検出します。
 
+### Rust での再生（ADR 0098 の決定項 7 の 4）
+
+Rust の SDK（`sdk/rust/tests/models.rs`）は、世代と復旧の 2 つのモデルを再生します。軌跡は 7 本（世代 4、復旧 3）で、両方のモデルの固定シードも流します。
+
+- **流す条件：** `KAIRO_QUALIFICATION=1` のときだけ流れます。
+- **世界：** 世代のモデルは Go の `TestSDKGenerationQualificationModel` と、復旧のモデルは `TestSDKRecoveryQualificationModel` と同じです。
+- **待ち方：** 1 本の軌跡、1 列のシードごとに、時刻を止めた tokio の runtime を作ります。Go の synctest の bubble に当たるものです。
+- **Go との違い：**
+  - held のバックオフと elapse は、1 分と 2 分です（Go は 1ms と 10ms）。待ち方が時計を 1ms 進めるためです。
+  - 外に出ている試行の番号は、記録したイベントをコアに当て直して求めます。`kairo.wasm` に状態を読む関数がないためです。
+
+旧い規則を 1 つずつ戻すと、Go と同じ軌跡が同じ手で落ちます。
+
+| 戻したもの | 落ちる軌跡 |
+|---|---|
+| 世代の比較を外す | old204 が 4 手目 `late-outcome` で失敗。世代のシードも失敗 |
+| 到達の印を子の ID だけで持つ | oldreach が 5 手目 `sweep` で失敗 |
+| 駆動の作成で既存の世代を渡さない | oldmake が 4 手目 `resume-drive` で失敗。世代のシードも失敗 |
+| 故障の注入：遅れた結果が今の実行の行を消す | old204 が 4 手目 `late-outcome` で、行が消えたとして失敗。世代のシードも失敗 |
+| #192 の旧規則（どの結果でも借用を終わらせる） | old192 が 11 手目 `sweep-apply` で `LeaseOfAttemptOut` |
+| #193 の旧規則（待ちモードで直接の親を単独で再駆動） | old193 が 4 手目 `sweep-apply` で `ResumeOnlyFromRoot`。old192・正の軌跡・復旧のシードも失敗 |
+
+- **シード 1000 列：** 世代のモデルが 4491 手、復旧のモデルが 5501 手で通りました。
+- **復旧のモデル：** 独立した実装（Rust）で、#192 と #193 の反例をはじめて再生しました。Go と同じ結果になりました。
 
 ## 実行の同一性のドメインモデル（ADR 0097・0099）
 
@@ -457,7 +481,8 @@ KAIRO_SDK_PG_DSN=... KAIRO_SDK_PG_MODULE=... KAIRO_PYTHON=... scripts/qualificat
   - Go は、復旧・世代・実行の同一性の 3 つのモデルを受け持ちます。
   - TypeScript は、世代と実行の同一性のモデルを受け持ちます。実行の同一性の再生は SQLite だけで、`KAIRO_SDK_PG_DSN` を付けても PostgreSQL での再生は求めません（`models_ts_pg`）。
   - Python は、世代と実行の同一性の 2 つのモデルを受け持ちます。
-- **SDK の足し方：** `run_<sdk>` の関数と、受け持つモデルの一覧を 1 つずつ足すだけです（ADR 0098 の Rust の SDK も、この形で足します）。
+  - Rust は、復旧と世代の 2 つのモデルを受け持ちます。実行の同一性のモデルは、まだ再生しません（TLC の検査だけ）。
+- **SDK の足し方：** `run_<sdk>` の関数と、受け持つモデルの一覧を 1 つずつ足すだけです。Rust の SDK（ADR 0098）は、この形で足しました（`run_rust`。復旧と世代の 2 つのモデルを受け持ちます）。
 - **軌跡の置き場所：** 軌跡は言語に依らないので、`sdk/testdata/models/` に置きます。呼び出しの ID の正解（`sdk/testdata/callids.jsonl`）と同じ扱いです。
 
 ## 入力の照合用ダイジェストを 4 つの SDK でそろえる（`sdk-digests.sh`、ADR 0099）
