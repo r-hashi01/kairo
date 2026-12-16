@@ -62,9 +62,9 @@
 | [0055](0055-jev-typed-decisions.md) | 型付きの判断（TypeSafe Jev）を、別モジュールのアクションとして、kairod と埋め込みの両方から使えるようにする | 承認 |
 | [0056](0056-time-budgets-are-measured-not-tested.md) | 時間の予算は、テストでも CI でも判定しない: 決まったマシンで測り、変更の前後で比べる | 承認 |
 | [0057](0057-distribution-and-releases.md) | 配布の形: SDK は kairo-sdk として npm と PyPI に、kairo.wasm を同梱し、タグからの 1 本のリリースで出す | 承認 |
-| [0058](0058-go-sdk.md) | Go の SDK を用意する: コアを WASM なしで埋め込み、TypeScript・Python と同じ表と同じ取り決めで動かす | 承認 |
+| [0058](0058-go-sdk.md) | Go の SDK を用意する: コアを WASM なしで埋め込み、TypeScript・Python と同じ表と同じ取り決めで動かす | 承認。追記の一部は 0102 により置き換え |
 | [0059](0059-embedded-runtime-gaps.md) | 埋め込みのランタイムの不足を埋める: 動かす側の借用で再開し、先に来たシグナルを受け、上限・待ちの期限・一覧・投げっぱなしの開始を足す | 承認（一部を 0078 で置き換え） |
-| [0060](0060-code-changes-under-running-workflows.md) | 実行中のワークフローの下でコードと設定が変わるとき: ワークフローは版で固定し、呼び出しは今の設定で続ける（作用は弱めない） | 承認 |
+| [0060](0060-code-changes-under-running-workflows.md) | 実行中のワークフローの下でコードと設定が変わるとき: ワークフローは版で固定し、呼び出しは今の設定で続ける（作用は弱めない） | 承認。一部は 0102 により置き換え |
 | [0061](0061-first-recorded-workflow-settlement-wins.md) | コードで書くワークフローの完了と取り消しは、先に記録された結果だけを返す | 承認 |
 | [0062](0062-children-run-only-when-replay-reaches-them.md) | 子の実行は親のリプレイが到達したときだけ再開し、親が終わる前に未完了の子孫を取り消す | 承認 |
 | [0063](0063-retry-workflow-after-transient-store-errors.md) | 一時的な保存先エラーではワークフローを失敗にせず、駆動を譲ってリプレイする | 承認 |
@@ -103,9 +103,9 @@
 | [0096](0096-record-unknown-run-data-while-its-evidence-is-readable.md) | 所属が分からないデータは、保全の根拠を読めるうちに目録へ記録し、一件ずつ中身と参照を確かめてから消す | 承認（2026-12-09） |
 | [0097](0097-sdk-late-work-applies-only-to-its-run-generation.md) | 埋め込み SDK では、同じ実行 ID を使い直しても、旧実行から遅れて届いた処理は新しい実行の状態と借用を変えない | 承認（2026-12-14） |
 | [0098](0098-rust-sdk.md) | Rust の SDK を、既存の 3 つの SDK と同じドメインの契約で足し、同じ kairo.wasm のコアと同じ検証で受け入れる | 承認（2026-12-14） |
-| [0099](0099-a-run-keeps-the-definition-and-input-it-started-with.md) | コードで書くワークフローの実行は、開始時に確定した定義と入力で動かし続け、同じ RunID の再投入や同じ呼び出しへの到達は、残した入力のダイジェストと照合する | 承認（2026-12-15）。決定項 3 の一部は 0101 により置き換え |
+| [0099](0099-a-run-keeps-the-definition-and-input-it-started-with.md) | コードで書くワークフローの実行は、開始時に確定した定義と入力で動かし続け、同じ RunID の再投入や同じ呼び出しへの到達は、残した入力のダイジェストと照合する | 承認（2026-12-15）。決定項 3 の一部は 0101 により、決定項 2・6 の一部は 0102 により置き換え |
 | [0100](0100-a-run-keeps-the-call-id-rule-it-started-with.md) | 呼び出しの ID は入力を 1 回 JSON にしたテキストから求め、実行は開始時の呼び出しの ID の規則で最後まで動く | 0101 により置き換え |
 | [0101](0101-call-id-rule-is-recorded-and-unversioned-runs-keep-their-sdks-rule.md) | 呼び出しの ID の規則は版として記録し、版のない実行は駆動する SDK のこれまでの規則で続ける | 承認（2026-12-15） |
-| [0102](0102-kairod-derives-the-input-digest-when-a-run-finishes.md) | kairod は、コードで書くワークフローの実行の照合用ダイジェストを、実行が終わるときに開始時の入力から求め、終了マーカーにだけ残す | 提案 |
+| [0102](0102-kairod-derives-the-input-digest-when-a-run-finishes.md) | kairod は、コードで書くワークフローの実行の照合用ダイジェストを、実行が終わるときに開始時の入力から求め、終了マーカーにだけ残す | 承認（2026-12-17） |
 
 0001〜0015 は v0 の実装時に下した判断を後からまとめて起票したもので、2026-10-01 に承認されました。
