@@ -300,6 +300,10 @@ func Parallel(ctx *Context, fns ...func(ctx *Context) error) error {
 	if root == nil {
 		root = ctx
 	}
+	// Whether the Replay had stopped when Parallel began, decided once: a
+	// branch started earlier in this loop may stop it before a later one is
+	// made, and every branch began before it stopped.
+	replayPass := ctx.replay != nil && !ctx.replay.stopped()
 	for i, fn := range fns {
 		lane := "p" + strconv.Itoa(i)
 		if k > 0 {
@@ -309,7 +313,7 @@ func Parallel(ctx *Context, fns ...func(ctx *Context) error) error {
 			lane = ctx.lane + "." + lane
 		}
 		branch := &Context{Context: ctx.Context, k: ctx.k, id: ctx.id, gen: ctx.gen, replay: ctx.replay, lane: lane, seen: map[string]int{}, cancelled: ctx.cancelled, root: root, div: ctx.div}
-		if ctx.replay != nil && !ctx.replay.stopped() {
+		if replayPass {
 			branch.replayPass.Store(true)
 		}
 		wg.Add(1)

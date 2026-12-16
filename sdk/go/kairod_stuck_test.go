@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -169,6 +170,32 @@ type stuckEnv struct {
 	mu      sync.Mutex
 	stuck   map[string]int // run.stuck observed, per run
 	settled map[string]bool
+	logs    lockedBuffer // what the process logged
+}
+
+// lockedBuffer is a log destination written from several goroutines.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+// retried: the lines that say the drive of run id is retried.
+func (l *lockedBuffer) retried(id string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, line := range strings.Split(l.b.String(), "\n") {
+		if strings.Contains(line, "retrying") && strings.Contains(line, "workflow="+id+" ") {
+			out = append(out, line)
+		}
+	}
+	return out
 }
 
 // setup runs before the process starts (in wait mode, claims at once).
@@ -176,7 +203,8 @@ func newStuckEnv(t *testing.T, url, sock string, mode kairo.Mode, setup ...func(
 	t.Helper()
 	e := &stuckEnv{proxy: newDriveProxy(t, url), url: url, stuck: map[string]int{}}
 	k, err := kairo.Connect(context.Background(), e.proxy.URL, sock, kairo.Options{
-		Mode: mode,
+		Mode:   mode,
+		Logger: slog.New(slog.NewTextHandler(&e.logs, nil)),
 		Observe: func(o kairo.Observation) {
 			if o.Kind == kairo.ObsRunStuck {
 				e.mu.Lock()
@@ -398,6 +426,10 @@ func TestKairodStuckRunsDoNotSpinTick(t *testing.T) {
 		e.tick(t, ctx)
 		if got := e.proxy.claimed(id) - n; got != 1 {
 			t.Errorf("%s: claimed %d times for the event and a Tick, want 1", kind, got)
+		}
+		// A stuck drive is reported (run.stuck), not logged as a retry.
+		if lines := e.logs.retried(id); len(lines) > 0 {
+			t.Errorf("%s: logged as retried: %q", kind, lines)
 		}
 	}
 	e.proxy.noSpin(t)

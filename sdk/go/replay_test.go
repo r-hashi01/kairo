@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -220,4 +221,37 @@ func TestReplayGivesTheCallsOfABranchAnsweredLate(t *testing.T) {
 		hold.mu.Unlock()
 	})
 	requireBothCalls(t, res)
+}
+
+// Whether a Replay had stopped is decided once, as Parallel begins: a branch
+// made late in a wide Parallel, after an earlier one stopped the evaluation,
+// still reads its call. Here pay(1) has a record and the 63 others none.
+func TestReplayGivesTheCallsOfEveryBranchOfAWideParallel(t *testing.T) {
+	const n = 64
+	res := replayOfPair(t, NewMemStore(), func(ctx *Context) error {
+		fns := make([]func(*Context) error, n)
+		for i := range fns {
+			fns[i] = func(b *Context) error { _, err := Call[int](b, "pay", i); return err }
+		}
+		return Parallel(ctx, fns...)
+	}, func(*Kairo, string) {})
+	if res.Outcome != ReplayBoundary {
+		t.Fatalf("replay = %q", res.Outcome)
+	}
+	got := map[string]string{}
+	for _, c := range res.Calls {
+		got[string(c.Input)] = c.Status
+	}
+	if len(res.Calls) != n || len(got) != n {
+		t.Fatalf("%d calls (%d inputs) of %d branches: %+v", len(res.Calls), len(got), n, res.Calls)
+	}
+	for i := range n {
+		want := "missing"
+		if i == 1 {
+			want = "completed"
+		}
+		if s := got[strconv.Itoa(i)]; s != want {
+			t.Fatalf("pay(%d) = %q, want %q", i, s, want)
+		}
+	}
 }

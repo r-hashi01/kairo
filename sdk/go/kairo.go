@@ -1292,7 +1292,11 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			return nil, releaseErr
 		}
 		if retryWorkflow(err) {
-			k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err)
+			// A stuck drive was reported (run.stuck): it is not retried, and
+			// is not logged as if it were.
+			if !stuckDrive(err) {
+				k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err)
+			}
 			if k.mode == Suspend {
 				return nil, fmt.Errorf("%w: %v", ErrSuspended, err)
 			}
@@ -1347,7 +1351,9 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			if eerr := k.rt.store.HandOver(context.Background(), LeaseRow{Run: id, Attempt: token, Owner: "", Until: retryAt, Generation: gen}); eerr != nil {
 				k.rt.logger.Warn("kairo: handing over a workflow for retry", "workflow", id, "err", eerr)
 			}
-			k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err, "retry_at", time.UnixMilli(retryAt))
+			if !stuckDrive(err) {
+				k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err, "retry_at", time.UnixMilli(retryAt))
+			}
 			if k.mode == Suspend {
 				if refused(err) || errors.Is(err, ErrResultLost) {
 					// Stopped at a call or child made for another request
