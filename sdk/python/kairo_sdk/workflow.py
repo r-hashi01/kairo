@@ -2113,21 +2113,28 @@ class Kairo:
                 if remote is not None:
                     # Ready again at once after a transient error; after a
                     # stop for good, once something happens to the workflow.
-                    await remote.release(claim, not _stops_drive(e))
+                    retry = not _stops_drive(e)
+                    await remote.release(claim, retry)
                     claim = None
-                    self._logger.warning("kairo: workflow %s: retrying after a transient error: %s", id, e)
+                    # A drive that stopped for good was reported (run.stuck):
+                    # it is not retried, and is not logged as if it were.
+                    if retry:
+                        self._logger.warning("kairo: workflow %s: retrying after a transient error: %s", id, e)
                     stopped = _drive_stop_of(e)
                     if self.suspend:
                         if stopped is not None:
                             raise _suspended_for(stopped) from e
                         raise Suspended(f"workflow {id}: suspended after a transient error") from e
+                    if not retry:
+                        raise StoppedError(f"workflow {id}: stopped: {e}") from e
                     raise StoppedError(f"workflow {id}: stopped for a transient error") from e
                 retry_at = self._now() + rt.lease
                 try:
                     retry_at = await rt.retry_drive(id, token, gen)
                 except Exception as ee:
                     self._logger.warning("kairo: workflow %s: handing it over for retry: %s", id, ee)
-                self._logger.warning("kairo: workflow %s: retrying after a transient error at %s: %s", id, retry_at, e)
+                if not _stops_drive(e):
+                    self._logger.warning("kairo: workflow %s: retrying after a transient error at %s: %s", id, retry_at, e)
                 if self.suspend:
                     stopped = _drive_stop_of(e)
                     if stopped is not None:
