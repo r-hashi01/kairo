@@ -61,6 +61,33 @@ class CancelBeforeDone:
         await self.backend.finish(run_id, payload, **kw)
 
 
+class DriveClaims:
+    """Counts the drive claims kairod grants a process, by workflow. One
+    claimed more than limit times fails at once, with why: a drive released
+    to be claimed again at once would be claimed without end (it is stopped
+    by count, not by time)."""
+
+    def __init__(self, backend, limit: int = 10) -> None:
+        self.n: dict[str, int] = {}
+        claim = backend.claim
+
+        async def counted(*args, **kw):
+            c = await claim(*args, **kw)
+            if c is not None:
+                id = c["run"]["run_id"]
+                self.n[id] = self.n.get(id, 0) + 1
+                if self.n[id] > limit:
+                    await backend.release(c, False)
+                    raise AssertionError(f"workflow {id} claimed {self.n[id]} times: its drive spins (released to be claimed again at once)")
+            return c
+
+        backend.claim = counted
+
+    def since(self, before: dict[str, int], *ids: str) -> dict[str, int]:
+        """The claims of ids since before."""
+        return {id: self.n.get(id, 0) - before.get(id, 0) for id in ids}
+
+
 class CancelDuringLateReplay:
     """Holds descendant cancellation while a late replay registers."""
 
@@ -918,6 +945,280 @@ class WorkflowTest(unittest.TestCase):
                 self.fail("workflow did not finish after its timer")
             self.assertEqual(calls, 1)
             await k.close()
+
+        asyncio.run(main())
+
+    def test_stopped_drives_are_not_claimed_again_in_the_tick_over_kairod(self) -> None:
+        """Suspend mode over kairod: a drive that stops for good (a call's
+        lost result, a call-id rule version unknown here, ADR 0101; a replay
+        that left its record, ADR 0084) is released not to be claimed again
+        until something happens to the workflow. A tick with such workflows
+        returns, claims each once (run.stuck once each), and completes another
+        workflow; they stay running, and no call is made again. A submission
+        of the id with its drive makes one ready again, for one claim; cancel
+        cancels it. (kairod does not check requests: ADR 0099's refusals do
+        not come from it.)"""
+
+        async def main() -> None:
+            if await self.backend() is not None:
+                self.skipTest("kairod only")
+            from kairo_sdk.callrule import CALL_ID_RULE_KEY, CallIdRuleError
+            from kairo_sdk.observe import RUN_STUCK
+            from kairo_sdk.workflow import PLAN_CALL, PLAN_WORKFLOW, ResultLostError, _call_id, _workflow_input
+
+            stuck: dict[str, int] = {}
+
+            def observe(o) -> None:
+                if o.kind == RUN_STUCK:
+                    stuck[o.run_id] = stuck.get(o.run_id, 0) + 1
+
+            k = Kairo(self.url, worker=self.sock, mode="suspend", observe=observe)
+            made = {"pay": 0, "a": 0, "b": 0}
+            left = False  # the divergent workflow's replay leaves its record
+
+            @k.action("spin-pay")
+            def pay(x, ctx):
+                made["pay"] += 1
+                return "paid"
+
+            @k.action("spin-a")
+            def a(x, ctx):
+                made["a"] += 1
+                return "a"
+
+            @k.action("spin-b")
+            def b(x, ctx):
+                made["b"] += 1
+                return "b"
+
+            @k.action("spin-echo", effect="unprotected")
+            def echo(x, ctx):
+                return x
+
+            @k.workflow("spin-lost")
+            async def lost_wf(ctx, x):
+                await ctx.call("spin-pay", x)
+                return await ctx.wait_for("go")
+
+            @k.workflow("spin-rule")
+            async def rule_wf(ctx, x):
+                return await ctx.call("spin-echo", x)
+
+            @k.workflow("spin-div")
+            async def div_wf(ctx, x):
+                await ctx.call("spin-b" if left else "spin-a", x)
+                return await ctx.wait_for("go")
+
+            @k.workflow("spin-ok")
+            async def ok_wf(ctx, x):
+                return await ctx.call("spin-echo", x)
+
+            await k.start()
+            claims = DriveClaims(k.backend)
+            lost, rule, div, ok = "python-spin-lost", "python-spin-rule", "python-spin-div", "python-spin-ok"
+            gone: set[str] = set()
+            get, quiescent = k.backend.get, k.backend.wait_quiescent
+
+            async def get_lost(run_id, **kw):
+                r = await get(run_id, **kw)
+                return dict(r, trimmed=True, output=None) if run_id in gone else r
+
+            async def quiescent_lost(run_id):
+                r = await quiescent(run_id)
+                return dict(r, trimmed=True, output=None) if run_id in gone else r
+
+            k.backend.get, k.backend.wait_quiescent = get_lost, quiescent_lost
+
+            def start(name: str, id: str, x, drive: int = 0, **kw):
+                """Starts workflow id, or (drive) submits it again with its
+                drive: ready to be claimed by a tick."""
+                return k.backend.run(PLAN_WORKFLOW, dict(_workflow_input(name, k._current_version(name), x), **kw), run_id=id,
+                                     vars={"started_at": int(time.time() * 1000)}, workflow=name, drive=drive)
+
+            try:
+                # Their calls made and settled (which makes a workflow ready
+                # again, once): then the result of lost's is lost, and div's
+                # replay leaves its record.
+                for name, id in (("spin-lost", lost), ("spin-div", div)):
+                    with self.assertRaises(Suspended):
+                        await k.run(name, "x", id=id)
+                gone.add(_call_id(lost, PLAN_CALL + "spin-pay", "x", 0))
+                left = True
+                await start("spin-lost", lost, "x", drive=1)
+                await start("spin-div", div, "x", drive=1)
+                await start("spin-rule", rule, "z", **{CALL_ID_RULE_KEY: 2})
+                await start("spin-ok", ok, "y")
+                before = dict(claims.n)
+                await k.tick()
+                self.assertEqual(claims.since(before, lost, rule, div, ok), {lost: 1, rule: 1, div: 1, ok: 1})
+                self.assertEqual(stuck, {lost: 1, rule: 1, div: 1})
+                self.assertEqual(await k.result(ok), "y")
+                self.assertEqual(made, {"pay": 1, "a": 1, "b": 0})
+                for id in (lost, rule, div):
+                    self.assertEqual((await get(id))["status"], "running", id)
+
+                # Something happens to each: its id submitted with its drive
+                # (run): claimed once more, by the run or by the next tick.
+                before = dict(claims.n)
+                with self.assertRaises(ResultLostError):
+                    await k.run("spin-lost", "x", id=lost)
+                with self.assertRaises(CallIdRuleError):
+                    await k.run("spin-rule", "z", id=rule)  # refused before its drive; the tick claims it
+                with self.assertRaises(Suspended):
+                    await k.run("spin-div", "x", id=div)
+                await k.tick()
+                self.assertEqual(claims.since(before, lost, rule, div), {lost: 1, rule: 1, div: 1})
+                self.assertEqual(stuck, {lost: 2, rule: 2, div: 2})
+                before = dict(claims.n)
+                await k.tick()
+                self.assertEqual(claims.since(before, lost, rule, div), {lost: 0, rule: 0, div: 0})
+                self.assertEqual(made, {"pay": 1, "a": 1, "b": 0}, "a call was made again")
+
+                for id in (lost, rule, div):
+                    await k.cancel(id)
+                    self.assertEqual((await get(id))["status"], "cancelled", id)
+            finally:
+                await k.close()
+
+        asyncio.run(main())
+
+    def test_explicit_workflow_retry_is_claimed_again_over_kairod(self) -> None:
+        """Suspend mode over kairod: a workflow that raises WorkflowRetryError
+        is released to be claimed again at once (ADR 0063): driven by its
+        run, the next tick takes it up; claimed by a tick, the same tick
+        claims it again. It completes on its second drive."""
+
+        async def main() -> None:
+            if await self.backend() is not None:
+                self.skipTest("kairod only")
+            from kairo_sdk import WorkflowRetryError
+            from kairo_sdk.workflow import PLAN_WORKFLOW, _workflow_input
+
+            k = Kairo(self.url, worker=self.sock, mode="suspend")
+            drives: dict[str, int] = {}
+
+            @k.action("rspin-echo", effect="unprotected")
+            def echo(x, ctx):
+                return x
+
+            @k.workflow("rspin-retry")
+            async def retry(ctx, x):
+                drives[x] = drives.get(x, 0) + 1
+                if drives[x] == 1:
+                    raise WorkflowRetryError(f"{x}: not yet")
+                return await ctx.call("rspin-echo", x)
+
+            await k.start()
+            claims = DriveClaims(k.backend)
+            by_run, by_tick = "python-rspin-run", "python-rspin-tick"
+            try:
+                with self.assertRaises(Suspended):
+                    await k.run("rspin-retry", "run", id=by_run)
+                await k.tick()
+                self.assertEqual((drives.get("run"), claims.n.get(by_run)), (2, 2))
+                self.assertEqual(await k.result(by_run), "run")
+
+                await k.backend.run(PLAN_WORKFLOW, _workflow_input("rspin-retry", k._current_version("rspin-retry"), "tick"),
+                                    run_id=by_tick, vars={"started_at": int(time.time() * 1000)}, workflow="rspin-retry")
+                await k.tick()
+                self.assertEqual((drives.get("tick"), claims.n.get(by_tick)), (2, 2))
+                self.assertEqual(await k.result(by_tick), "tick")
+            finally:
+                await k.close()
+
+        asyncio.run(main())
+
+    def test_stopped_drive_is_not_ready_again_in_wait_mode_over_kairod(self) -> None:
+        """Wait mode over kairod: a drive that stops for good (a call's lost
+        result) is released not to be claimed again until something happens
+        to the workflow. After another workflow, run after it, completed, it
+        was claimed once (run.stuck once), and a claim of any ready workflow
+        of the process (as a resident claim loop, or another process's tick,
+        makes) does not take it. It stays running, the call is not made
+        again; a run of its id claims it once more; cancel cancels it."""
+
+        async def main() -> None:
+            if await self.backend() is not None:
+                self.skipTest("kairod only")
+            from kairo_sdk.observe import RUN_STUCK
+            from kairo_sdk.workflow import PLAN_CALL, ResultLostError, _call_id
+
+            stuck: dict[str, int] = {}
+            made = {"pay": 0}
+
+            def observe(o) -> None:
+                if o.kind == RUN_STUCK:
+                    stuck[o.run_id] = stuck.get(o.run_id, 0) + 1
+
+            def process(mode: str) -> Kairo:
+                k = Kairo(self.url, worker=self.sock, mode=mode, observe=observe)
+
+                @k.action("wspin-pay")
+                def pay(x, ctx):
+                    made["pay"] += 1
+                    return "paid"
+
+                @k.action("wspin-echo", effect="unprotected")
+                def echo(x, ctx):
+                    return x
+
+                @k.workflow("wspin-lost")
+                async def lost_wf(ctx, x):
+                    await ctx.call("wspin-pay", x)
+                    return await ctx.wait_for("go")
+
+                @k.workflow("wspin-ok")
+                async def ok_wf(ctx, x):
+                    return await ctx.call("wspin-echo", x)
+
+                return k
+
+            lost, ok = "python-wspin-lost", "python-wspin-ok"
+            # Its call made and settled by another process (which makes the
+            # workflow ready again, once), before its result is lost.
+            first = process("suspend")
+            await first.start()
+            try:
+                with self.assertRaises(Suspended):
+                    await first.run("wspin-lost", "x", id=lost)
+            finally:
+                await first.close()
+            k = process("wait")
+            await k.start()
+            claims = DriveClaims(k.backend)
+            gone = {_call_id(lost, PLAN_CALL + "wspin-pay", "x", 0)}
+            wait = k.backend.wait
+
+            async def wait_lost(run_id):
+                r = await wait(run_id)
+                return dict(r, trimmed=True, output=None) if run_id in gone else r
+
+            k.backend.wait = wait_lost
+            try:
+                with self.assertRaises(StoppedError) as e:
+                    await k.run("wspin-lost", "x", id=lost)
+                cause: BaseException | None = e.exception
+                while cause is not None and not isinstance(cause, ResultLostError):
+                    cause = cause.__cause__
+                self.assertIsNotNone(cause, repr(e.exception))
+                self.assertEqual(await k.run("wspin-ok", "y", id=ok), "y")
+                self.assertEqual((claims.n.get(lost), claims.n.get(ok)), (1, 1))
+                self.assertEqual(stuck, {lost: 1})
+                probe = await k.backend.claim(k._supported_workflows())
+                if probe is not None:
+                    await k.backend.release(probe)
+                self.assertIsNone(probe and probe["run"]["run_id"], "the stopped workflow is ready to be claimed again at once")
+                self.assertEqual((await k.backend.get(lost))["status"], "running")
+                self.assertEqual(made, {"pay": 1})
+
+                with self.assertRaises(StoppedError):
+                    await k.run("wspin-lost", "x", id=lost)
+                self.assertEqual((claims.n.get(lost), stuck), (2, {lost: 2}))
+                self.assertEqual(made, {"pay": 1}, "the call was made again")
+                await k.cancel(lost)
+                self.assertEqual((await k.backend.get(lost))["status"], "cancelled")
+            finally:
+                await k.close()
 
         asyncio.run(main())
 

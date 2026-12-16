@@ -304,7 +304,11 @@ class CallIdRuleCases:
             if how == "replay":
                 r = await k.replay(id)
                 tc.assertEqual(r.outcome, "boundary", r)
-                tc.assertEqual([(c.run_id, c.status, c.output) for c in r.calls], [(first, "completed", "first"), (second, "missing", None)])
+                # The two calls are read in parallel: by id, whichever was
+                # answered first.
+                tc.assertEqual({c.run_id: (c.status, c.output) for c in r.calls}, {first: ("completed", "first"), second: ("missing", None)})
+                tc.assertEqual(len(r.calls), 2, r.calls)
+                tc.assertEqual(r.boundary.run_id if r.boundary else None, second)
                 tc.assertEqual(made.m, {})
                 return
             if how == "run":
@@ -438,7 +442,10 @@ class CallIdRuleCases:
         version 1 stops the parent's drive (an error both a Suspended and the
         child's CallIdRuleError); the parent is not failed, the child is not
         driven, and nothing but the drive lease changes. A child without a
-        version under a parent of version 1 is driven."""
+        version under a parent of version 1 is driven: its call made once.
+        (What is counted is the call's effect, not the child's function: a
+        function may be evaluated by more than one drive, and gives its
+        effects once.)"""
         for child_version in (2, None):
             with self.subTest(child=child_version):  # type: ignore[attr-defined]
                 self.run_async(lambda: self._child(child_version))
@@ -508,7 +515,12 @@ class CallIdRuleCases:
         clock = Clock()
         clock.now += 10 * 60_000  # the stopped process's drive lease expired long ago
         k = await self.process(name, now=clock)
-        ran = Counts()
+        ran, made = Counts(), Counts()
+
+        @k.action("mark")
+        def mark(x: Any, ctx: Any) -> str:
+            made.add("mark")
+            return "done"
 
         @k.workflow("parent")
         async def parent1(ctx: Any, _: Any) -> Any:
@@ -517,7 +529,7 @@ class CallIdRuleCases:
         @k.workflow("child")
         async def child1(ctx: Any, _: Any) -> Any:
             ran.add("child")
-            return "done"
+            return await ctx.call("mark", None)
 
         await k.start()
         try:
@@ -525,13 +537,13 @@ class CallIdRuleCases:
             before = (await snapshot_tree(reader, parent)).without_drive()
             if version is None:
                 tc.assertEqual(await k.run("parent", None, id=parent), "done")
-                tc.assertEqual(ran.m, {"child": 1})
+                tc.assertEqual(made.m, {"mark": 1})
                 return
             with tc.assertRaises(CallIdRuleError) as e:
                 await k.run("parent", None, id=parent)
             tc.assertIsInstance(e.exception, Suspended)
             tc.assertEqual((e.exception.run_id, e.exception.kind), (child, CALL_ID_RULE_UNKNOWN))
-            tc.assertEqual(ran.m, {}, "the child was driven")
+            tc.assertEqual((ran.m, made.m), ({}, {}), "the child was driven")
             tc.assertEqual(((await k.backend.get(parent))["status"], (await k.backend.get(child))["status"]), ("running", "running"))
             tc.assertEqual((await snapshot_tree(reader, parent)).without_drive(), before, "the stopped drive changed the tree")
         finally:

@@ -207,6 +207,24 @@ def _drive_stop_of(e: BaseException | None) -> Exception | None:
     return None
 
 
+def _stops_drive(e: BaseException | None) -> bool:
+    """Whether e, or one of its causes, stopped a drive for good: what
+    _drive_stop_of finds, or a replay that left its record (ADR 0084). Over
+    kairod such a drive is released not to be claimed again until something
+    happens to the workflow (a call or child settles, a signal, a submission
+    of its id): claimed again at once, it would only stop again (ADR 0063,
+    decision 4; ADR 0084, decision 3)."""
+    if _drive_stop_of(e) is not None:
+        return True
+    seen: set[int] = set()
+    while e is not None and id(e) not in seen:
+        if isinstance(e, DivergedError):
+            return True
+        seen.add(id(e))
+        e = e.__cause__ or e.__context__
+    return False
+
+
 def _suspended_for(cause: Exception) -> Suspended:
     """The Suspended of a drive that stopped for cause (what _drive_stop_of
     finds): the caller can tell both that it stopped and why."""
@@ -490,6 +508,16 @@ class _ReplayDrive:
         self.boundary: ReplayCall | None = None
         self.cause: RequestRefusedError | None = None  # why it stopped at boundary, if refused (ADR 0099)
         self.fatal: BaseException | None = None
+        # Reads started and not yet answered: the replay's outcome is given
+        # once they are, so the calls the workflow reached in parallel are
+        # all in it, whichever answered first.
+        self._reading = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
+
+    async def settled(self) -> None:
+        """Returns once every read started has been answered."""
+        await self._idle.wait()
 
     async def read(self, run_id: str, kind: str, name: str, q: Request, input: Any) -> Any:
         """Reaches the record of call run_id, made for request q with input
@@ -498,6 +526,16 @@ class _ReplayDrive:
         0099). Nothing is written."""
         if self.boundary is not None:
             raise ReplayBoundaryError(self.boundary, self.cause)
+        self._reading += 1
+        self._idle.clear()
+        try:
+            return await self._read(run_id, kind, name, q, input)
+        finally:
+            self._reading -= 1
+            if self._reading == 0:
+                self._idle.set()
+
+    async def _read(self, run_id: str, kind: str, name: str, q: Request, input: Any) -> Any:
         try:
             row = await self.store.get(run_id)
         except BaseException as e:
@@ -1183,7 +1221,9 @@ class Kairo:
                 except (Suspended, _NotHere):
                     await self.backend.release(claim)
                 except BaseException as e:
-                    await self.backend.release(claim, is_workflow_retry(e))
+                    # One that stopped for good is not claimed again in this
+                    # tick: what happens to it next makes it ready again.
+                    await self.backend.release(claim, is_workflow_retry(e) and not _stops_drive(e))
                     if not is_workflow_retry(e):
                         raise
                 else:
@@ -1873,6 +1913,9 @@ class Kairo:
             raise
         except BaseException as e:
             error = e
+        # A call reached in parallel with the one the evaluation stopped at
+        # (asyncio.gather) may still be read: its record is in the outcome.
+        await drive.settled()
         if drive.fatal is not None:
             raise drive.fatal
         if drive.boundary is not None:
@@ -2068,7 +2111,9 @@ class Kairo:
                 raise StoppedError(f"workflow {id}: not driven here any more") from e
             if is_workflow_retry(e):
                 if remote is not None:
-                    await remote.release(claim, True)
+                    # Ready again at once after a transient error; after a
+                    # stop for good, once something happens to the workflow.
+                    await remote.release(claim, not _stops_drive(e))
                     claim = None
                     self._logger.warning("kairo: workflow %s: retrying after a transient error: %s", id, e)
                     stopped = _drive_stop_of(e)
