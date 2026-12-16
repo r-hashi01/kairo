@@ -1434,6 +1434,53 @@ class IdentityCases:
 
         self.run_async(main)
 
+    def test_replay_gives_the_calls_reached_in_parallel(self) -> None:
+        """replay's outcome has every call the evaluation reached, those read
+        in parallel with the one it stopped at included, whichever read was
+        answered first: here the read of the call recorded is answered only
+        after the evaluation stopped at the other's missing record."""
+
+        async def main() -> None:
+            hold = HoldFirstRead(await self.open_store("parallel-replay"), "w/")
+            k = await self.process(hold, mode="suspend")
+            state = {"parallel": False}
+
+            @k.action("pay")
+            def pay(x, ctx):
+                return f"paid {x}"
+
+            @k.workflow("pair")
+            async def pair(ctx, _):
+                if not state["parallel"]:
+                    await ctx.call("pay", 1)
+                    raise WorkflowRetryError("the process stops")
+                try:
+                    return list(await asyncio.gather(ctx.call("pay", 1), ctx.call("pay", 2)))
+                finally:
+                    hold.release()  # the evaluation has stopped
+
+            await k.start()
+            try:
+                with self.assertRaises(Suspended):  # type: ignore[attr-defined]
+                    await k.run("pair", None, id="w")
+                state["parallel"] = True
+                token = REPLAYING.set(True)
+                try:
+                    res = await k.replay("w")
+                finally:
+                    REPLAYING.reset(token)
+                self.assertEqual(res.outcome, "boundary", res)  # type: ignore[attr-defined]
+                assert res.boundary is not None
+                self.assertEqual((res.boundary.input, res.boundary.status), (2, "missing"))  # type: ignore[attr-defined]
+                # By input: the order the reads were answered in is not the
+                # calls'.
+                self.assertEqual({c.input: (c.status, c.output) for c in res.calls}, {1: ("completed", "paid 1"), 2: ("missing", None)})  # type: ignore[attr-defined]
+                self.assertEqual(len(res.calls), 2, res.calls)  # type: ignore[attr-defined]
+            finally:
+                await k.close()
+
+        self.run_async(main)
+
     def test_call_result_is_of_the_call_checked(self) -> None:
         """A call a replay reached and checked gives its result, not that of
         another run of its id made after the check (ADR 0097, 0099)."""
@@ -1813,6 +1860,29 @@ class SwapOnRead:
             then, self.then = self.then, None
             await then()
         return row
+
+
+class HoldFirstRead:
+    """Holds the replay's first read of a record under prefix (the reads in a
+    task where REPLAYING is set) until release."""
+
+    def __init__(self, store: Any, prefix: str) -> None:
+        self.inner = store
+        self.prefix = prefix
+        self.held = False
+        self.released = asyncio.Event()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def release(self) -> None:
+        self.released.set()
+
+    async def get(self, id: str) -> RunRow | None:
+        if REPLAYING.get() and id.startswith(self.prefix) and not self.held:
+            self.held = True
+            await self.released.wait()
+        return await self.inner.get(id)
 
 
 class AfterCheck:

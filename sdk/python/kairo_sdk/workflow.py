@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .backend import Backend, HttpBackend
+from .callrule import CALL_ID_RULE, CALL_ID_RULE_KEY, CallIdRuleError, check_call_id_rule
 from .client import KairoError, finished
 from .divergence import DivergedError, Divergence
 from .embedded import DONE, EffectWeakenedError, Embedded, ParentGenerationNeeded, info as run_info, new_token
@@ -53,7 +54,6 @@ from .identity import (
     call_request,
     json_once,
     new_request,
-    refusal_of,
     verify_request,
 )
 from .metrics import (
@@ -88,10 +88,47 @@ BUILTIN = (NOW, RANDOM, SLEEP)
 
 
 class ResultLostError(Exception):
-    """The workflow ran into a call whose result kairo no longer keeps; or,
-    embedded, the run a run() made or joined finished and its tree was
-    removed before its result was taken, another run of the id there now
-    (ADR 0099): its result is not returned for this one."""
+    """A result kairo no longer keeps. Either a workflow's own (of_call
+    False): the run a run() or result() waits for finished, but its result
+    is gone; embedded, its tree was removed before its result was taken,
+    another run of the id there now (ADR 0099): its result is not returned
+    for this one. Or one of a workflow's calls (of_call True): an action
+    call, a wait or a child workflow its replay reached finished, but its
+    result is gone. Then the workflow is not failed and the call is not made
+    again (it may have taken effect): the drive stops, as one that left its
+    record (ADR 0084), every later call and the drive's end report it, and
+    the workflow waits for an operator (cancel it, or resolve otherwise).
+
+    run_id: the run whose result is lost ("" when it is not known which:
+    the calls of a workflow kairod may no longer keep). workflow: of a
+    call's, the workflow that made it; None for a workflow's own."""
+
+    def __init__(self, message: str, run_id: str = "", workflow: str | None = None) -> None:
+        super().__init__(message)
+        self.run_id = run_id
+        self.workflow = workflow
+
+    @property
+    def of_call(self) -> bool:
+        """Whether the result lost is a call's (not a workflow's own)."""
+        return self.workflow is not None
+
+
+def _lost_workflow_result(id: str, why: str) -> ResultLostError:
+    """The result of workflow id itself is lost."""
+    return ResultLostError(f"workflow {id}: its own result is lost: {why}", id)
+
+
+def _lost_call_result(run_id: str, workflow: str, what: str, why: str) -> ResultLostError:
+    """The result of call run_id (what: "call", "wait" or "child workflow")
+    of workflow is lost: the workflow is not failed for it, and the call is
+    not made again."""
+    return ResultLostError(
+        f"{what} {run_id} of workflow {workflow}: its result is lost: {why}; "
+        "the workflow is not failed for it and the call is not made again (it may have taken effect)",
+        run_id,
+        workflow,
+    )
 
 
 CODE_RUN_ABANDONED = "run_abandoned"
@@ -140,11 +177,63 @@ class _SuspendedUnverifiable(Suspended, RequestUnverifiableError):
         RequestUnverifiableError.__init__(self, cause.run_id, cause.reason)
 
 
-def _suspended_for(cause: RequestRefusedError) -> Suspended:
-    """The Suspended of a drive that stopped for cause, a refusal: the caller
-    can tell both that it stopped and why."""
+class _SuspendedCallIdRule(Suspended, CallIdRuleError):
+    """Suspend mode: the drive stopped at a workflow (it, or a child workflow
+    it reached) of a call-id rule version this SDK does not know (ADR 0101).
+    Both a Suspended and the CallIdRuleError it stopped for."""
+
+    def __init__(self, cause: CallIdRuleError) -> None:
+        CallIdRuleError.__init__(self, cause.run_id, cause.kind, cause.reason)
+
+
+class _SuspendedResultLost(Suspended, ResultLostError):
+    """Suspend mode: the drive stopped at a call whose result is lost. Both a
+    Suspended and the ResultLostError it stopped for."""
+
+    def __init__(self, cause: ResultLostError) -> None:
+        ResultLostError.__init__(self, str(cause), cause.run_id, cause.workflow)
+
+
+def _drive_stop_of(e: BaseException | None) -> Exception | None:
+    """What stopped a drive for good, in e or its causes: a refused request
+    (ADR 0099), a call-id rule version this SDK does not know (ADR 0101), or
+    a call's lost result. None: none of them."""
+    seen: set[int] = set()
+    while e is not None and id(e) not in seen:
+        if isinstance(e, (RequestRefusedError, CallIdRuleError)) or (isinstance(e, ResultLostError) and e.of_call):
+            return e  # type: ignore[return-value]
+        seen.add(id(e))
+        e = e.__cause__ or e.__context__
+    return None
+
+
+def _stops_drive(e: BaseException | None) -> bool:
+    """Whether e, or one of its causes, stopped a drive for good: what
+    _drive_stop_of finds, or a replay that left its record (ADR 0084). Over
+    kairod such a drive is released not to be claimed again until something
+    happens to the workflow (a call or child settles, a signal, a submission
+    of its id): claimed again at once, it would only stop again (ADR 0063,
+    decision 4; ADR 0084, decision 3)."""
+    if _drive_stop_of(e) is not None:
+        return True
+    seen: set[int] = set()
+    while e is not None and id(e) not in seen:
+        if isinstance(e, DivergedError):
+            return True
+        seen.add(id(e))
+        e = e.__cause__ or e.__context__
+    return False
+
+
+def _suspended_for(cause: Exception) -> Suspended:
+    """The Suspended of a drive that stopped for cause (what _drive_stop_of
+    finds): the caller can tell both that it stopped and why."""
     if isinstance(cause, RequestMismatchError):
         return _SuspendedMismatch(cause)
+    if isinstance(cause, CallIdRuleError):
+        return _SuspendedCallIdRule(cause)
+    if isinstance(cause, ResultLostError):
+        return _SuspendedResultLost(cause)
     assert isinstance(cause, RequestUnverifiableError)
     return _SuspendedUnverifiable(cause)
 
@@ -154,7 +243,7 @@ def _lost_run(id: str, e: StaleRunError) -> ResultLostError:
     with) is no longer the run of its id: it finished, and its tree was
     removed. Its result is lost: no other run's is returned for it (ADR
     0099)."""
-    err = ResultLostError(f"workflow {id}: the run finished, but its result is no longer kept")
+    err = _lost_workflow_result(id, "the run finished, but its result is no longer kept")
     err.__cause__ = e
     return err
 
@@ -178,7 +267,10 @@ class ReplayCall:
     """One call reached while evaluating a workflow from saved records.
     status is the record's, or why the replay stopped at it: "missing",
     "trimmed", or (ADR 0099) "mismatch" (it was made for another request)
-    and "unverifiable" (its request cannot be checked)."""
+    and "unverifiable" (its request cannot be checked). The workflow
+    replayed is the boundary, of kind "workflow", when its call-id rule
+    version is unknown here (ADR 0101): status is the CallIdRuleError's
+    kind, and nothing of it is evaluated."""
 
     run_id: str
     kind: str  # "call", "wait", or "workflow"
@@ -370,13 +462,15 @@ class _WorkflowDef:
 
 
 def _workflow_input(name: str, version: str, input: Any, external_parent: bool = False) -> dict[str, Any]:
-    """A workflow run's input: the workflow, its version (when it has one)
-    and the input it was given."""
+    """A workflow run's input (its start record): the workflow, its version
+    (when it has one), the input it was given, and the call-id rule version
+    it runs with to its end (ADR 0101): every run starts with CALL_ID_RULE."""
     w: dict[str, Any] = {"workflow": name, "input": input}
     if version:
         w["version"] = version
     if external_parent:
         w["external_parent"] = True
+    w[CALL_ID_RULE_KEY] = CALL_ID_RULE
     return w
 
 
@@ -414,6 +508,16 @@ class _ReplayDrive:
         self.boundary: ReplayCall | None = None
         self.cause: RequestRefusedError | None = None  # why it stopped at boundary, if refused (ADR 0099)
         self.fatal: BaseException | None = None
+        # Reads started and not yet answered: the replay's outcome is given
+        # once they are, so the calls the workflow reached in parallel are
+        # all in it, whichever answered first.
+        self._reading = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
+
+    async def settled(self) -> None:
+        """Returns once every read started has been answered."""
+        await self._idle.wait()
 
     async def read(self, run_id: str, kind: str, name: str, q: Request, input: Any) -> Any:
         """Reaches the record of call run_id, made for request q with input
@@ -422,6 +526,16 @@ class _ReplayDrive:
         0099). Nothing is written."""
         if self.boundary is not None:
             raise ReplayBoundaryError(self.boundary, self.cause)
+        self._reading += 1
+        self._idle.clear()
+        try:
+            return await self._read(run_id, kind, name, q, input)
+        finally:
+            self._reading -= 1
+            if self._reading == 0:
+                self._idle.set()
+
+    async def _read(self, run_id: str, kind: str, name: str, q: Request, input: Any) -> Any:
         try:
             row = await self.store.get(run_id)
         except BaseException as e:
@@ -1107,7 +1221,9 @@ class Kairo:
                 except (Suspended, _NotHere):
                     await self.backend.release(claim)
                 except BaseException as e:
-                    await self.backend.release(claim, is_workflow_retry(e))
+                    # One that stopped for good is not claimed again in this
+                    # tick: what happens to it next makes it ready again.
+                    await self.backend.release(claim, is_workflow_retry(e) and not _stops_drive(e))
                     if not is_workflow_retry(e):
                         raise
                 else:
@@ -1637,8 +1753,11 @@ class Kairo:
         cannot be checked, RequestUnverifiableError; nothing of it changes.
         Joined, it goes on with its own version and input; its result is that
         run's, or (its tree removed meanwhile, another run of the id there)
-        none: ResultLostError. An input that is not JSON, or has no
-        canonical form (NaN, a key twice, ...), is not submitted."""
+        none: ResultLostError. One that has not finished, of a call-id rule
+        version this SDK does not know (ADR 0101), is not joined:
+        CallIdRuleError at once, in either mode (result still waits for it).
+        An input that is not JSON, or has no canonical form (NaN, a key
+        twice, ...), is not submitted."""
         generated = not id
         id = id or ""
         try:
@@ -1676,7 +1795,8 @@ class Kairo:
         any process. In wait mode it is driven in the background; in suspend
         mode it is driven here until it waits (what it comes to is recorded:
         nothing is raised). The id is an idempotency key, as in run, and a
-        run of it is checked with this request as in run (ADR 0099)."""
+        run of it is checked with this request (ADR 0099) and its call-id
+        rule version (ADR 0101) as in run."""
         id, token, actual_parent, gen, value = await self._begin(name, input, id or "", meta, parent, not id)
         if not self.suspend:
             self._drive_background(id, name, value, actual_parent, token, gen)
@@ -1776,6 +1896,13 @@ class Kairo:
         fn = self._fn_for(saved[0], saved[1])
         if fn is None:
             raise _NotHere(saved[0], saved[1])
+        try:
+            # Evaluated with the call-id rule version the run started with
+            # (ADR 0101): one unknown here, not at all.
+            check_call_id_rule(id, run.get("input"))
+        except CallIdRuleError as e:
+            at = ReplayCall(id, "workflow", saved[0], e.kind, saved[2], None, str(e))
+            return ReplayResult(run, [], "boundary", error=e, boundary=at)
         drive = _ReplayDrive(self._rt.store, id, root.generation)
         ctx = Context(self, id, replay=drive)
         output: Any = None
@@ -1786,6 +1913,9 @@ class Kairo:
             raise
         except BaseException as e:
             error = e
+        # A call reached in parallel with the one the evaluation stopped at
+        # (asyncio.gather) may still be read: its record is in the outcome.
+        await drive.settled()
         if drive.fatal is not None:
             raise drive.fatal
         if drive.boundary is not None:
@@ -1882,7 +2012,12 @@ class Kairo:
                 except StaleRunError as e:
                     raise _lost_run(id, e) from None
             else:
-                info = await self.backend.get(id)
+                info = await self.backend.get(id, input=True)
+            if not finished(info):
+                # Joined to drive it: a run of a call-id rule version unknown
+                # here is refused at once, and nothing of it changes (ADR
+                # 0101). A finished one's result is taken as it is.
+                check_call_id_rule(id, info.get("input"))
             actual_parent = info.get("parent")
             if requested_parent is not None and requested_parent != actual_parent:
                 raise ParentUnavailableError(
@@ -1976,10 +2111,15 @@ class Kairo:
                 raise StoppedError(f"workflow {id}: not driven here any more") from e
             if is_workflow_retry(e):
                 if remote is not None:
-                    await remote.release(claim, True)
+                    # Ready again at once after a transient error; after a
+                    # stop for good, once something happens to the workflow.
+                    await remote.release(claim, not _stops_drive(e))
                     claim = None
                     self._logger.warning("kairo: workflow %s: retrying after a transient error: %s", id, e)
+                    stopped = _drive_stop_of(e)
                     if self.suspend:
+                        if stopped is not None:
+                            raise _suspended_for(stopped) from e
                         raise Suspended(f"workflow {id}: suspended after a transient error") from e
                     raise StoppedError(f"workflow {id}: stopped for a transient error") from e
                 retry_at = self._now() + rt.lease
@@ -1989,11 +2129,13 @@ class Kairo:
                     self._logger.warning("kairo: workflow %s: handing it over for retry: %s", id, ee)
                 self._logger.warning("kairo: workflow %s: retrying after a transient error at %s: %s", id, retry_at, e)
                 if self.suspend:
-                    refusal = refusal_of(e)
-                    if refusal is not None:
+                    stopped = _drive_stop_of(e)
+                    if stopped is not None:
                         # Stopped at a call or child made for another request
-                        # (ADR 0099): the caller can tell why.
-                        raise _suspended_for(refusal) from e
+                        # (ADR 0099), at a workflow of a call-id rule version
+                        # unknown here (ADR 0101), or at a call whose result
+                        # is lost: the caller can tell why.
+                        raise _suspended_for(stopped) from e
                     raise Suspended(f"workflow {id}: suspended after a transient error") from e
                 raise
             if rt is not None:
@@ -2298,7 +2440,14 @@ class Kairo:
             parent=parent,
             drive=new_token(),
         )
-        return await self._drive(id, name, input, parent, 0)
+        try:
+            return await self._drive(id, name, input, parent, 0)
+        except ResultLostError as e:
+            if e.of_call or e.run_id != id:
+                raise
+            # The child's own result is lost: to its parent, a call's (ADR
+            # 0099): the parent is not failed, and the child not run again.
+            raise _lost_call_result(id, parent, "child workflow", "it finished, but kairo no longer keeps its result") from e
 
     async def _run_as_reached(self, name: str, input: Any, id: str, parent: str | None = None, up: Context | None = None,
                               gen: str = "", parent_gen: str = "", reached: list[tuple[str, str]] | None = None,
@@ -2368,11 +2517,24 @@ class Kairo:
         fn = self._fn_for(name, version)
         if fn is None:
             raise _NotHere(name, version)
+        try:
+            # Driven with the call-id rule version it started with, read from
+            # its own start record (a child's, not its parent's), before
+            # anything of it is made (ADR 0101).
+            check_call_id_rule(id, info.get("input"))
+        except CallIdRuleError as e:
+            if up is not None:
+                raise  # stops the drive of the parent that reached it (Context.workflow)
+            # Nothing is made, and the workflow is not failed: the drive is
+            # given up, as one that left its record (ADR 0063, 0084).
+            self._report_stuck(id, e)
+            raise WorkflowRetryError(str(e)) from e
         # (The embedded runtime keeps the calls while the workflow runs, ADR 0054.)
         if started.get("existing") and not getattr(self.backend, "keeps_calls", False):
             at = int((info.get("vars") or {}).get("started_at") or 0)
             if at and self._now() - at > self._ttl * 1000:
-                raise ResultLostError(f"workflow {id} started more than {self._ttl}s ago: its calls' records may be gone")
+                raise ResultLostError(f"workflow {id} started more than {self._ttl}s ago: its calls' records may be gone; "
+                                      "it is not driven, nor failed for it", "", id)
         # Set when the workflow stops being driven here: cancelled in kairo
         # (its run, or a workflow above it), or the process closes. Only when
         # cancelled are its calls cancelled; otherwise the workflow goes on
@@ -2687,7 +2849,7 @@ class Kairo:
         else:
             wait_done = getattr(self.backend, "wait_done", None)
             r = await (wait_done or self.backend.wait)(run_id)
-        return _call_result(run_id, plan, r)
+        return _call_result(run_id, plan, r, parent or "")
 
 
 def tick_handler(make: Callable[[], Awaitable[Kairo]]) -> Callable[..., Awaitable[dict[str, Any]]]:
@@ -2737,14 +2899,15 @@ def _duration_ms(d: str | None) -> int | None:
     return int(float(m.group(1)) * {"ms": 1, "s": 1000, "m": 60_000, "h": 3_600_000}[m.group(2)])
 
 
-def _call_result(run_id: str, plan: str, r: dict[str, Any]) -> Any:
-    """What a finished call r returns. An abandoned run (kairod, ADR 0094)
-    is told apart from a run whose result is no longer kept, though kairod
-    reports it trimmed too."""
+def _call_result(run_id: str, plan: str, r: dict[str, Any], workflow: str = "") -> Any:
+    """What a finished call r of workflow returns. An abandoned run (kairod,
+    ADR 0094) is told apart from a run whose result is no longer kept,
+    though kairod reports it trimmed too."""
     if _abandoned(r):
         raise _call_error(run_id, plan, str(r.get("status")), r.get("error") or "", CODE_RUN_ABANDONED)
     if r.get("trimmed"):
-        raise ResultLostError(f"call {run_id} finished, but kairo no longer keeps its result")
+        what = "wait" if plan.startswith(PLAN_WAIT) else "call"
+        raise _lost_call_result(run_id, workflow or run_id.rpartition("/")[0], what, "it finished, but kairo no longer keeps its result")
     if r.get("status") != "completed":
         raise _call_error(run_id, plan, str(r.get("status")), r.get("error") or "")
     return r.get("output")
@@ -2754,7 +2917,7 @@ def _done(id: str, info: dict[str, Any], cause: BaseException | None = None) -> 
     if _abandoned(info):
         raise _AbandonedWorkflow(id, f"{info.get('status')}: {info.get('error', '')}")
     if info.get("trimmed"):
-        raise ResultLostError(f"workflow {id} finished, but kairo no longer keeps its result")
+        raise _lost_workflow_result(id, "it finished, but kairo no longer keeps its result")
     if info.get("status") == "cancelled":
         raise Cancelled(f"workflow {id} cancelled")
     out = (info.get("output") or {}).get("payload")
@@ -3009,12 +3172,14 @@ class Context:
         self._seen[key] = n + 1
         return _call_id(self.id, kind, input, n)
 
-    def _refuse(self, e: RequestRefusedError) -> BaseException:
+    def _refuse(self, e: Exception) -> BaseException:
         """Fixes e to the drive: a call or child workflow its replay reached
-        was made for another request, or cannot be checked (ADR 0099). As a
-        replay that left its record (ADR 0084), every later call, and the
-        drive's end, report it, even if the workflow caught it: nothing more
-        is made, and no outcome is recorded."""
+        was made for another request, or cannot be checked (ADR 0099); a
+        child workflow it reached has a call-id rule version unknown here
+        (ADR 0101); or a call's result is lost. As a replay that left its
+        record (ADR 0084), every later call, and the drive's end, report it,
+        even if the workflow caught it: nothing more is made, and no outcome
+        is recorded (the workflow is not failed)."""
         if self._div is None:
             return e
         return self._div.fix(e)
@@ -3048,6 +3213,13 @@ class Context:
             # A call this replay reached was made for another request:
             # neither it goes on nor its result is used, and the drive stops
             # with it, as one that left its record (ADR 0084, 0099).
+            raise self._refuse(e) from None
+        except ResultLostError as e:
+            # The call's result is lost: the call is not made again (it may
+            # have taken effect), and the workflow is not failed for it; the
+            # drive stops, as for a refusal.
+            if not e.of_call:
+                raise
             raise self._refuse(e) from None
         except asyncio.CancelledError:
             # The workflow was cancelled in kairo: so is the call. If not, the
@@ -3110,6 +3282,16 @@ class Context:
             # The child reached was started for another request (ADR 0099);
             # one its own drive refused comes as a retry of it, and is its.
             if is_workflow_retry(e):
+                raise
+            raise self._refuse(e) from None
+        except CallIdRuleError as e:
+            # The child reached has a call-id rule version unknown here (ADR
+            # 0101): it is not driven, and neither is this one.
+            raise self._refuse(e) from None
+        except ResultLostError as e:
+            # The child's result is lost: it is not run again, and this
+            # workflow is not failed for it.
+            if not e.of_call:
                 raise
             raise self._refuse(e) from None
         finally:
