@@ -359,14 +359,16 @@ func externallyAttached(input json.RawMessage) bool {
 	return json.Unmarshal(input, &w) == nil && w.ExternalParent
 }
 
-// workflowOf reads a workflow run's input.
+// workflowOf reads a workflow run's input, its start record. Every start
+// record holds its input, null when there is none: one without is not read
+// (ADR 0102, decision 4). A version missing is none.
 func workflowOf(input json.RawMessage) (name, version string, in json.RawMessage, ok bool) {
 	var w struct {
 		Workflow string          `json:"workflow"`
 		Version  string          `json:"version"`
-		Input    json.RawMessage `json:"input"`
+		Input    json.RawMessage `json:"input"` // null: "null"; missing: nil
 	}
-	if json.Unmarshal(input, &w) != nil || w.Workflow == "" {
+	if json.Unmarshal(input, &w) != nil || w.Workflow == "" || w.Input == nil {
 		return "", "", nil, false
 	}
 	return w.Workflow, w.Version, w.Input, true
@@ -1571,18 +1573,14 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 	if ri.Finished() {
 		return done(id, ri)
 	}
+	// Driven with the workflow, version and input it started with, whoever
+	// drives it, embedded or on kairod: not the input of a submission that
+	// found it, even when the saved one cannot be read (ADR 0099, decision 1).
 	wname, version, started, ok := workflowOf(ri.Input)
-	switch {
-	case k.remote == nil && !ok:
+	if !ok {
 		return nil, fmt.Errorf("kairo: workflow %s has no saved workflow input", id)
-	case k.remote == nil:
-		// Driven with the workflow, version and input it started with,
-		// whoever drives it: not the input of a submission that found it
-		// (ADR 0099, decision 1).
-		name, in = wname, started
-	case !ok:
-		version = current // a kairod that does not report the input
 	}
+	name, in = wname, started
 	fn := k.fnFor(name, version)
 	if fn == nil {
 		return nil, notHere(name, version)

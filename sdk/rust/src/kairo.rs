@@ -346,7 +346,10 @@ fn workflow_input(name: &str, version: &str, input: &str, external_parent: bool)
     json_obj(pairs)
 }
 
-/// A workflow run's input, read: its workflow, version and input (JSON).
+/// A workflow run's input, its start record, read: its workflow, version and
+/// input (JSON). Every start record holds its input, null when there is
+/// none: one without is not read (ADR 0102, decision 4). A version missing
+/// is none.
 pub(crate) fn workflow_of(input: Option<&str>) -> Option<(String, String, String)> {
     #[derive(Deserialize)]
     struct W {
@@ -354,17 +357,13 @@ pub(crate) fn workflow_of(input: Option<&str>) -> Option<(String, String, String
         workflow: String,
         #[serde(default)]
         version: String,
-        #[serde(default)]
-        input: Option<Box<RawValue>>,
+        input: Box<RawValue>, // null kept as "null"; missing: not read
     }
     let w: W = serde_json::from_str(input?).ok()?;
     if w.workflow.is_empty() {
         return None;
     }
-    let input = w
-        .input
-        .map_or_else(|| "null".to_string(), |r| r.get().to_string());
-    Some((w.workflow, w.version, input))
+    Some((w.workflow, w.version, w.input.get().to_string()))
 }
 
 /// Whether this workflow was started from outside another workflow with a
@@ -2387,4 +2386,28 @@ fn match_recorded_signal(
         )));
     }
     Ok(Some(sig.early))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::workflow_of;
+
+    #[test]
+    fn a_start_record_is_read_only_with_its_input() {
+        let read = |s: &str| workflow_of(Some(s));
+        assert_eq!(read(r#"{"workflow":"pay"}"#), None);
+        assert_eq!(read(r#"{"workflow":"pay","version":"v1"}"#), None);
+        assert_eq!(
+            read(r#"{"workflow":"pay","input":null}"#),
+            Some(("pay".into(), String::new(), "null".into()))
+        );
+        assert_eq!(
+            read(r#"{"workflow":"pay","version":"v1","input":{"n":9007199254740993}}"#),
+            Some((
+                "pay".into(),
+                "v1".into(),
+                r#"{"n":9007199254740993}"#.into()
+            ))
+        );
+    }
 }

@@ -322,7 +322,9 @@ func (a *API) listRuns(w http.ResponseWriter, r *http.Request) {
 func (a *API) getRun(w http.ResponseWriter, r *http.Request) {
 	get := a.E.Get
 	if r.URL.Query().Get("input") == "true" {
-		// With the run's input, as it was submitted (ADR 0060).
+		// With the run's input, as it was submitted (ADR 0060): never a
+		// blob reference, so given back byte for byte, every digit of a
+		// number kept (ADR 0102).
 		get = a.E.GetInput
 	}
 	ri, err := get(r.Context(), r.PathValue("id"))
@@ -332,11 +334,6 @@ func (a *API) getRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if out, err := a.E.ResolveInput(ri.Output); err == nil {
 		ri.Output = out // large outputs live in the blob store
-	}
-	if len(ri.Input) > 0 {
-		if in, err := a.E.ResolveInput(ri.Input); err == nil {
-			ri.Input = in
-		}
 	}
 	reply(w, 200, ri)
 }
