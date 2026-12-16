@@ -54,12 +54,22 @@ class Divergence:
         self._held_call = ""
         self._scheduled = False
         self._activity = 0
-        self.err: DivergedError | None = None
+        # The drive's divergence (ADR 0084), or the refusal of a request it
+        # reached (ADR 0099).
+        self.err: Exception | None = None
 
     def check(self) -> None:
         """Raises the drive's divergence, once found, even if the workflow caught it."""
         if self.err is not None:
             raise self.err
+
+    def fix(self, err: Exception) -> Exception:
+        """Makes err the drive's, unless it has one already (which it
+        returns): a request reached that is not the drive's (ADR 0099) stops
+        it as a divergence does."""
+        if self.err is None:
+            self.err = err
+        return self.err
 
     async def enter(self, id: str, kind: str) -> None:
         """Call id is being made; one with an effect waits until it is judged."""
@@ -125,7 +135,8 @@ class Divergence:
             if busy or activity != self._activity:
                 loop.call_soon(self._judge, self._activity, 0 if activity != self._activity else quiet + 1)
                 return
-            self.err = DivergedError(self._workflow, self._held_call, unreached)
+            if self.err is None:
+                self.err = DivergedError(self._workflow, self._held_call, unreached)
         self._scheduled = False
         held, self._held, self._held_call = self._held, [], ""
         for f in held:

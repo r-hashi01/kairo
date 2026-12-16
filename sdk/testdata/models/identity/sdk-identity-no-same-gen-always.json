@@ -1,0 +1,7 @@
+[
+  ["submit", "s2", "v1", "big1"],
+  ["cancel"],
+  ["remove"],
+  ["submit", "s3", "v1", "big1"],
+  ["check", "s2"]
+]

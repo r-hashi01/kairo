@@ -17,7 +17,7 @@ from unittest import mock
 from kairo_sdk import store as store_module
 from kairo_sdk.store import SQLiteStore
 
-ADDED = ["parent", "workflow", "meta", "created_order", "generation", "parent_generation"]
+ADDED = ["parent", "workflow", "meta", "created_order", "generation", "parent_generation", "input_digest_version", "input_digest"]
 
 
 def old_schema(p: str, blob: str) -> str:
@@ -119,6 +119,9 @@ class SQLiteInitTest(unittest.TestCase):
             self.assertIsNone(r.parent)
             self.assertEqual(r.created_order, 0)
             self.assertEqual((r.generation, r.parent_generation), ("", ""), "made before generations")
+            # Made before input digests (ADR 0099): of the form before, form 0
+            # and no digest.
+            self.assertEqual((r.input_digest_version, r.input_digest), (0, ""), "made before input digests")
             cols = run_columns(path)
             for c in ADDED:
                 self.assertIn(c, cols)

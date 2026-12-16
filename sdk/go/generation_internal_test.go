@@ -345,7 +345,11 @@ func TestDriveOfAnEarlierRunChangesNothing(t *testing.T) {
 		if err := k.runs.cancelGen(ctx, reusedID, oldGen); !errors.Is(err, errStaleRun) {
 			t.Fatalf("cancelling for the earlier run: %v", err)
 		}
-		if _, err := k.rt.run(ctx, planCall+"a", map[string]any{"in": "earlier"}, reusedID+"/made-by-earlier", runSpec{parent: reusedID, parentGen: oldGen}); !errors.Is(err, errStaleRun) {
+		q, err := callRequest(planCall+"a", json.RawMessage(`"earlier"`), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := k.rt.run(ctx, planCall+"a", map[string]any{"in": "earlier"}, reusedID+"/made-by-earlier", runSpec{parent: reusedID, parentGen: oldGen, request: q}); !errors.Is(err, errStaleRun) {
 			t.Fatalf("a child made for the earlier run: %v", err)
 		}
 		close(newDrive)

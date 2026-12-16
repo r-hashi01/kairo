@@ -46,7 +46,8 @@ export class Divergence {
 	private loading: Promise<void> | undefined;
 	private held: Array<{ resolve: () => void; reject: (e: Error) => void }> = [];
 	private scheduled = false;
-	private err: DivergedError | undefined;
+	/** What stopped the drive: a divergence, or a request reached that is not the drive's (fix, ADR 0099). */
+	private err: Error | undefined;
 	private heldCall = '';
 
 	private readonly workflow: string;
@@ -62,6 +63,22 @@ export class Divergence {
 	/** Throws the drive's divergence, once found, even if the workflow caught it. */
 	check(): void {
 		if (this.err) throw this.err;
+	}
+
+	/**
+	 * Makes err the drive's, unless it has one already (which it returns): a
+	 * call or child workflow its replay reached was made for another request,
+	 * or cannot be checked (ADR 0099). As a replay that left its record (ADR
+	 * 0084), every later call, and the drive's end, report it, even if the
+	 * workflow caught it: nothing more is made, and no outcome is recorded.
+	 */
+	fix(err: Error): Error {
+		this.err ??= err;
+		const held = this.held;
+		this.held = [];
+		this.heldCall = '';
+		for (const h of held) h.reject(this.err);
+		return this.err;
 	}
 
 	/** The call id is being made; one with an effect waits until it is judged. */
@@ -123,7 +140,7 @@ export class Divergence {
 				// still lead to the record: wait for it.
 				if (r ? r.finished : kind !== 'wait') return;
 			}
-			this.err = new DivergedError(this.workflow, this.heldCall, unreached);
+			this.err ??= new DivergedError(this.workflow, this.heldCall, unreached);
 		}
 		const held = this.held;
 		this.held = [];

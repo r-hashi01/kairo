@@ -12,6 +12,7 @@ import { after, before, describe, test } from 'node:test';
 import { EmbeddedBackend } from './backend.ts';
 import { Embedded, keepFinished } from './embedded.ts';
 import { ParentUnavailableError, SQLiteStore, StaleRunError } from './store.ts';
+import { RequestMismatchError } from './identity.ts';
 import { Kairo } from './workflow.ts';
 
 const repo = resolve(import.meta.dirname, '../../..');
@@ -96,7 +97,9 @@ describe('removing finished runs (ADR 0054)', { skip: !hasGo }, () => {
 		await k.submit('quick', 'kept', { id: 'external-child', parent: 'external-parent' });
 		assert.equal(await k.result('external-child'), 'kept');
 		assert.equal((await backend.get('external-child')).parent, 'external-parent');
-		await k.submit('quick', 'ignored', { id: 'external-child' });
+		// Another input is refused (ADR 0099); the same one joins.
+		await assert.rejects(k.submit('quick', 'ignored', { id: 'external-child' }), RequestMismatchError);
+		await k.submit('quick', 'kept', { id: 'external-child' });
 		assert.ok(!(await k.list()).some((r) => r.run_id === 'external-child'));
 
 		const sqlite = 'node:sqlite';
@@ -111,7 +114,7 @@ describe('removing finished runs (ADR 0054)', { skip: !hasGo }, () => {
 		await k.submit('quick', 'done', { id: 'finished-parent' });
 		await assert.rejects(k.submit('quick', 'x', { id: 'bad-finished', parent: 'finished-parent' }), ParentUnavailableError);
 		await k.submit('hold', null, { id: 'other-parent' });
-		await assert.rejects(k.submit('quick', 'x', { id: 'external-child', parent: 'other-parent' }), ParentUnavailableError);
+		await assert.rejects(k.submit('quick', 'kept', { id: 'external-child', parent: 'other-parent' }), ParentUnavailableError);
 		for (let i = 0; i < 5; i++) {
 			const parent = `settlement-parent-${i}`;
 			const child = `settlement-child-${i}`;

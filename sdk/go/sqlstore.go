@@ -150,9 +150,12 @@ func (s *SQLStore) schema(ctx context.Context, ex execer) error {
 	}
 	// Columns added to tables made before them: parent (ADR 0054),
 	// workflow and meta (ADR 0059), created_order, the generations (ADR
-	// 0097; NULL: made before them).
+	// 0097; NULL: made before them), the input digest and its form (ADR
+	// 0099; 0 and NULL: a row of the form before it, which an SDK that does
+	// not know the columns still writes).
 	added := [][3]string{{"run", "parent", "TEXT"}, {"run", "workflow", "TEXT"}, {"run", "meta", "TEXT"}, {"run", "created_order", big + " NOT NULL DEFAULT 0"},
-		{"run", "generation", "TEXT"}, {"run", "parent_generation", "TEXT"}, {"timer", "generation", "TEXT"}, {"lease", "generation", "TEXT"}}
+		{"run", "generation", "TEXT"}, {"run", "parent_generation", "TEXT"}, {"timer", "generation", "TEXT"}, {"lease", "generation", "TEXT"},
+		{"run", "input_digest_version", "INTEGER NOT NULL DEFAULT 0"}, {"run", "input_digest", "TEXT"}}
 	for _, c := range added {
 		if s.dialect == Postgres {
 			if _, err := ex.ExecContext(ctx, `ALTER TABLE `+p+c[0]+` ADD COLUMN IF NOT EXISTS `+c[1]+` `+c[2]); err != nil {
@@ -232,7 +235,7 @@ func asString(v any) string {
 	}
 }
 
-const runCols = `id, plan, hash, state, input, status, output, error, seq, created_order, created_at, updated_at, parent, workflow, meta, generation, parent_generation`
+const runCols = `id, plan, hash, state, input, status, output, error, seq, created_order, created_at, updated_at, parent, workflow, meta, generation, parent_generation, input_digest_version, input_digest`
 
 const runOrderSQL = `created_order, created_at, id`
 
@@ -240,11 +243,11 @@ type scanner interface{ Scan(dest ...any) error }
 
 func scanRun(sc scanner) (*RunRow, error) {
 	var r RunRow
-	var input, output, errMsg, parent, workflow, meta, gen, parentGen sql.NullString
-	if err := sc.Scan(&r.ID, &r.Plan, &r.Hash, &r.State, &input, &r.Status, &output, &errMsg, &r.Seq, &r.CreationOrder, &r.CreatedAt, &r.UpdatedAt, &parent, &workflow, &meta, &gen, &parentGen); err != nil {
+	var input, output, errMsg, parent, workflow, meta, gen, parentGen, digest sql.NullString
+	if err := sc.Scan(&r.ID, &r.Plan, &r.Hash, &r.State, &input, &r.Status, &output, &errMsg, &r.Seq, &r.CreationOrder, &r.CreatedAt, &r.UpdatedAt, &parent, &workflow, &meta, &gen, &parentGen, &r.InputDigestVersion, &digest); err != nil {
 		return nil, err
 	}
-	r.Generation, r.ParentGeneration = gen.String, parentGen.String
+	r.Generation, r.ParentGeneration, r.InputDigest = gen.String, parentGen.String, digest.String
 	r.Workflow = workflow.String
 	if meta.Valid {
 		r.Meta = json.RawMessage(meta.String)
@@ -413,7 +416,7 @@ func (s *SQLStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*Ch
 		}
 		if r := ch.Row; r != nil {
 			if before != nil {
-				r.CreationOrder, r.ParentGeneration = before.CreationOrder, before.ParentGeneration
+				r.CreationOrder, r.ParentGeneration, r.InputDigestVersion, r.InputDigest = before.CreationOrder, before.ParentGeneration, before.InputDigestVersion, before.InputDigest
 				if before.Generation != "" {
 					r.Generation = before.Generation
 				}
@@ -434,12 +437,14 @@ func (s *SQLStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*Ch
 				}
 			}
 			// A new run's row: two submissions racing for one id insert it
-			// once; the loser's transaction fails and rolls back.
-			if _, err := ex.ExecContext(ctx, s.q(`INSERT INTO `+p+`run (`+runCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			// once; the loser's transaction fails and rolls back. The input
+			// digest and its form are written when it is made only: an
+			// update does not set them (ADR 0099).
+			if _, err := ex.ExecContext(ctx, s.q(`INSERT INTO `+p+`run (`+runCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT (id) DO UPDATE SET state = excluded.state, status = excluded.status, output = excluded.output,
 				error = excluded.error, seq = excluded.seq, updated_at = excluded.updated_at, generation = excluded.generation`),
 				r.ID, r.Plan, r.Hash, r.State, nullable(r.Input), r.Status, nullable(r.Output), nullStr(r.Error), seq, r.CreationOrder, r.CreatedAt, r.UpdatedAt, nullStr(r.Parent),
-				nullStr(r.Workflow), nullable(r.Meta), nullStr(r.Generation), nullStr(r.ParentGeneration)); err != nil {
+				nullStr(r.Workflow), nullable(r.Meta), nullStr(r.Generation), nullStr(r.ParentGeneration), r.InputDigestVersion, nullStr(r.InputDigest)); err != nil {
 				return err
 			}
 			if ch.AdoptGeneration && r.Generation != "" {

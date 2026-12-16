@@ -60,6 +60,18 @@ func (d *divergence) diverged() error {
 	return d.err
 }
 
+// fix makes err the drive's, unless it has one already (which it returns):
+// a request reached that is not the drive's (ADR 0099) stops it as a
+// divergence does.
+func (d *divergence) fix(err error) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.err == nil {
+		d.err = err
+	}
+	return d.err
+}
+
 // check is called before c makes call id, which has an effect. It returns
 // an ErrDiverged if the call is new and something recorded in its lane
 // was not reached first.

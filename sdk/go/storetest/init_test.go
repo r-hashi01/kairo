@@ -198,13 +198,13 @@ func TestSQLiteInitUpgradesAnOlderTable(t *testing.T) {
 		t.Fatalf("the older run: %+v, %v", r, err)
 	}
 	cols := runColumns(t, path)
-	for _, c := range []string{"parent", "workflow", "meta", "created_order", "generation", "parent_generation"} {
+	for _, c := range []string{"parent", "workflow", "meta", "created_order", "generation", "parent_generation", "input_digest_version", "input_digest"} {
 		if !cols[c] {
 			t.Fatalf("column %s not added: %v", c, cols)
 		}
 	}
-	if r.Generation != "" || r.ParentGeneration != "" {
-		t.Fatalf("the older run has a generation: %+v", r)
+	if r.Generation != "" || r.ParentGeneration != "" || r.InputDigestVersion != 0 || r.InputDigest != "" {
+		t.Fatalf("the older run has a generation or an input digest: %+v", r)
 	}
 	// Timers and leases of tables made before generations (ADR 0097).
 	for _, table := range []string{"kairo_timer", "kairo_lease"} {

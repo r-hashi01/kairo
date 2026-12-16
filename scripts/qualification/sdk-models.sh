@@ -5,18 +5,22 @@
 # model once and writes its traces to a temporary directory, which must be
 # the same as the traces kept in sdk/testdata/models/ (language-common, ADR
 # 0098). Then each SDK replays the kept traces of the models it covers,
-# with its fixed seeds, on its own implementation.
+# with its fixed seeds, on its own implementation. A model an SDK does not
+# replay (recovery, on TypeScript and Python; identity, on Rust) is still
+# checked by TLC against its kept traces.
 #
 # Writing the traces again is another operation, done when a model changes:
 #   scripts/qualification/tlc-sdk-recovery.sh     (writes sdk/testdata/models/recovery)
 #   scripts/qualification/tlc-sdk-generation.sh   (writes sdk/testdata/models/generation)
+#   scripts/qualification/tlc-sdk-identity.sh     (writes sdk/testdata/models/identity)
 #
 #   scripts/qualification/sdk-models.sh [sdk...]   (default: every SDK below)
 #
 # Each SDK named must run its replays: one that runs none (its tests all
 # skipped, or none matched) fails. KAIRO_SDK_PG_DSN (and, for TypeScript,
 # KAIRO_SDK_PG_MODULE: a directory with "pg" installed) makes the
-# TypeScript and Python replays on PostgreSQL required too. KAIRO_PYTHON is
+# TypeScript and Python replays on PostgreSQL required too (TypeScript: of
+# the models in models_ts_pg; its identity replay is on SQLite only). KAIRO_PYTHON is
 # a python3 with wasmtime (and psycopg_pool, for PostgreSQL; default:
 # python3). KAIRO_MODEL_SEEDS sets the seeds per model (default: 30).
 #
@@ -27,9 +31,11 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 sdks=(go ts python rust)
 
 # The models each SDK replays (Rust: ADR 0098, decision 7.4).
-models_go="recovery generation"
-models_ts="generation"
-models_python="generation"
+models_go="recovery generation identity"
+models_ts="generation identity"
+# The TypeScript models also replayed on PostgreSQL.
+models_ts_pg="generation"
+models_python="generation identity"
 models_rust="recovery generation"
 
 work=$(mktemp -d)
@@ -46,6 +52,7 @@ run_go() {
 		case $m in
 		recovery) tests+=(TestSDKRecoveryQualificationModel) ;;
 		generation) tests+=(TestSDKGenerationQualificationModel) ;;
+		identity) tests+=(TestSDKIdentityQualificationModel) ;;
 		*) fail "go: no replay of model $m" ;;
 		esac
 	done
@@ -66,7 +73,7 @@ run_ts() {
 			"src/$m-model.test.ts") >"$log" 2>&1 || { cat "$log" >&2; fail "ts: the $m replays failed"; }
 		grep -E '✔|✖|﹣|^ℹ (tests|pass|fail|skipped)' "$log" || true
 		grep -q "✔ the SDK $m model (SQLite)" "$log" || fail "ts: the $m replays on SQLite did not run"
-		if [ -n "${KAIRO_SDK_PG_DSN:-}" ]; then
+		if [ -n "${KAIRO_SDK_PG_DSN:-}" ] && [[ " $models_ts_pg " == *" $m "* ]]; then
 			grep -q "✔ the SDK $m model (PostgreSQL)" "$log" ||
 				fail "ts: the $m replays on PostgreSQL did not run (KAIRO_SDK_PG_DSN is set; KAIRO_SDK_PG_MODULE?)"
 		fi
@@ -141,7 +148,7 @@ for sdk in "${sdks[@]}"; do
 done
 
 echo "== TLC"
-for m in recovery generation; do
+for m in recovery generation identity; do
 	"$root/scripts/qualification/tlc-sdk-$m.sh" "$work/models/$m" >"$work/tlc-$m.log" 2>&1 ||
 		{ cat "$work/tlc-$m.log" >&2; fail "TLC: the $m model"; }
 	grep -E 'states found|breaks' "$work/tlc-$m.log"

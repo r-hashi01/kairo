@@ -80,6 +80,14 @@ class RunRow:
     # parent's generation when this run was made under it ("": no parent, or
     # made before generations).
     parent_generation: str = ""
+    # The form of input_digest (ADR 0099): 1, the digest of the request the
+    # run was made for (its kind, name and input), 64 lowercase hex digits;
+    # 0, a row of the form before it (written by an SDK that knows neither
+    # column), with no digest, checked by the input it keeps. Both are set
+    # when the run is made and never changed: a row's later writes keep
+    # them, and nothing writes them back.
+    input_digest_version: int = 0
+    input_digest: str = ""  # "": NULL
 
 
 @dataclass
@@ -341,9 +349,12 @@ _DONE_SQL = "('completed', 'failed', 'cancelled')"
 
 #: Columns added to tables made before them (table, column): parent (ADR
 #: 0054), workflow and meta (ADR 0059); created_order (ADR 0083), added after
-#: these; then the generations (ADR 0097; NULL: made before them).
+#: these; then the generations (ADR 0097; NULL: made before them); then the
+#: input digest and its form (ADR 0099; 0 and NULL: a row of the form before
+#: it, which an SDK that does not know the columns still writes).
 _ADDED = (("run", "parent"), ("run", "workflow"), ("run", "meta"))
 _ADDED_GENERATIONS = (("run", "generation"), ("run", "parent_generation"), ("timer", "generation"), ("lease", "generation"))
+_ADDED_DIGEST = (("run", "input_digest_version", "INTEGER NOT NULL DEFAULT 0"), ("run", "input_digest", "TEXT"))
 
 
 def _ddl_removal(p: str) -> list[str]:
@@ -381,29 +392,33 @@ def _removals(p: str, ph: str) -> list[str]:
     ]
 
 
-_RUN_COLS = "id, plan, hash, state, input, status, output, error, seq, created_at, updated_at, parent, workflow, meta, created_order, generation, parent_generation"
+_RUN_COLS = ("id, plan, hash, state, input, status, output, error, seq, created_at, updated_at, parent, workflow, meta, created_order, generation, "
+             "parent_generation, input_digest_version, input_digest")
 _RUN_ORDER = "created_order, created_at, id"
 _MAX_CREATION_ORDER = (1 << 53) - 1
 
 
 def _put(p: str, ph: str) -> str:
     """A new run's row, or the changes to it: workflow and meta are set once
-    (ADR 0059); the generation is the row's (with_run keeps a stored one)."""
-    return (f"INSERT INTO {p}run ({_RUN_COLS}) VALUES ({', '.join([ph] * 17)}) ON CONFLICT (id) DO UPDATE SET "
+    (ADR 0059); the generation is the row's (with_run keeps a stored one).
+    The input digest and its form are written when it is made only: an
+    update does not set them (ADR 0099)."""
+    return (f"INSERT INTO {p}run ({_RUN_COLS}) VALUES ({', '.join([ph] * 19)}) ON CONFLICT (id) DO UPDATE SET "
             "state = excluded.state, status = excluded.status, output = excluded.output, error = excluded.error, "
             "seq = excluded.seq, updated_at = excluded.updated_at, generation = excluded.generation")
 
 
 def _put_args(r: RunRow, seq: int) -> tuple[Any, ...]:
     return (r.id, r.plan, r.hash, r.state, r.input, r.status, r.output, r.error, seq, r.created_at, r.updated_at, r.parent, r.workflow, r.meta,
-            r.created_order, r.generation or None, r.parent_generation or None)
+            r.created_order, r.generation or None, r.parent_generation or None, r.input_digest_version, r.input_digest or None)
 
 
 def _kept(r: RunRow, before: RunRow) -> None:
     """What a row written over before keeps of it: its creation order, its
-    parent's generation, and its generation unless it had none (ADR 0097:
-    then r gives it one)."""
+    parent's generation, its input digest and its form (ADR 0099), and its
+    generation unless it had none (ADR 0097: then r gives it one)."""
     r.created_order, r.parent_generation = before.created_order, before.parent_generation
+    r.input_digest_version, r.input_digest = before.input_digest_version, before.input_digest
     if before.generation:
         r.generation = before.generation
 
@@ -515,7 +530,7 @@ def _row(r: Any) -> RunRow | None:
     if r is None:
         return None
     return RunRow(r[0], r[1], r[2], bytes(r[3]), r[4], r[5], r[6], r[7], int(r[8]), int(r[9]), int(r[10]), r[11], r[12], r[13], int(r[14]),
-                  r[15] or "", r[16] or "")
+                  r[15] or "", r[16] or "", int(r[17] or 0), r[18] or "")
 
 
 def _check_parent(parent: RunRow | None, parent_id: str, child_id: str) -> None:
@@ -588,6 +603,9 @@ class SQLiteStore:
             for t, col in _ADDED_GENERATIONS:
                 if col not in cols[t]:
                     self.db.execute(f"ALTER TABLE {self.p}{t} ADD COLUMN {col} TEXT")
+            for t, col, typ in _ADDED_DIGEST:
+                if col not in cols[t]:
+                    self.db.execute(f"ALTER TABLE {self.p}{t} ADD COLUMN {col} {typ}")
             self.db.execute(f"INSERT INTO {self.p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING")
             for q in _ddl_removal(self.p):
                 self.db.execute(q)
@@ -959,6 +977,8 @@ class PostgresStore:
                     await conn.execute(f"ALTER TABLE {p}run ADD COLUMN IF NOT EXISTS created_order BIGINT NOT NULL DEFAULT 0")
                     for t, col in _ADDED_GENERATIONS:
                         await conn.execute(f"ALTER TABLE {p}{t} ADD COLUMN IF NOT EXISTS {col} TEXT")
+                    for t, col, typ in _ADDED_DIGEST:
+                        await conn.execute(f"ALTER TABLE {p}{t} ADD COLUMN IF NOT EXISTS {col} {typ}")
                     await conn.execute(f"INSERT INTO {p}counter (name, value) VALUES ('run_order', 0) ON CONFLICT (name) DO NOTHING")
                     for q in _ddl_removal(p):
                         await conn.execute(q)
