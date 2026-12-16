@@ -1492,4 +1492,61 @@ describe("#216's review (ADR 0099)", { skip: !hasGo }, () => {
 			await k.close();
 		}
 	});
+
+	// A replay's evaluation can stop (at a call with no record) while a read
+	// of a call made in parallel has not its answer: the calls reached are
+	// given once all reads are answered, not in the order of the answers.
+	test('Replay gives the calls reached in parallel', async () => {
+		const evaluated = gate();
+		let armed = false;
+		let held = false;
+		const base = new SQLiteStore(join(dir, 'replay-parallel.db'));
+		// The first read of a record of w, by the replay, waits until the
+		// evaluation has stopped.
+		const store = new Proxy(base, {
+			get(target, prop) {
+				const value = Reflect.get(target, prop, target) as unknown;
+				if (prop !== 'get') return typeof value === 'function' ? value.bind(target) : value;
+				return async (id: string) => {
+					if (armed && !held && id.startsWith('w/')) {
+						held = true;
+						await evaluated.p;
+					}
+					return target.get(id);
+				};
+			},
+		});
+		const k = await open(store, { mode: 'suspend' });
+		try {
+			let parallel = false;
+			k.defineAction('pay', { effect: 'real', handler: async (n: number) => `paid ${n}` });
+			k.workflow('w', async (ctx) => {
+				if (!parallel) {
+					await ctx.call<string>('pay', 1);
+					throw new WorkflowRetryError('the process stops');
+				}
+				try {
+					return await Promise.all([ctx.call<string>('pay', 1), ctx.call<string>('pay', 2)]);
+				} finally {
+					evaluated.open(); // the evaluation has stopped
+				}
+			});
+			await k.start();
+			await assert.rejects(k.run('w', null, { id: 'w' }), Suspended);
+			parallel = true;
+			armed = true;
+			const res = await k.replay('w');
+			assert.equal(held, true, 'a read was held');
+			assert.equal(res.outcome, 'boundary', JSON.stringify(res));
+			assert.deepEqual([res.boundary?.input, res.boundary?.status], [2, 'missing']);
+			// By input: the order the reads were answered in is not the calls'.
+			const byInput = new Map(res.calls.map((c) => [c.input, [c.status, c.output]]));
+			assert.deepEqual(byInput.get(1), ['completed', 'paid 1']);
+			assert.deepEqual(byInput.get(2), ['missing', undefined]);
+			assert.equal(res.calls.length, 2, JSON.stringify(res.calls));
+		} finally {
+			evaluated.open();
+			await k.close();
+		}
+	});
 });

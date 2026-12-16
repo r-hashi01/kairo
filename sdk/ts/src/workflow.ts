@@ -272,6 +272,20 @@ function stopOf(e: unknown): Error | undefined {
 	for (let i = 0; i < 64 && e instanceof Error; i++, e = e.cause) if (stopsDrive(e)) return e;
 	return undefined;
 }
+
+/**
+ * Whether a drive that ended with e is given back to kairod to be driven
+ * again at once (release retry=true): a retry asked for, or a transient
+ * error, but not one that stopped as such (stopOf), nor a replay that left
+ * its record (ADR 0084). Those wait for an event (a call's result, a child's
+ * end, a signal, a drive of the same id), as ADR 0060 and 0063 decide: kairod
+ * takes retry=true as ready now, and the drive would spin.
+ */
+function releaseRetry(e: unknown): boolean {
+	if (!isWorkflowRetry(e) || stopOf(e)) return false;
+	for (let i = 0; i < 64 && e instanceof Error; i++, e = e.cause) if (e instanceof DivergedError) return false;
+	return true;
+}
 /** kairod's error_code of a run an operator abandoned (ADR 0094). */
 export const CODE_RUN_ABANDONED = 'run_abandoned';
 /**
@@ -479,6 +493,9 @@ class ReplayDrive {
 	cause?: Error;
 	fatal?: unknown;
 	hasFatal = false;
+	/** Reads without their answer yet, and who waits for none (settled). */
+	private reading = 0;
+	private readonly idle: Array<() => void> = [];
 	private readonly rt: Embedded;
 	private readonly root: string;
 	/**
@@ -499,6 +516,25 @@ class ReplayDrive {
 	 * used: the evaluation stops at it (ADR 0099). Nothing is written.
 	 */
 	async read(runId: string, kind: ReplayCall['kind'], name: string, input: unknown, q: RunRequest): Promise<unknown> {
+		this.reading++;
+		try {
+			return await this.readOne(runId, kind, name, input, q);
+		} finally {
+			if (--this.reading === 0) for (const w of this.idle.splice(0)) w();
+		}
+	}
+
+	/**
+	 * Resolves once every read made has its answer. The evaluation is over
+	 * when the function returns, but a read of calls made in parallel may
+	 * still wait for its row: the calls reached would lack it, by the order of
+	 * the answers (ADR 0099).
+	 */
+	async settled(): Promise<void> {
+		while (this.reading > 0) await new Promise<void>((resolve) => this.idle.push(resolve));
+	}
+
+	private async readOne(runId: string, kind: ReplayCall['kind'], name: string, input: unknown, q: RunRequest): Promise<unknown> {
 		if (this.boundary) throw new ReplayBoundaryError(this.boundary, this.cause);
 		let row;
 		try {
@@ -967,7 +1003,7 @@ export class Kairo {
 					await this.runAs(w.name, w.input, claim.run.run_id, claim.run.parent ? { id: claim.run.parent } : undefined);
 					await this.backend.releaseWorkflow(claim);
 				} catch (e) {
-					await this.backend.releaseWorkflow(claim, isWorkflowRetry(e));
+					await this.backend.releaseWorkflow(claim, releaseRetry(e));
 					if (!(e instanceof Suspended) && !(e instanceof KairoError && e.status === 404) && !isWorkflowRetry(e)) throw e;
 				}
 			}
@@ -1593,6 +1629,8 @@ export class Kairo {
 		} finally {
 			this.replayDrives.delete(ctx);
 		}
+		// Parallel reads the evaluation did not wait for are answered first.
+		await drive.settled();
 		if (opts.signal?.aborted) throw new StoppedError(`replay ${id}: stopped`);
 		if (drive.hasFatal) throw drive.fatal;
 		if (drive.boundary) {
@@ -1775,7 +1813,7 @@ export class Kairo {
 			}
 			if (isWorkflowRetry(e)) {
 				if (remote && claim) {
-					await remote.releaseWorkflow(claim, true);
+					await remote.releaseWorkflow(claim, releaseRetry(e));
 					claim = undefined;
 					this.logger.warn('kairo: retrying a workflow after a transient error', { workflow: id, err: e });
 					if (this.suspend) {
