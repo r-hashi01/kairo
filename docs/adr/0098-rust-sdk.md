@@ -196,3 +196,21 @@ Rust の SDK は、次のすべてを満たしたときに受け入れる。こ�
 - [kairo の scripts/qualification/README.md](https://github.com/r-hashi01/kairo/blob/338d7d2/scripts/qualification/README.md)（2026-12-14 確認）：TLC のモデルと、その軌跡の再生。
 - [GitHub Issue #192](https://github.com/r-hashi01/kairo/issues/192)、[#193](https://github.com/r-hashi01/kairo/issues/193)（2026-12-14 確認）：復旧のモデルの反例のもとになった不具合。
 - [GitHub Issue #204](https://github.com/r-hashi01/kairo/issues/204) と [PR #206](https://github.com/r-hashi01/kairo/pull/206)（2026-12-14 確認）：世代の分離のモデルの反例のもとになった不具合と、そのレビューで見つかった 2 件。
+
+## 実装で詰めた詳細（2026-12-15 追記、ADR 0017）
+
+段階 2（メモリの保存先、ワークフローの駆動、アクション、リプレイ）の実装で、決定の範囲の中で次のことを決めた。
+
+- **コアは専用の OS スレッドで動かす（決定項 2）：** wasmtime の WASI preview1 を同期の形で使うと、tokio の実行のスレッドの上で呼んだときに、wasmtime-wasi が内部で tokio の `block_on` を呼んで panic する。
+  - そこで、`kairo.wasm` のインスタンスは専用の OS スレッドに置き、呼び出しをそこへ送って結果を受け取る。
+  - コアの呼び出しは短く純粋なので、1 本のスレッドで足りる。依存は増えない。
+  - 背景に書いた「同期と非同期の両方で動かせる」は wasmtime の性質として正しい。ただし、tokio の上で同期の形のまま呼ぶことはできない。
+- **呼び出し側がやめる手段（決定項 3）：** Rust には Go の `context.Context` に当たるものがない。呼び出し側は、`run` などの future を捨ててやめる。
+  - 待ちモードでは、Go の `ErrStopped` と同じく、ワークフローは続く。
+  - サスペンドモードの駆動の途中で捨てた場合は、駆動の借用を終える操作が走らない。この借用は、プロセスが止まったときと同じく、期限が切れた後にほかの駆動が引き取る。
+- **公開の API の名前（決定項 3、「決定しないこと」の 1 項目め）：** 段階 2 では次の名前にした。段階 5 で配布の前に見直す。
+  - `Kairo`：`Kairo::open(Options)`、`action`、`workflow`、`start`、`run`、`submit`、`await_`、`signal`、`send_signal`、`cancel`、`get`、`children`、`tick`、`close`、`replay`。
+  - ワークフローの `Context`：`call`、`wait_for`、`wait_for_timeout`、`sleep`、`now`、`random`、`child`、`parallel`。
+- **アクションの入力が `null` のとき：** Go は、型のゼロ値として渡す。Rust は、`null` を宣言した型として読む。
+  - `Option`、`()`、`serde_json::Value` なら通る。`String` などは、入力の誤りになる。
+  - 記録される入力（正規化した JSON）と呼び出しの ID は同じなので、言語をまたいだ実行の引き継ぎには影響しない。

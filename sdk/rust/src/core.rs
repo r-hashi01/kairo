@@ -198,8 +198,7 @@ impl Core {
     /// Loads kairo.wasm from its bytes: checks its ABI version and the
     /// exports this SDK calls, then initializes it.
     pub fn from_bytes(bytes: &[u8]) -> Result<Core, CoreError> {
-        let engine = Engine::default();
-        let module = Module::new(&engine, bytes)?;
+        let (engine, module) = compiled(bytes)?;
         let mut linker: Linker<WasiP1Ctx> = Linker::new(&engine);
         p1::add_to_linker_sync(&mut linker, |t| t)?;
         let mut store = Store::new(&engine, WasiCtxBuilder::new().build_p1());
@@ -382,6 +381,29 @@ impl Core {
         let result = serde_json::from_slice(&b[4 + n..])?;
         Ok((state, result))
     }
+}
+
+/// The module of `bytes`, compiled once per process: each runtime opened
+/// on the same kairo.wasm instantiates it again, without compiling it again.
+fn compiled(bytes: &[u8]) -> Result<(Engine, Module), CoreError> {
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Modules = Mutex<HashMap<Vec<u8>, (Engine, Module)>>;
+    static MODULES: OnceLock<Modules> = OnceLock::new();
+    let key = Sha256::digest(bytes).to_vec();
+    // Held while it compiles: runtimes opened at once compile it once.
+    let mut modules = MODULES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = modules.get(&key) {
+        return Ok(m.clone());
+    }
+    let engine = Engine::default();
+    let module = Module::new(&engine, bytes)?;
+    modules.insert(key, (engine.clone(), module.clone()));
+    Ok((engine, module))
 }
 
 fn is_zero_u32(v: &u32) -> bool {
