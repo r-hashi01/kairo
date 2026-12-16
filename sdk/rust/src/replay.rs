@@ -116,7 +116,10 @@ impl ReplayDrive {
         // its first call, however its branches were polled: the calls reached
         // in parallel are all in the outcome, not only those read before a
         // branch beside them stopped.
-        let pass = c.0.replay_pass.swap(false, Ordering::SeqCst);
+        let pass =
+            c.0.replay_pass
+                .as_ref()
+                .is_some_and(|p| p.swap(false, Ordering::SeqCst));
         {
             let s = self.lock();
             if let Some(b) = &s.boundary {
