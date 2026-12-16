@@ -3,10 +3,12 @@ package kairo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -43,6 +45,10 @@ type Context struct {
 	// div checks that this drive's replay keeps to its record before a
 	// call with an effect is made (ADR 0084); nil in Replay.
 	div *divergence
+	// replayPass: this branch of Parallel started in a Replay before it had
+	// stopped, so its first call is read even if a branch beside it stopped
+	// the evaluation first (see replayDrive.call).
+	replayPass atomic.Bool
 }
 
 // keepsToRecord notes that the drive makes call id, and, for a call with
@@ -72,6 +78,41 @@ func (c *Context) refuse(err error) error {
 		return err
 	}
 	return c.div.fix(err)
+}
+
+// lostCall is err, of call runID (an action's call, a wait or a child
+// workflow), as this drive takes it. The call's run gone, another run of
+// its id there now (errStaleRun), or its result no longer kept
+// (ErrResultLost), is the call's result lost, unless the run of the
+// workflow driven is gone too (its drive is then of an earlier run: err).
+// The call is not made again, and the workflow is not failed for it: as a
+// replay that left its record (ADR 0084), the drive stops, every later call
+// and its end reporting a ResultLostError of the call.
+func (c *Context) lostCall(runID string, err error) error {
+	if err == nil || retryWorkflow(err) {
+		return err
+	}
+	reason := ReasonNotKept
+	switch {
+	case errors.Is(err, errStaleRun):
+		reason = ReasonRunReplaced
+		if c.k.remote != nil || c.gen == "" {
+			return err
+		}
+		if _, gerr := c.k.rt.getGen(c, c.id, c.gen); gerr != nil {
+			if errors.Is(gerr, errStaleRun) {
+				return err // the workflow's own run is gone
+			}
+			return gerr
+		}
+	case !errors.Is(err, ErrResultLost):
+		return err
+	default:
+		if lost := (*ResultLostError)(nil); errors.As(err, &lost) && lost.Reason != "" {
+			reason = lost.Reason // a child's own result lost
+		}
+	}
+	return c.refuse(&ResultLostError{Workflow: c.id, Call: runID, Reason: reason})
 }
 
 // ID is the workflow's execution id.
@@ -230,10 +271,12 @@ func Child[O any](ctx *Context, name string, in any) (O, error) {
 	} else if err = ctx.keepsToRecord(id, true); err == nil {
 		out, err = ctx.k.runChildAs(ctx, name, raw, id, ctx.id, ctx.gen, ctx.cancelled)
 		if refused(err) && !retryWorkflow(err) {
-			// The child reached was started for another request (ADR 0099);
-			// one its own drive refused comes as a retry of it, and is its.
+			// The child reached was started for another request (ADR 0099),
+			// or is not driven here by its call-id rule (ADR 0101); one its
+			// own drive refused comes as a retry of it, and is its.
 			err = ctx.refuse(err)
 		}
+		err = ctx.lostCall(id, err)
 	}
 	if err != nil {
 		return zero, err
@@ -257,6 +300,10 @@ func Parallel(ctx *Context, fns ...func(ctx *Context) error) error {
 	if root == nil {
 		root = ctx
 	}
+	// Whether the Replay had stopped when Parallel began, decided once: a
+	// branch started earlier in this loop may stop it before a later one is
+	// made, and every branch began before it stopped.
+	replayPass := ctx.replay != nil && !ctx.replay.stopped()
 	for i, fn := range fns {
 		lane := "p" + strconv.Itoa(i)
 		if k > 0 {
@@ -266,6 +313,9 @@ func Parallel(ctx *Context, fns ...func(ctx *Context) error) error {
 			lane = ctx.lane + "." + lane
 		}
 		branch := &Context{Context: ctx.Context, k: ctx.k, id: ctx.id, gen: ctx.gen, replay: ctx.replay, lane: lane, seen: map[string]int{}, cancelled: ctx.cancelled, root: root, div: ctx.div}
+		if replayPass {
+			branch.replayPass.Store(true)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

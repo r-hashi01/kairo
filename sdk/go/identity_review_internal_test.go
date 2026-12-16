@@ -533,7 +533,8 @@ func TestCallWaitedForIsTheCallChecked(t *testing.T) {
 	}
 	defer k.Close()
 	gate := make(chan struct{})
-	defer close(gate)
+	var release sync.Once
+	defer release.Do(func() { close(gate) })
 	var paid atomic.Int32
 	Action(k, "pay", Unprotected, func(_ *TaskContext, _ int) (string, error) {
 		n := paid.Add(1)
@@ -574,8 +575,27 @@ func TestCallWaitedForIsTheCallChecked(t *testing.T) {
 	if _, err := k.rt.run(ctx, planCall+"pay", map[string]any{"in": 1}, pay, runSpec{parent: "w", parentGen: w.Generation, request: q}); err != nil {
 		t.Fatal(err)
 	}
-	// What the drive's call gives, once the other run settled.
-	if c := <-got; c.out == "paid #2" || !errors.Is(c.err, errStaleRun) {
+	// What the drive's call gives, once the other run settled: the call's
+	// result lost, told apart from the workflow's (ADR 0099).
+	c := <-got
+	var lost *ResultLostError
+	if c.out == "paid #2" || !errors.Is(c.err, ErrResultLost) || !errors.As(c.err, &lost) || lost.Call != pay || lost.Workflow != "w" || lost.Reason != ReasonRunReplaced ||
+		!strings.Contains(c.err.Error(), pay) || !strings.Contains(c.err.Error(), "workflow w") {
 		t.Fatalf("the call gave %q, %v", c.out, c.err)
+	}
+	// The workflow returned it: it is not failed for it, and the call is
+	// not made again.
+	waitCondition(t, func() bool {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		return len(k.driving) == 0
+	})
+	release.Do(func() { close(gate) })
+	k.rt.idle()
+	if ri, err := k.Get(ctx, "w"); err != nil || ri.Finished() {
+		t.Fatalf("the workflow: %+v, %v", ri, err)
+	}
+	if paid.Load() != 2 {
+		t.Fatalf("paid %d times", paid.Load())
 	}
 }

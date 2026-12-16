@@ -35,6 +35,41 @@ var ErrNeedsEmbedded = errors.New("kairo: this needs the embedded runtime (Open)
 // for this one.
 var ErrResultLost = errors.New("kairo: the run finished, but its result is no longer kept")
 
+// ResultLostError says whose result is lost (ErrResultLost), and why:
+// workflow Workflow's own (Call empty), or that of a call Workflow made,
+// Call (the run id of an action's call, a wait or a child workflow).
+// Reason is ReasonRunReplaced or ReasonNotKept.
+//
+// A call's result lost does not fail the workflow, and the call is not
+// made again automatically (its effect would be twice): the drive stops
+// before it makes anything more, as one that left its record does (ADR
+// 0084). The workflow stays unfinished, observed as run.stuck as it is
+// driven again (a lease period later), until it is cancelled (the README
+// says how to go on).
+type ResultLostError struct {
+	Workflow string
+	Call     string
+	Reason   string
+}
+
+// Reasons a result is lost (ResultLostError.Reason).
+const (
+	// ReasonRunReplaced: the run is gone, another run of its id in its
+	// place (ADR 0097).
+	ReasonRunReplaced = "its run is gone, another run of its id in its place"
+	// ReasonNotKept: the run finished, but its result is no longer kept.
+	ReasonNotKept = "its result is no longer kept"
+)
+
+func (e *ResultLostError) Error() string {
+	if e.Call == "" {
+		return fmt.Sprintf("workflow %s: %v (%s)", e.Workflow, ErrResultLost, e.Reason)
+	}
+	return fmt.Sprintf("kairo: the result of call %s of workflow %s is lost: %s; the workflow is not failed for it, and the call is not made again automatically: cancel the workflow to end it", e.Call, e.Workflow, e.Reason)
+}
+
+func (e *ResultLostError) Is(target error) bool { return target == ErrResultLost }
+
 // CodeRunAbandoned is kairod's error_code of a run an operator abandoned
 // because its state could not be restored (ADR 0094).
 const CodeRunAbandoned = "run_abandoned"
@@ -832,7 +867,7 @@ func (k *Kairo) driveRemoteClaim(ctx context.Context, claim remoteDriveClaim) {
 		_ = k.remote.release(context.Background(), claim, true)
 		return
 	}
-	if releaseErr := k.remote.release(context.Background(), claim, retryWorkflow(err)); releaseErr != nil {
+	if releaseErr := k.remote.release(context.Background(), claim, retryDrive(err)); releaseErr != nil {
 		k.rt.logger.Warn("kairo: releasing a workflow claim", "workflow", claim.Run.RunID, "err", releaseErr)
 	}
 	if err != nil && !errors.Is(err, ErrSuspended) && !errors.Is(err, errUnknownPlan) && !retryWorkflow(err) && !errors.Is(err, ErrCancelled) {

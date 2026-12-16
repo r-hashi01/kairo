@@ -999,7 +999,9 @@ func testResultIsOfTheRunChecked(t *testing.T, open Opener) {
 			}
 			hooked.armed.Store(true)
 			out, err := kairo.Run[string](context.WithValue(ctx, submissionKey{}, true), k, "echo", "first", kairo.WithID(id))
-			if !errors.Is(err, kairo.ErrResultLost) {
+			var lost *kairo.ResultLostError
+			if !errors.Is(err, kairo.ErrResultLost) || !errors.As(err, &lost) || lost.Workflow != id || lost.Call != "" {
+				// The workflow's own result lost, not a call's (ADR 0099).
 				t.Fatalf("the submission checked with run 1: %q, %v", out, err)
 			}
 			if hooked.armed.Load() {
