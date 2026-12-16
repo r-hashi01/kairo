@@ -46,6 +46,38 @@ func SDKPlan(plan string) (kind, name string, ok bool) {
 	return "", "", false
 }
 
+// StartRecord is a workflow run's input, its start record: the workflow,
+// its version ("": none), its input's JSON text, and whether it was
+// attached to a parent from outside (ADR 0065).
+type StartRecord struct {
+	Workflow       string
+	Version        string
+	Input          json.RawMessage
+	ExternalParent bool
+}
+
+// ReadStartRecord reads a workflow run's start record by its members'
+// exact names, the last of a name twice, as JavaScript and Python read
+// them: not as encoding/json fills a struct, matching a name whatever its
+// case. ok is false without the workflow's name, or without its input:
+// every start record holds its input, null when there is none (ADR 0102,
+// decision 4). A version that is not a string is none, as in every SDK.
+func ReadStartRecord(input []byte) (StartRecord, bool) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(input, &m) != nil || m == nil {
+		return StartRecord{}, false
+	}
+	var r StartRecord
+	in, ok := m["input"] // null: "null"; missing: not read
+	if json.Unmarshal(m["workflow"], &r.Workflow) != nil || r.Workflow == "" || !ok {
+		return StartRecord{}, false
+	}
+	r.Input = in
+	_ = json.Unmarshal(m["version"], &r.Version)
+	r.ExternalParent = string(m["external_parent"]) == "true"
+	return r, true
+}
+
 // RequestOf is the request a run of plan with input (the run's input, as
 // submitted) was made for. ok is false when plan is not an SDK's or input
 // cannot be read:
@@ -60,20 +92,17 @@ func RequestOf(plan string, input []byte) (Request, bool) {
 	if !ok {
 		return Request{}, false
 	}
-	// Its members by their exact names, the last of a name twice, as
-	// JavaScript and Python read them: not as encoding/json fills a
-	// struct, matching a name whatever its case.
+	if kind == KindWorkflow {
+		r, ok := ReadStartRecord(input)
+		if !ok {
+			return Request{}, false
+		}
+		return Request{Kind: kind, Name: r.Workflow, Input: r.Input}, true
+	}
+	// Its members by their exact names, as a start record's (ReadStartRecord).
 	var m map[string]json.RawMessage
 	if json.Unmarshal(input, &m) != nil || m == nil {
 		return Request{}, false
-	}
-	if kind == KindWorkflow {
-		var workflow string
-		in, ok := m["input"] // null: "null"; missing: not read
-		if json.Unmarshal(m["workflow"], &workflow) != nil || workflow == "" || !ok {
-			return Request{}, false
-		}
-		return Request{Kind: kind, Name: workflow, Input: in}, true
 	}
 	var destination *string
 	if d, ok := m["destination"]; ok && json.Unmarshal(d, &destination) != nil {

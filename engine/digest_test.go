@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/r-hashi01/kairo/core"
 	"github.com/r-hashi01/kairo/internal/inputdigest"
@@ -206,5 +207,19 @@ func TestFinishedRunAnswersItsDigestBeforeItsEndIsDurable(t *testing.T) {
 	r.done = true // its end held until durable (shard.done)
 	if ri := (&shard{}).info(r); ri.InputDigestVersion != 1 || ri.InputDigest != want {
 		t.Fatalf("finished: %d %q, want 1 %q", ri.InputDigestVersion, ri.InputDigest, want)
+	}
+}
+
+// A submission that finds a finished run answers with that run's
+// generation, read with it: not none, when its marker expires between two
+// reads (each read takes the time anew).
+func TestSubmissionFindingAMarkerAnswersItsGeneration(t *testing.T) {
+	gen := runGen{1}
+	ms := int64(1999) // the marker is due until 2000; each reading of the clock is 1ms later
+	e := &Engine{cfg: Config{IdempotencyTTL: time.Second, Now: func() time.Time { ms++; return time.UnixMilli(ms) }},
+		shards: []*shard{{doneLog: &doneLog{idx: doneIndex{m: map[string]doneEntry{"x": {at: 1000, known: true, run: gen}}}}}}}
+	r, err := e.submitID(context.Background(), SubmitRequest{}, nil, TierFile, "x", false)
+	if err != nil || !r.Existing || r.Generation != gen.public() {
+		t.Fatalf("submitted: %+v %v; want existing, generation %s", r, err, gen.public())
 	}
 }

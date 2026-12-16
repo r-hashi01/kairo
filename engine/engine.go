@@ -1016,28 +1016,25 @@ func (e *Engine) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, e
 }
 
 func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, tier Tier, id string, generated bool) (SubmitResult, error) {
+	// The finished run of id, read once: its parent and generation are of
+	// the record found, not of another read when that one has expired.
+	var parent string
+	var gen runGen
 	e.waitMu.Lock()
-	_, done := e.finished[id]
+	ri, done := e.finished[id]
+	if done {
+		parent, gen = ri.Parent, ri.gen
+	}
 	e.waitMu.Unlock()
 	if !done {
-		_, done = e.marker(id)
+		var en doneEntry
+		if en, done = e.marker(id); done {
+			parent, gen = en.parent, en.answering()
+		}
 	}
 	if done {
 		if generated {
 			return SubmitResult{}, errGeneratedRunIDCollision
-		}
-		var parent string
-		var gen runGen
-		e.waitMu.Lock()
-		ri, finished := e.finished[id]
-		if finished {
-			parent, gen = ri.Parent, ri.gen
-		}
-		e.waitMu.Unlock()
-		if !finished {
-			if en, ok := e.marker(id); ok {
-				parent, gen = en.parent, en.answering()
-			}
 		}
 		if req.Parent != "" && req.Parent != parent {
 			return SubmitResult{}, ErrParentUnavailable
