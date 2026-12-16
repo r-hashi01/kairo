@@ -201,7 +201,7 @@ go test -race -tags qualification ./sdk/go -run '^TestSDKGenerationQualification
 
 ### Rust での再生（ADR 0098 の決定項 7 の 4）
 
-Rust の SDK（`sdk/rust/tests/models.rs`）は、世代と復旧の 2 つのモデルを再生します。軌跡は 7 本（世代 4、復旧 3）で、両方のモデルの固定シードも流します。
+Rust の SDK（`sdk/rust/tests/models.rs`）は、世代と復旧の 2 つのモデルを再生します。軌跡は 7 本（世代 4、復旧 3）で、両方のモデルの固定シードも流します。実行の同一性のモデル（ADR 0099）の再生は、下の「範囲」にあります。
 
 - **流す条件：** `KAIRO_QUALIFICATION=1` のときだけ流れます。
 - **世界：** 世代のモデルは Go の `TestSDKGenerationQualificationModel` と、復旧のモデルは `TestSDKRecoveryQualificationModel` と同じです。
@@ -314,9 +314,10 @@ scripts/qualification/tlc-sdk-identity.sh   # 検査し、21 本の軌跡を sdk
 
 ### 範囲
 
-- 再生は、Go・TypeScript・Python の SDK（埋め込み）がつないでいます（`sdk/go/identity_model_test.go`、`sdk/ts/src/identity-model.test.ts`、`sdk/python/tests/test_identity_model.py`）。
+- 再生は、Go・TypeScript・Python・Rust の SDK（埋め込み）がつないでいます（`sdk/go/identity_model_test.go`、`sdk/ts/src/identity-model.test.ts`、`sdk/python/tests/test_identity_model.py`、`sdk/rust/tests/models/identity.rs`）。
   - TypeScript の数は 9007199254740993（big2）を持てません。投入は入力を `JSON.rawJSON` で正確なテキストとして渡し、W の関数は、駆動する実行の行から入力のテキストを読み、与えられた値がその数であることを確かめてから、そのテキストで P を呼びます（Go の `json.Number` と同じく、数を失わない関数）。再生は SQLite（メモリ）で、2 つのプロセスが 1 つの接続を共有します。
   - Python には synctest がありません。「すべての処理が待ちに入った」ことは、イベントループに実行を待つ処理が数ターン続けてなく、近いうちに期限の来るタイマーもなく、手順のスレッドがゲートで止まったハンドラーのものだけであることで確かめます。その時点で結果が返っていなければ、時刻の上限によらずに失敗にします。保存先は SQLite のファイルです（Go はメモリの保存先だけで再生します）。
+  - Rust は Go と同じ写し方で、21 本と固定シードを再生します。
 - 埋め込み SDK は、終わった呼び出しの入力を木を消すまで持ち、投入と照合は 1 つのトランザクションです。そのため、`NoKeepDigest`・`NoSameGen`・`NoSameGenAlways`（2 本）と、旧い形式の記録の 2 本（`NoLegacyException`・`CompletesLegacy`）は、kairod に接続する形の軌跡です。
   - 世代の入れ替わりのすべてが kairod に固有なのではありません。照合（合流）と結果の返却の間の入れ替わり（`NoCheckReturnGen` の 2 本）は、埋め込み SDK でも起きます。投入と照合が 1 つのトランザクションでも、結果の取得と返却はその後に行うためです。埋め込み SDK の再生でも、この 2 本の契約を検証します。
   - Go・TypeScript・Python の再生では、これらも埋め込みでの写し（再起動で入力を失わない、投入と照合を `submit` で 1 度に行う、旧い形式の記録は入力を持つ）で流し、4 つの不変条件が成り立つことを確かめます。破られる契約（終了マーカーだけが残る記録、送信と読み出しの間の世代の確認）の検証は、kairod に接続する形（段階 4）で行います。
@@ -481,8 +482,8 @@ KAIRO_SDK_PG_DSN=... KAIRO_SDK_PG_MODULE=... KAIRO_PYTHON=... scripts/qualificat
   - Go は、復旧・世代・実行の同一性の 3 つのモデルを受け持ちます。
   - TypeScript は、世代と実行の同一性のモデルを受け持ちます。実行の同一性の再生は SQLite だけで、`KAIRO_SDK_PG_DSN` を付けても PostgreSQL での再生は求めません（`models_ts_pg`）。
   - Python は、世代と実行の同一性の 2 つのモデルを受け持ちます。
-  - Rust は、復旧と世代の 2 つのモデルを受け持ちます。実行の同一性のモデルは、まだ再生しません（TLC の検査だけ）。
-- **SDK の足し方：** `run_<sdk>` の関数と、受け持つモデルの一覧を 1 つずつ足すだけです。Rust の SDK（ADR 0098）は、この形で足しました（`run_rust`。復旧と世代の 2 つのモデルを受け持ちます）。
+  - Rust は、復旧・世代・実行の同一性の 3 つのモデルを受け持ちます。
+- **SDK の足し方：** `run_<sdk>` の関数と、受け持つモデルの一覧を 1 つずつ足すだけです。Rust の SDK（ADR 0098）は、この形で足しました（`run_rust`。復旧・世代・実行の同一性の 3 つのモデルを受け持ちます）。
 - **軌跡の置き場所：** 軌跡は言語に依らないので、`sdk/testdata/models/` に置きます。呼び出しの ID の正解（`sdk/testdata/callids.jsonl`）と同じ扱いです。
 
 ## 入力の照合用ダイジェストを 4 つの SDK でそろえる（`sdk-digests.sh`、ADR 0099）

@@ -6,8 +6,8 @@
 # the same as the traces kept in sdk/testdata/models/ (language-common, ADR
 # 0098). Then each SDK replays the kept traces of the models it covers,
 # with its fixed seeds, on its own implementation. A model an SDK does not
-# replay (recovery, on TypeScript and Python; identity, on Rust) is still
-# checked by TLC against its kept traces.
+# replay (recovery, on TypeScript and Python) is still checked by TLC
+# against its kept traces.
 #
 # Writing the traces again is another operation, done when a model changes:
 #   scripts/qualification/tlc-sdk-recovery.sh     (writes sdk/testdata/models/recovery)
@@ -36,7 +36,7 @@ models_ts="generation identity"
 # The TypeScript models also replayed on PostgreSQL.
 models_ts_pg="generation"
 models_python="generation identity"
-models_rust="recovery generation"
+models_rust="recovery generation identity"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -106,7 +106,7 @@ run_rust() {
 	local tests=() log=$work/rust.log
 	for m in $models_rust; do
 		case $m in
-		recovery | generation) tests+=("${m}_model") ;;
+		recovery | generation | identity) tests+=("${m}_model") ;;
 		*) fail "rust: no replay of model $m" ;;
 		esac
 	done

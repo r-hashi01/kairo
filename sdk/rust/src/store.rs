@@ -47,6 +47,16 @@ pub struct RunRow {
     /// Parent's generation when this run was made under it (empty: no
     /// parent, or made before generations).
     pub parent_generation: String,
+    /// The form of `input_digest` (ADR 0099): 1, the digest of the request
+    /// the run was made for (its kind, name and input), 64 lowercase hex
+    /// digits; 0, a row of the form before it (written by an SDK that knows
+    /// neither column), with no digest, checked by the input it keeps. Both
+    /// are set when the run is made and never changed: a row's later writes
+    /// keep them, and nothing writes them back. The other SDKs' columns
+    /// `input_digest_version` and `input_digest`.
+    pub input_digest_version: i64,
+    /// None: NULL.
+    pub input_digest: Option<String>,
 }
 
 pub(crate) const MAX_CREATION_ORDER: i64 = (1 << 53) - 1;
@@ -241,6 +251,7 @@ pub(crate) fn store_retry(err: Error) -> Error {
     if err.is_parent_unavailable()
         || err.is_children_unsettled()
         || err.is_stale_run()
+        || err.is_refused()
         || err.is_retry()
     {
         return err;

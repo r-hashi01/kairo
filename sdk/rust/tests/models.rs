@@ -1,8 +1,10 @@
 //! The SDK domain models (scripts/qualification/tla/Sdk*.tla) replayed on
 //! the Rust runtime (ADR 0098, decision 7.4), as the Go SDK replays them
-//! (sdk/go/generation_model_test.go, recovery_model_test.go): their TLC
+//! (sdk/go/generation_model_test.go, recovery_model_test.go,
+//! identity_model_test.go): their TLC
 //! traces (sdk/testdata/models/, each required by name) and fixed seeds of
-//! the same environment operations (KAIRO_MODEL_SEEDS, default 30).
+//! the same environment operations (KAIRO_MODEL_SEEDS, default 30). The run
+//! identity model (ADR 0099) is in models/identity.rs.
 //!
 //! They run only with KAIRO_QUALIFICATION=1 (Go's qualification tag), and
 //! need the feature `qualification` (the runtime's task counts): with
@@ -52,6 +54,18 @@ fn recovery_model() {
     }
 }
 
+#[test]
+fn identity_model() {
+    if enabled("identity") {
+        #[cfg(feature = "qualification")]
+        identity::identity_model();
+    }
+}
+
+#[cfg(feature = "qualification")]
+#[path = "models/identity.rs"]
+mod identity;
+
 #[cfg(feature = "qualification")]
 mod replay {
     use super::common;
@@ -65,7 +79,7 @@ mod replay {
     use std::time::Duration;
     use tokio::sync::Semaphore;
 
-    fn seeds() -> u64 {
+    pub(crate) fn seeds() -> u64 {
         std::env::var("KAIRO_MODEL_SEEDS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -91,7 +105,7 @@ mod replay {
     }
 
     /// Runs f in a runtime of its own on paused time (a bubble).
-    fn bubble<F: Future>(f: F) -> F::Output {
+    pub(crate) fn bubble<F: Future>(f: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .start_paused(true)
@@ -101,14 +115,14 @@ mod replay {
     }
 
     /// Lets the processes go on, at the end (nothing is checked after it).
-    async fn quiet() {
+    pub(crate) async fn quiet() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
     /// The handlers of a world's actions: entered, waiting at their gate (or
     /// for their step's cancellation), and returned.
     #[derive(Default)]
-    struct Handlers {
+    pub(crate) struct Handlers {
         entered: AtomicI64,
         at_gate: AtomicI64,
         returned: AtomicI64,
@@ -116,18 +130,18 @@ mod replay {
 
     impl Handlers {
         /// A handler's body waiting at its gate: counted as such.
-        async fn at_gate<F: Future>(&self, f: F) -> F::Output {
+        pub(crate) async fn at_gate<F: Future>(&self, f: F) -> F::Output {
             self.at_gate.fetch_add(1, Ordering::SeqCst);
             let out = f.await;
             self.at_gate.fetch_sub(1, Ordering::SeqCst);
             out
         }
 
-        fn enter(&self) {
+        pub(crate) fn enter(&self) {
             self.entered.fetch_add(1, Ordering::SeqCst);
         }
 
-        fn leave(&self) {
+        pub(crate) fn leave(&self) {
             self.returned.fetch_add(1, Ordering::SeqCst);
         }
 
@@ -153,7 +167,7 @@ mod replay {
     /// takes: at_rest returns on the count. The clock moves, a millisecond at a
     /// time and at most 30 s (below any timer of the models), only while a
     /// handler still runs with every task waiting: it waits for time (sleeps).
-    async fn settle(ks: &[Kairo], handlers: &Handlers) -> Result<(), String> {
+    pub(crate) async fn settle(ks: &[Kairo], handlers: &Handlers) -> Result<(), String> {
         let mut waited = 0;
         loop {
             for k in ks {
@@ -179,10 +193,10 @@ mod replay {
     }
 
     /// A small PCG (the seeds' operations; Go's math/rand gives others).
-    struct Rng(u64, u64);
+    pub(crate) struct Rng(u64, u64);
 
     impl Rng {
-        fn new(seed: u64, stream: u64) -> Rng {
+        pub(crate) fn new(seed: u64, stream: u64) -> Rng {
             let mut r = Rng(0, (stream << 1) | 1);
             r.next();
             r.0 = r.0.wrapping_add(seed);
@@ -195,12 +209,12 @@ mod replay {
             let x = (((old >> 18) ^ old) >> 27) as u32;
             x.rotate_right((old >> 59) as u32)
         }
-        fn below(&mut self, n: usize) -> usize {
+        pub(crate) fn below(&mut self, n: usize) -> usize {
             (self.next() as usize) % n
         }
     }
 
-    fn message(p: &Box<dyn std::any::Any + Send>) -> String {
+    pub(crate) fn message(p: &Box<dyn std::any::Any + Send>) -> String {
         p.downcast_ref::<String>()
             .cloned()
             .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
@@ -208,7 +222,7 @@ mod replay {
     }
 
     /// Runs a trace; its failure is noted, and the others still run.
-    fn report(failed: &mut Vec<String>, what: &str, f: impl FnOnce()) {
+    pub(crate) fn report(failed: &mut Vec<String>, what: &str, f: impl FnOnce()) {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
             Ok(()) => println!("the SDK {what} passed"),
             Err(p) => {

@@ -125,6 +125,18 @@ impl Logged {
     pub fn has(&self, part: &str) -> bool {
         self.0.lock().unwrap().iter().any(|m| m.contains(part))
     }
+    /// How many lines logged have part.
+    pub fn count(&self, part: &str) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.contains(part))
+            .count()
+    }
+    pub fn all(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
 }
 
 /// A store over another, as the Go suite's wrappers: `dead` fails what a
