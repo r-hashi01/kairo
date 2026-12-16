@@ -112,6 +112,24 @@ With either backend, calls and child workflows belong to their parent's tree. A 
 
 `progress` reads the tree and its recorded events in one read-only transaction and changes nothing (ADR 0088). It returns only what was recorded: the attempt of each outcome, a failure's message, type (`process_lost`: the process running the attempt stopped), whether it was retryable or unknown, a signal's name, a wait's deadline. An attempt's start is recorded only for real steps (`dispatched`), and each event's `at` is the clock of the process that applied it. It needs the embedded runtime, on a store with `tree` (`SQLiteStore`, `PostgresStore`); a run that is not there, or was removed with its finished tree, throws a 404 `KairoError`.
 
+### Call ids across releases, and lost results
+
+A workflow's call ids are made with one rule from its start to its end (ADR 0101). A new run keeps `"call_id_rule": 1` in its start record: a call's id is of its input's JSON text (a `Date` is its ISO string), as in every kairo SDK. A run started by a release before it keeps no version, and goes on with this SDK's rule of then (an object is walked by its own keys: a `Date` is `{}`), so that its recorded calls keep their ids.
+
+- **Upgrading:** do not run processes of this release and of an earlier one on the same store at once: the earlier one drives new runs with its old rule. A run of no version is driven with this SDK's old rule; if Go or Python started it, or will take it over, and a call's input has a `toJSON` (a `Date`) or a function-valued key, the two rules differ: let the language that started each such run finish it.
+- **A rule version unknown here** (a later release's) is not driven or replayed, and nothing of the run changes. Driving and reading are told apart:
+  - `run` and `submit` drive the run they join, so for an unfinished run of such a version they throw `CallIdRuleError` (`kind: 'call_id_rule_unknown'`) at once, in either mode. A finished one's result is given as any other's.
+  - `result` only reads: it waits for the run (wait mode) until a process of its version finishes it. `children` and `progress` read it too.
+  - A drive from the store (its lease expired, a call of it settled) stops so, reported as `run.stuck`; suspend mode throws `Suspended` whose `cause` is the error. A child of such a version stops its parent's drive so, failing neither.
+  - `replay` returns `outcome: 'boundary'` with the error.
+
+`ResultLostError` tells whose result kairo no longer keeps (`lost`, `runId`, `workflowId`, `reason`):
+
+- **`lost: 'workflow'`:** the result of the workflow asked for (`run`, `result`). The run the request made or joined finished and was removed, or kairod no longer keeps its result. No other run's result is given for it.
+- **`lost: 'call'`:** the result of call `runId` (an action call, a child workflow, a wait) that workflow `workflowId` made. The workflow is not failed for it, and the call is not made again, even if the workflow catches the error: the drive stops as a replay that left its record does, is reported as `run.stuck` (with both ids and why), and is replayed again a lease period later. Nothing makes the call again automatically.
+
+To recover from a lost call's result, find out from the system the call acted on whether it took effect. Then cancel the workflow (`k.cancel(workflowId)`) and, if the work is still to be done, start it again under a new id.
+
 ### The run viewer
 
 `kairo-view` shows the workflows in a database in the browser: each workflow's calls on a time line, with attempts that failed, were interrupted because their process stopped, or wait; their inputs and outputs; and it updates while the page is open. It reads only through `list` and `progress`, and it can send a signal to a wait, resolve a call stopped for review, and cancel a workflow, through `signal`, `resolve`/`resolveFailed` and `cancel`. It does not drive workflows: the processes that run them take up what it sends.
@@ -159,7 +177,7 @@ const k = new Kairo({ backend, observe: (o) => metrics.record(o) });
 | `run.settled` | A run completed, failed, was cancelled, or stopped for review (`blocked`) | `status`, `error` |
 | `step.started` | A step's handler is about to run | `action`, `stepId`, `attempt` |
 | `step.finished` | It returned; also when an outcome comes on the callback (no `duration`) | `status` (`StepStatus`: `ok`, `retryable`, `failed`, `unknown`, `waiting`, `pending`), `error`, `duration` (ms) |
-| `run.stuck` | A tick could not take a run on (its event waits a lease period; the other runs go on) | `error` |
+| `run.stuck` | A tick could not take a run on (its event waits a lease period; the other runs go on), or a workflow's drive stopped without an outcome: a replay that left its record, a call's result lost, a call-id rule version unknown here | `error` |
 
 With kairod (`HttpBackend`), only `step.started` and `step.finished` of the steps this process's worker runs are observed: runs are kairod's.
 

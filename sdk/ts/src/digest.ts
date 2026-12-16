@@ -55,7 +55,7 @@ const LONE_SURROGATE = /\p{Surrogate}/u;
  * same as a name that has U+FFFD itself. Every SDK rejects them with the same
  * kind (Go: bytes that are not UTF-8; a Rust &str cannot hold one).
  */
-function checkRequest(kind: string, name: string, destination: string | null): void {
+export function checkRequest(kind: string, name: string, destination: string | null): void {
 	for (const [field, s] of [['kind', kind], ['name', name], ['destination', destination]] as const) {
 		if (s !== null && LONE_SURROGATE.test(s)) throw new InputError('request_not_unicode', `${field} ${JSON.stringify(s)} has a surrogate not in a pair`);
 	}
