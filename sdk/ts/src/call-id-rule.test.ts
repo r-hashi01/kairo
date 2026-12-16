@@ -49,16 +49,6 @@ before(() => {
 after(() => rmSync(dir, { recursive: true, force: true }));
 
 const quiet = { warn: () => {}, error: () => {} };
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/** Waits until cond holds; the bound is only against a hang, reported with what. */
-async function waitUntil(cond: () => boolean | Promise<boolean>, what: string): Promise<void> {
-	for (let i = 0; i < 1000; i++) {
-		if (await cond()) return;
-		await sleep(10);
-	}
-	throw new Error(`not reached: ${what}`);
-}
 const ISO = '1970-01-01T00:00:00.000Z';
 const CALL = 'kairo.call/act';
 
@@ -156,6 +146,8 @@ interface World {
 	/** The JSON text each effect of act here was given, in order. */
 	effects: string[];
 	stuck: Observation[];
+	/** The process's store operations: begun (ops) and not yet over (busy). */
+	io: { ops: number; busy: number };
 }
 
 /** Effects of act made in this file, in any process: the n-th gives "#n". */
@@ -168,14 +160,73 @@ let effectsMade = 0;
 async function world(s: Store, opts: KairoOptions = {}, define?: (k: Kairo) => void, workflows = true, leaseMs = 60_000): Promise<World> {
 	const effects: string[] = [];
 	const stuck: Observation[] = [];
-	const backend = await EmbeddedBackend.open({ store: s, wasm, leaseMs });
+	const io = { ops: 0, busy: 0 };
+	const counted = new Proxy(s, {
+		get(target, prop) {
+			const value = Reflect.get(target, prop, target) as unknown;
+			if (typeof value !== 'function') return value;
+			return (...args: unknown[]) => {
+				io.ops++;
+				io.busy++;
+				try {
+					const r = (value as (...a: unknown[]) => unknown).apply(target, args);
+					if (r instanceof Promise) return r.finally(() => io.busy--);
+					io.busy--;
+					return r;
+				} catch (e) {
+					io.busy--;
+					throw e;
+				}
+			};
+		},
+	});
+	const backend = await EmbeddedBackend.open({ store: counted, wasm, leaseMs });
 	const k = new Kairo({ backend, logger: quiet, mode: 'suspend', observe: (o) => o.kind === 'run.stuck' && stuck.push(o), ...opts });
 	k.defineAction('act', { effect: 'real', handler: async (x: unknown) => (effects.push(JSON.stringify(x)), `#${++effectsMade}`) });
 	if (workflows) k.workflow('w', async (ctx) => ctx.parallel([() => ctx.call<string>('act', new Date(0)), () => ctx.call<string>('act', ISO)]));
 	define?.(k);
 	await k.start();
 	await backend.registerPlan({ name: WORKFLOW_PLAN.name, root: WORKFLOW_PLAN.root, vars: WORKFLOW_PLAN.vars });
-	return { k, store: s, effects, stuck };
+	return { k, store: s, effects, stuck, io };
+}
+
+/**
+ * Once all x's process does waits for something the test does: no store
+ * operation begun or under way for some turns of the event loop (as the
+ * identity model's replay settles). Not timed: a store operation always
+ * ends, and nothing here waits for a timer.
+ */
+async function quiescent(x: World): Promise<void> {
+	let last = -1;
+	let still = 0;
+	for (let i = 0; i < 100_000; i++) {
+		await new Promise((r) => setImmediate(r));
+		if (x.io.ops === last && x.io.busy === 0) {
+			if (++still >= 8) return;
+		} else {
+			still = 0;
+			last = x.io.ops;
+		}
+	}
+	throw new Error('the process does not settle: something runs on and on');
+}
+
+/**
+ * call, joining unfinished run w of a rule version unknown here, is
+ * refused with CallIdRuleError by the time x's process can go no further:
+ * one still waiting then fails at once, with why, not by a timeout.
+ */
+async function refusedAtOnce(x: World, call: () => Promise<unknown>, what: string): Promise<void> {
+	let given: { ok: unknown } | { err: unknown } | undefined;
+	call().then(
+		(ok) => (given = { ok }),
+		(err: unknown) => (given = { err }),
+	);
+	await quiescent(x);
+	assert.ok(given, `${what}: run joined a run of an unknown version and waits, though it should be refused at once`);
+	if (!('err' in given)) assert.fail(`${what}: it returned ${JSON.stringify(given.ok)}, though it should be refused at once`);
+	const e = given.err;
+	assert.ok(e instanceof CallIdRuleError && e.kind === 'call_id_rule_unknown' && e.runId === 'w', `${what}: ${e}`);
 }
 
 const rt = (k: Kairo): Embedded => (k.backend as EmbeddedBackend).runtime;
@@ -268,11 +319,13 @@ async function goesOnWithItsRule(opened: Opener, v: number | undefined, rule: 'o
 
 /**
  * A run of a rule version unknown here (a later release's; its row has a
- * generation, as every row such a release writes) is not driven (suspend
- * mode, a drive from the store, a submission in wait mode that joins it)
- * nor replayed: CallIdRuleError (call_id_rule_unknown), reported stuck, no
- * effect, the workflow not failed, and nothing of the store's tree changes,
- * its leases included.
+ * generation, as every row such a release writes) is not driven nor
+ * replayed, and nothing of the store's tree changes, its leases included;
+ * no effect, the workflow not failed. run and submit, which join it to
+ * drive it, are refused at once in either mode (CallIdRuleError,
+ * call_id_rule_unknown); a drive from the store stops so (Suspended,
+ * reported stuck); a read-only wait for its result (result) still waits,
+ * and is given it once the run finishes.
  */
 async function unknownVersionChangesNothing(opened: Opener, v: unknown): Promise<void> {
 	const ids = idsOf('w', 'json');
@@ -284,16 +337,25 @@ async function unknownVersionChangesNothing(opened: Opener, v: unknown): Promise
 		const before = await snapshotTree(s, 'w');
 		const unchanged = async (what: string) => assert.deepEqual(await snapshotTree(s, 'w'), before, `${what} changed the store`);
 		const isRule = (e: unknown): boolean => e instanceof CallIdRuleError && e.kind === 'call_id_rule_unknown' && e.runId === 'w';
-		for (let i = 0; i < 2; i++) {
-			await assert.rejects(w.k.run('w', null, { id: 'w' }), (e) => e instanceof Suspended && isRule(e.cause), `drive ${i + 1}`);
-			await unchanged(`drive ${i + 1}`);
+		// Joined to be driven: refused at once, in either mode.
+		for (const [mode, x] of [
+			['suspend', w],
+			['wait', waiting],
+		] as const) {
+			for (let i = 0; i < 2; i++) {
+				await refusedAtOnce(x, () => x.k.run('w', null, { id: 'w' }), `run ${i + 1} in ${mode} mode`);
+				await unchanged(`run ${i + 1} in ${mode} mode`);
+			}
+			await refusedAtOnce(x, () => x.k.submit('w', null, { id: 'w' }), `a submission in ${mode} mode`);
+			await rt(x.k).idle();
+			await unchanged(`a submission in ${mode} mode`);
 		}
-		assert.ok(w.stuck.some((o) => o.runId === 'w' && String(o.error).includes('call_id_rule_unknown')), 'not reported stuck');
 		// Driven from the store: taken up again, or of the run of the id now.
 		const k = w.k as unknown as { redrive(id: string): void; redrives: Set<Promise<void>>; drive(...a: unknown[]): Promise<unknown> };
 		k.redrive('w');
 		await Promise.all([...k.redrives]);
 		await unchanged('a drive taken up again');
+		assert.ok(w.stuck.some((o) => o.runId === 'w' && String(o.error).includes('call_id_rule_unknown')), 'not reported stuck');
 		await assert.rejects(k.drive('w', '', 'w', null, undefined, 0), (e) => e instanceof Suspended && isRule(e.cause), 'a drive of the run of the id now');
 		await unchanged('a drive of the run of the id now');
 		const r = await w.k.replay('w');
@@ -301,14 +363,17 @@ async function unknownVersionChangesNothing(opened: Opener, v: unknown): Promise
 		assert.ok(isRule(r.error), `replay: ${r.error}`);
 		assert.deepEqual(r.calls, []);
 		await unchanged('the replay');
-		// Wait mode: the submission joins it (the same request), and its
-		// drive in the background stops so.
-		assert.equal(await waiting.k.submit('w', null, { id: 'w' }), 'w');
-		await waitUntil(() => waiting.stuck.some((o) => o.runId === 'w' && String(o.error).includes('call_id_rule_unknown')), 'reported stuck in wait mode');
-		await rt(waiting.k).idle();
-		await unchanged('a submission in wait mode');
 		assert.equal(w.effects.length + waiting.effects.length, 0, 'a call was made');
 		assert.equal((await s.get('w'))!.status, 'running', 'the workflow was not left running');
+		// A read-only wait for its result waits, and is given it once it is
+		// finished (as a process of its version would, here on the store of
+		// the waiting process: its wait is woken by its own commits).
+		let settled = false;
+		const result = waiting.k.result('w').finally(() => (settled = true));
+		await rt(waiting.k).idle();
+		assert.equal(settled, false, 'the wait for the result did not wait');
+		await waiting.k.backend.signal('w', 'done', { ok: true, value: 'finished' }, (await s.get('w'))!.generation);
+		assert.equal(await result, 'finished');
 	} finally {
 		await w.k.close();
 		await waiting.k.close();

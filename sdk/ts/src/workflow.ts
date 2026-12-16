@@ -1693,6 +1693,11 @@ export class Kairo {
 			} catch (e) {
 				throw this.lostRun(runId, e);
 			}
+			// Joining a run is to drive it: one unfinished of a call-id rule
+			// version unknown here is refused at once, in either mode, and
+			// nothing of it is written (ADR 0101). Finished, its result is
+			// given; a read-only wait for it (result) still waits.
+			if (!finished(info)) callIdRuleOf(runId, info.input);
 			const parent = info.parent;
 			if (requestedParent && requestedParent !== parent)
 				throw new ParentUnavailableError(`parent ${requestedParent}: run ${runId} already belongs to parent ${JSON.stringify(parent ?? '')}`);

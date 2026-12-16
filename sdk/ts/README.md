@@ -117,7 +117,11 @@ With either backend, calls and child workflows belong to their parent's tree. A 
 A workflow's call ids are made with one rule from its start to its end (ADR 0101). A new run keeps `"call_id_rule": 1` in its start record: a call's id is of its input's JSON text (a `Date` is its ISO string), as in every kairo SDK. A run started by a release before it keeps no version, and goes on with this SDK's rule of then (an object is walked by its own keys: a `Date` is `{}`), so that its recorded calls keep their ids.
 
 - **Upgrading:** do not run processes of this release and of an earlier one on the same store at once: the earlier one drives new runs with its old rule. A run of no version is driven with this SDK's old rule; if Go or Python started it, or will take it over, and a call's input has a `toJSON` (a `Date`) or a function-valued key, the two rules differ: let the language that started each such run finish it.
-- **A rule version unknown here** (a later release's) is not driven or replayed: `CallIdRuleError` (`kind: 'call_id_rule_unknown'`), nothing of the run changes, and it is reported as `run.stuck`. Suspend mode throws `Suspended` whose `cause` is the error; a child of such a version stops its parent's drive so, failing neither. `replay` returns `outcome: 'boundary'` with the error. `result`, `children` and `progress` still read the run.
+- **A rule version unknown here** (a later release's) is not driven or replayed, and nothing of the run changes. Driving and reading are told apart:
+  - `run` and `submit` drive the run they join, so for an unfinished run of such a version they throw `CallIdRuleError` (`kind: 'call_id_rule_unknown'`) at once, in either mode. A finished one's result is given as any other's.
+  - `result` only reads: it waits for the run (wait mode) until a process of its version finishes it. `children` and `progress` read it too.
+  - A drive from the store (its lease expired, a call of it settled) stops so, reported as `run.stuck`; suspend mode throws `Suspended` whose `cause` is the error. A child of such a version stops its parent's drive so, failing neither.
+  - `replay` returns `outcome: 'boundary'` with the error.
 
 `ResultLostError` tells whose result kairo no longer keeps (`lost`, `runId`, `workflowId`, `reason`):
 
