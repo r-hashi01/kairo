@@ -113,10 +113,14 @@ function workflowInput(name: string, version: string, input: unknown, externalPa
 	};
 }
 
-/** Reads a workflow run's input. */
+/**
+ * Reads a workflow run's input, its start record. Every start record holds
+ * its input, null when there is none: one without is not read (ADR 0102,
+ * decision 4). A version missing is none.
+ */
 function workflowOf(input: unknown): { name: string; version: string; input: unknown; externalParent: boolean } | undefined {
 	const w = input as { workflow?: unknown; version?: unknown; input?: unknown; external_parent?: unknown } | null | undefined;
-	if (!w || typeof w.workflow !== 'string' || !w.workflow) return undefined;
+	if (!w || typeof w.workflow !== 'string' || !w.workflow || w.input === undefined) return undefined;
 	return { name: w.workflow, version: typeof w.version === 'string' ? w.version : '', input: w.input, externalParent: w.external_parent === true };
 }
 
@@ -2192,17 +2196,14 @@ export class Kairo {
 			}
 		}
 		if (finished(info)) return done(id, info);
+		// Driven with the workflow, version and input it started with, whoever
+		// drives it, embedded or on kairod: not the input of a submission that
+		// found it, even when the saved one cannot be read (ADR 0099, decision 1).
 		const saved = 'input' in info ? workflowOf(info.input) : undefined;
-		if (this.rt) {
-			if (!saved) throw new Error(`kairo: workflow ${id} has no saved workflow input`);
-			// Driven with the workflow, version and input it started with,
-			// whoever drives it: not the input of a submission that found it
-			// (ADR 0099, decision 1).
-			name = saved.name;
-			input = saved.input;
-		}
-		// A kairod before ADR 0060's GetInput reports no input: there, the current version.
-		const version = 'input' in info ? (saved?.version ?? '') : current;
+		if (!saved) throw new Error(`kairo: workflow ${id} has no saved workflow input`);
+		name = saved.name;
+		input = saved.input;
+		const version = saved.version;
 		const fn = this.fnFor(name, version);
 		if (!fn) throw notHere(name, version);
 		// Its call ids are made with the rule its start record keeps, to its
