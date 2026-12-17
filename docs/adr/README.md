@@ -106,8 +106,8 @@
 | [0099](0099-a-run-keeps-the-definition-and-input-it-started-with.md) | コードで書くワークフローの実行は、開始時に確定した定義と入力で動かし続け、同じ RunID の再投入や同じ呼び出しへの到達は、残した入力のダイジェストと照合する | 承認（2026-12-15）。決定項 3 の一部は 0101 により、決定項 2・6 の一部は 0102 により、決定項 2・5 の一部は 0103 により置き換え |
 | [0100](0100-a-run-keeps-the-call-id-rule-it-started-with.md) | 呼び出しの ID は入力を 1 回 JSON にしたテキストから求め、実行は開始時の呼び出しの ID の規則で最後まで動く | 0101 により置き換え |
 | [0101](0101-call-id-rule-is-recorded-and-unversioned-runs-keep-their-sdks-rule.md) | 呼び出しの ID の規則は版として記録し、版のない実行は駆動する SDK のこれまでの規則で続ける | 承認（2026-12-15） |
-| [0102](0102-kairod-derives-the-input-digest-when-a-run-finishes.md) | kairod は、コードで書くワークフローの実行の照合用ダイジェストを、実行が終わるときに開始時の入力から求め、終了マーカーにだけ残す | 承認（2026-12-17。決定項 1 の一部を 0103 で置き換え） |
+| [0102](0102-kairod-derives-the-input-digest-when-a-run-finishes.md) | kairod は、コードで書くワークフローの実行の照合用ダイジェストを、実行が終わるときに開始時の入力から求め、終了マーカーにだけ残す | 承認（2026-12-17。決定項 1 の一部を 0103 で、決定項 3 の一部を 0104 で置き換え） |
 | [0103](0103-kairod-checks-a-resubmission-before-it-changes-the-run.md) | kairod は、既存の実行への再投入と到達を、その投入の中で開始時の依頼と照合し、一致したときだけその世代の実行を進める | 承認（2026-12-17） |
-| [0104](0104-a-graph-child-marker-records-that-it-is-a-graph-run.md) | 親を持つグラフの実行の終了マーカーは、グラフの実行であることを記録する | 提案 |
+| [0104](0104-a-graph-child-marker-records-that-it-is-a-graph-run.md) | 親を持つグラフの実行の終了マーカーは、グラフの実行であることを記録する | 承認（2026-12-17） |
 
 0001〜0015 は v0 の実装時に下した判断を後からまとめて起票したもので、2026-10-01 に承認されました。
