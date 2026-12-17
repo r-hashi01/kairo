@@ -54,7 +54,10 @@
                   generation recorded, and a drive of the first run goes on
                   (its process has not noticed);
      Legacy       how kairod takes a named parent for a child with no
-                  parent generation recorded: "id" by the parent's id,
+                  parent generation recorded: "current" a generation sent
+                  is compared with the parent's run there now (the
+                  submitter drives that run), none sent by the parent's id;
+                  "id" by the parent's id even when a generation is sent;
                   "noreach" joined but never reached.
 
    As in SdkRunIdentity and SdkResubmitWake, what happened is recorded as
@@ -172,9 +175,11 @@ ReachC(x) ==
 ChildFound(x, q) ==
     LET named == q.par = "w"
         match == c.sin = q.in
-        \* No generation recorded (made before the update), or none sent (an
-        \* old SDK): by the parent's id, as today, or not at all.
+        \* No generation recorded (made before the update): one sent is
+        \* compared with the parent's run there now; none sent (an old SDK):
+        \* by the parent's id, as today, or not at all.
         genOK == CASE ParentCheck # "gen" -> TRUE
+                   [] c.pg = 0 /\ Legacy = "current" -> q.pgen = 0 \/ q.pgen = w.gen
                    [] c.pg = 0 -> TRUE
                    [] q.pgen = 0 -> TRUE
                    [] OTHER -> q.pgen = c.pg
@@ -372,7 +377,7 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ ParentCheck \in {"none", "id", "gen"}
-    /\ Genless \in {"id", "refuse"} /\ Legacy \in {"id", "noreach"} /\ OldGens \subseteq Gens
+    /\ Genless \in {"id", "refuse"} /\ Legacy \in {"current", "id", "noreach"} /\ OldGens \subseteq Gens
     /\ w.gen \in 0..2 /\ c.k \in 0..2 /\ lastK \in 0..2 /\ nextR \in 4..6
     /\ w.drive \in {"none", "ready", "parked", "claimed", "claimed+"}
 
@@ -413,11 +418,11 @@ LegitReach65(x, k) ==
 
 ChildGoesOnOnlyWhenReached65 == \A e \in effects : e.by # 0 => LegitReach65(e.by, e.k)
 
-\* The same, within the guarantee's scope across an upgrade: a child made
-\* by a submission that sent its parent's generation (not one made before
-\* the update), reached by a submission that sends it or names no parent.
+\* The same, within the guarantee's scope across an old SDK: a child not
+\* made by a submission without its parent's generation, reached by a
+\* submission that sends it or names no parent.
 SentGen(x) == subs[x].par = "none" \/ subs[x].pgen # 0
-ChildInScope(k) == IF \E m \in made : m.k = k THEN \E m \in made : m.k = k /\ m.sent ELSE ~LegacyChild
+ChildInScope(k) == \A m \in made : m.k = k => m.sent
 
 ChildGoesOnOnlyWhenReached65InScope ==
     \A e \in effects : e.by # 0 /\ SentGen(e.by) /\ ChildInScope(e.k) => LegitReach65(e.by, e.k)

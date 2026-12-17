@@ -80,16 +80,21 @@ m=SdkResubmitReach
 "$t" breaks $m SdkResubmitReachDraft65OldReaches NotOldReachedAndCompleted "$out/reach-old-reaches.json" drop-init
 "$t" holds $m SdkResubmitReachDraft65OldRefuse
 "$t" holds $m SdkResubmitReachDraft65OldRefuseReaches
-# A child made before the update has no parent generation recorded: taken
-# by the parent's id, the guarantee holds for the children made after, the
-# full one breaks (a drive of the parent's earlier run reaches it), and the
-# replay of its parent run reaches it and completes; never reached, it
-# holds, and the parent never completes.
+# A child made before the update has no parent generation recorded. The
+# adopted rule compares a generation sent with the parent's run there now
+# (the submitter drives that run; nothing is guessed or written back): every
+# safety invariant holds, unrestricted, and the replay of its parent run
+# reaches it and completes. By the parent's id even when a generation is
+# sent, a drive of the parent's earlier run reaches it; never reached, it
+# holds, and the parent never completes. An old SDK's drive (no generation
+# sent) is by the parent's id still: outside the guarantee, as above.
 "$t" holds $m SdkResubmitReachDraft65Legacy
-"$t" breaks $m SdkResubmitReachDraft65LegacyGap ChildGoesOnOnlyWhenReached65 "$out/reach-legacy-gap.json" drop-init
 "$t" breaks $m SdkResubmitReachDraft65LegacyReaches NotReachedAndCompleted "$out/reach-legacy-reaches.json" drop-init
+"$t" breaks $m SdkResubmitReachDraft65LegacyGap ChildGoesOnOnlyWhenReached65 "$out/reach-legacy-gap.json" drop-init
 "$t" holds $m SdkResubmitReachDraft65LegacyNoReach
 "$t" holds $m SdkResubmitReachDraft65LegacyNoReachReaches
+"$t" holds $m SdkResubmitReachDraft65LegacyOld
+"$t" breaks $m SdkResubmitReachDraft65LegacyOldGap ChildGoesOnOnlyWhenReached65 "$out/reach-legacy-old-gap.json" drop-init
 # The witnesses.
 for r in Today Id NoOrigin Draft Draft65; do
   "$t" breaks $m SdkResubmitReach${r}Wakes NotWokenAndCompleted "$out/reach-$r-wakes.json" drop-init
