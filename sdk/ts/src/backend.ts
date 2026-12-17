@@ -7,6 +7,7 @@ import { Embedded, type ActionHandler, type EmbeddedOptions, type RunStart } fro
 import type { Result } from './protocol.ts';
 import { Worker, type Address } from './worker.ts';
 import { ChildrenUnsettledError, ParentUnavailableError } from './store.ts';
+import { RequestMismatchError, RequestUnverifiableError } from './identity.ts';
 import { MetricEmitter, MetricName, type MetricSink } from './metrics.ts';
 
 export interface Backend {
@@ -15,7 +16,7 @@ export interface Backend {
 	registerPlan(definition: { name: string; [k: string]: unknown }): Promise<void>;
 	/** Starts a run, or finds it: the run id is an idempotency key. Runs are durable. */
 	/** parent: the unfinished workflow that owns this run (ADR 0054, 0067). */
-	/** workflow and meta identify root code workflows; drive, then and parentGen are embedded-only. */
+	/** workflow and meta identify root code workflows; drive and then are embedded-only; parentGen is the runtime's generation of the parent run (ADR 0097, 0103). */
 	/** generation: the embedded runtime's, of the run made or found (ADR 0097; "" for one made before generations). */
 	run(plan: string, input: unknown, opts: RunStart): Promise<{ run_id: string; existing: boolean; generation?: string }>;
 	/** Keeps a workflow's calls while it runs, however long (the embedded runtime, ADR 0054). */
@@ -75,6 +76,17 @@ export interface DriveClaim {
 	until: number;
 }
 
+/**
+ * The kairod given does not check a resubmission's request in the submit
+ * (ADR 0103): nothing is sent to it. Update kairod before this SDK.
+ */
+export class KairodOutdatedError extends Error {
+	override name = 'KairodOutdatedError';
+	constructor() {
+		super('kairo: kairod does not check resubmitted requests (ADR 0103): update kairod before this SDK');
+	}
+}
+
 /** kairod: its HTTP API, and a worker that pulls this process's actions. */
 export class HttpBackend implements Backend {
 	readonly client: Client;
@@ -91,6 +103,8 @@ export class HttpBackend implements Backend {
 	private activeStarts = 0;
 	private startIdleWaiters: Array<() => void> = [];
 	private metrics?: MetricEmitter;
+	/** Once kairod is found to check a resubmission's request (ADR 0103). */
+	private connected?: Promise<void>;
 	callbackActions: string[] = [];
 
 	constructor(opts: HttpBackendOptions = {}) {
@@ -104,7 +118,30 @@ export class HttpBackend implements Backend {
 		this.metrics = metrics;
 	}
 
+	/**
+	 * Connects: a kairod that does not check a resubmission's request is
+	 * found before anything that can change a run is sent to it (ADR 0103,
+	 * decision 4). Asked once; again after a failure.
+	 */
+	private connect(): Promise<void> {
+		this.connected ??= (async () => {
+			let features: { resubmission_check?: number };
+			try {
+				features = await this.client.features();
+			} catch (e) {
+				if (e instanceof KairoError && e.status === 404) throw new KairodOutdatedError();
+				throw new Error(`kairo: asking kairod what it does: ${(e as Error).message}`, { cause: e });
+			}
+			if (!(Number(features.resubmission_check) >= 1)) throw new KairodOutdatedError();
+		})().catch((e) => {
+			this.connected = undefined;
+			throw e;
+		});
+		return this.connected;
+	}
+
 	async start(specs: NodeSpec[], serve: ActionHandler): Promise<void> {
+		await this.connect();
 		await this.client.registerNodes(specs);
 		this.renewTimer = setInterval(() => void this.renew(), Math.max(this.leaseMs / 3, 10));
 		this.renewTimer.unref?.();
@@ -131,10 +168,12 @@ export class HttpBackend implements Backend {
 	}
 
 	async registerPlan(definition: { name: string; [k: string]: unknown }): Promise<void> {
+		await this.connect();
 		await this.client.registerPlan(definition);
 	}
 
 	async run(plan: string, input: unknown, opts: RunStart) {
+		await this.connect();
 		// Kept after they finish (ADR 0050): a workflow resumed after kairod
 		// restarts still finds its finished calls' results.
 		const signal = opts.signal ? AbortSignal.any([opts.signal, this.startAbort.signal]) : this.startAbort.signal;
@@ -153,6 +192,8 @@ export class HttpBackend implements Backend {
 					vars: opts.vars,
 					keepOutput: true,
 					parent: opts.parent,
+					// kairod's generation of the parent run (ADR 0103).
+					parentGen: opts.parentGen,
 					...(opts.parent ? {} : { workflow: opts.workflow, meta: opts.meta }),
 					drive: !!opts.drive,
 						initialSignal: opts.initialSignal,
@@ -163,6 +204,12 @@ export class HttpBackend implements Backend {
 				} catch (e) {
 					if (signal.aborted) throw signal.reason ?? e;
 					if (e instanceof KairoError && e.status === 409) throw new ParentUnavailableError(e.message);
+					// kairod checked the request against the run of the id and
+					// refused it, changing nothing (ADR 0103).
+					if (e instanceof KairoError && e.status === 422 && e.code === 'request_mismatch')
+						throw new RequestMismatchError(e.runId ?? opts.runId, e.differs ?? []);
+					if (e instanceof KairoError && e.status === 422 && e.code === 'request_unverifiable')
+						throw new RequestUnverifiableError(e.runId ?? opts.runId, e.reason ?? '');
 					if (!(e instanceof KairoTransportError) && !(e instanceof KairoError && (e.status === 504 || e.status === 429))) throw e;
 					let cause = 'transport';
 					if (e instanceof KairoError) cause = e.status === 429 ? 'overloaded' : 'unconfirmed';
@@ -238,6 +285,7 @@ export class HttpBackend implements Backend {
 
 	async claimWorkflow(workflows: Record<string, string[]>, runId?: string, timeoutMs = 0): Promise<DriveClaim | undefined> {
 		if (this.draining) return undefined;
+		await this.connect();
 		const out = await this.client.claimWorkflow({ owner: this.owner, leaseMs: this.leaseMs, workflows, runId, timeoutMs });
 		this.noteNext(out.next_at);
 		if (out.claim && this.draining) {
@@ -275,11 +323,13 @@ export class HttpBackend implements Backend {
 		if (this.nextAt !== null && this.nextAt <= now) this.nextAt = null;
 	}
 
-	signal(runId: string, name: string, payload: unknown) {
+	async signal(runId: string, name: string, payload: unknown) {
+		await this.connect();
 		return this.client.signal(runId, name, payload);
 	}
 
-	applySignal(runId: string, name: string, payload: unknown, signalId: string, onlyIfWaiting: boolean) {
+	async applySignal(runId: string, name: string, payload: unknown, signalId: string, onlyIfWaiting: boolean) {
+		await this.connect();
 		return this.client.applySignal(runId, name, payload, signalId, onlyIfWaiting);
 	}
 
@@ -292,6 +342,7 @@ export class HttpBackend implements Backend {
 	}
 
 	async finish(runId: string, payload: unknown): Promise<void> {
+		await this.connect();
 		try {
 			if (finished(await this.client.get(runId))) return;
 			await this.client.finish(runId, payload);
@@ -307,6 +358,7 @@ export class HttpBackend implements Backend {
 	}
 
 	async cancel(runId: string): Promise<void> {
+		await this.connect();
 		try {
 			await this.client.cancel(runId);
 		} catch (e) {
@@ -316,6 +368,7 @@ export class HttpBackend implements Backend {
 	}
 
 	async resolve(runId: string, output: unknown, error?: string): Promise<void> {
+		await this.connect();
 		const r = await this.client.get(runId);
 		if (finished(r)) return; // an HTTP retry after an ambiguous response
 		const review = r.reviews?.[0];

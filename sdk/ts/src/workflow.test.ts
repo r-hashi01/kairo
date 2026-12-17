@@ -5,18 +5,21 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 
-import { EmbeddedBackend, HttpBackend, type Backend } from './backend.ts';
+import { EmbeddedBackend, HttpBackend, KairodOutdatedError, type Backend } from './backend.ts';
 import { KairoError } from './client.ts';
 import { ObservationKind, StepStatus } from './observe.ts';
 import { MetricName, type Metric } from './metrics.ts';
 import { PostgresStore, SQLiteStore } from './store.ts';
 import { ParentUnavailableError } from './store.ts';
 import { CallError, CancelledError, Kairo, RetryableError, RunSettledError, Suspended, UnknownOutcomeError } from './workflow.ts';
+import { RequestMismatchError, RequestUnverifiableError } from './identity.ts';
 
 const repo = resolve(import.meta.dirname, '../../..');
 const dir = mkdtempSync(join(tmpdir(), 'kairo-sdk-'));
@@ -54,6 +57,12 @@ after(() => {
 	kairod?.kill('SIGTERM');
 	rmSync(dir, { recursive: true, force: true });
 });
+
+/** backend, connecting to a kairod that checks a resubmission's request (ADR 0103) without asking one. */
+function checking(backend: HttpBackend): HttpBackend {
+	(backend.client as unknown as { features: () => Promise<unknown> }).features = async () => ({ resubmission_check: 1 });
+	return backend;
+}
 
 async function waitUntil(cond: () => boolean | Promise<boolean>): Promise<void> {
 	for (let i = 0; i < 400; i++) {
@@ -107,7 +116,7 @@ test('concurrent ticks take turns', async () => {
 
 test('an unconfirmed start is retried with the same id', async () => {
 	const measured: Metric[] = [];
-	const backend = new HttpBackend({ metrics: (metric) => measured.push(metric) });
+	const backend = checking(new HttpBackend({ metrics: (metric) => measured.push(metric) }));
 	const calls: string[] = [];
 	(backend.client as unknown as { run: (plan: string, input: unknown, opts: { runId?: string }) => Promise<unknown> }).run = async (_plan, _input, opts) => {
 		calls.push(opts.runId ?? '');
@@ -126,7 +135,7 @@ test('an unconfirmed start is retried with the same id', async () => {
 });
 
 test('an overloaded start honors retry metadata and retries with the same id', async () => {
-	const backend = new HttpBackend();
+	const backend = checking(new HttpBackend());
 	const calls: string[] = [];
 	(backend.client as unknown as { run: (plan: string, input: unknown, opts: { runId?: string }) => Promise<any> }).run = async (_plan, _input, opts) => {
 		calls.push(opts.runId ?? '');
@@ -139,7 +148,7 @@ test('an overloaded start honors retry metadata and retries with the same id', a
 });
 
 test('cancelling an unconfirmed start stops retries', async () => {
-	const backend = new HttpBackend();
+	const backend = checking(new HttpBackend());
 	const stop = new AbortController();
 	let calls = 0;
 	(backend.client as unknown as { run: () => Promise<unknown> }).run = async () => {
@@ -157,7 +166,7 @@ test('cancelling an unconfirmed start stops retries', async () => {
 });
 
 test('drain stops and waits for an unconfirmed start', async () => {
-	const backend = new HttpBackend();
+	const backend = checking(new HttpBackend());
 	let entered!: () => void;
 	const started = new Promise<void>((resolve) => (entered = resolve));
 	(backend.client as unknown as { run: (_plan: string, _input: unknown, opts: { signal?: AbortSignal }) => Promise<unknown> }).run =
@@ -567,12 +576,18 @@ function suite(name: string, backend: () => Promise<Backend>) {
 			k1.run('pay', { approved: false }, { id }).catch(() => {});
 			await waitUntil(() => seen.length > 0);
 			await k1.close();
-			// Submitted again by another process, approved and under another
-			// workflow's name: kairod refuses it, changing nothing (ADR 0103),
-			// and the run still waits for its approval.
+			// Submitted again by another process, approved, and under another
+			// workflow's name: kairod refuses each, changing nothing, as the
+			// request the run was started for differs (ADR 0103), and the run
+			// still waits for its approval.
 			const k2 = await approving();
 			try {
-				await assert.rejects(k2.run('refund', { approved: true }, { id }), /started for another request/);
+				for (const [wf, differs] of [['pay', ['input']], ['refund', ['name', 'input']]] as const)
+					await assert.rejects(
+						k2.run(wf, { approved: true }, { id }),
+						(e) => e instanceof RequestMismatchError && e.runId === id && e.differs.join(',') === differs.join(','),
+						`approved resubmission as ${wf}: its ${differs.join(', ')} differs`,
+					);
 				const out = k2.run('pay', { approved: false }, { id });
 				await waitUntil(() => k2.signal(id, 'approve', 'alice').then(() => true, () => false));
 				assert.equal(await out, 'pay approved by alice');
@@ -720,6 +735,151 @@ function suite(name: string, backend: () => Promise<Backend>) {
 }
 
 suite('kairod', async () => new HttpBackend({ url, worker: sock, concurrency: 8 }));
+
+/**
+ * An HTTP server on a free local port answering with handle; its URL. Each
+ * request's method, path and body (JSON, or undefined) is in seen.
+ */
+async function serveHTTP(
+	handle: (req: { method: string; path: string; body: Buffer }) => Promise<{ status: number; headers?: Record<string, string>; body: Buffer | string }>,
+	seen: { method: string; path: string; body: unknown }[],
+): Promise<{ url: string; server: Server }> {
+	const server = createServer(async (req, res) => {
+		const chunks: Buffer[] = [];
+		for await (const c of req) chunks.push(c as Buffer);
+		const body = Buffer.concat(chunks);
+		let parsed: unknown;
+		try {
+			parsed = body.length ? JSON.parse(body.toString()) : undefined;
+		} catch {}
+		seen.push({ method: req.method ?? '', path: req.url ?? '', body: parsed });
+		try {
+			const out = await handle({ method: req.method ?? '', path: req.url ?? '', body });
+			res.writeHead(out.status, out.headers).end(out.body);
+		} catch {
+			res.destroy();
+		}
+	});
+	await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+	return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, server };
+}
+
+// ADR 0103, decision 4: a kairod that does not check a resubmission's
+// request is found when connecting, before anything is sent to it.
+for (const [what, answer] of [
+	['has no features', { status: 404, body: '404 page not found\n' }],
+	['does not check', { status: 200, body: '{"resubmission_check":0}' }],
+] as const) {
+	test(`a kairod that ${what} is not connected to`, async () => {
+		const seen: { method: string; path: string; body: unknown }[] = [];
+		const old = await serveHTTP(async () => answer, seen);
+		const k = new Kairo({ url: old.url, logger: { warn() {}, error() {} } });
+		try {
+			k.defineAction('act', { effect: 'unprotected', handler: async (x: string) => x });
+			k.workflow('w', async (ctx) => ctx.call('act', 'x'));
+			await assert.rejects(k.start(), KairodOutdatedError);
+			await assert.rejects(k.run('w', null, { id: 'w' }), KairodOutdatedError);
+			await assert.rejects(k.signal('w', 'go', null), KairodOutdatedError);
+			assert.ok(seen.some((r) => r.method === 'GET' && r.path === '/v1/features'), 'asked what it does');
+			assert.deepEqual(seen.filter((r) => r.method !== 'GET'), [], 'sent to it');
+		} finally {
+			await k.close();
+			old.server.close();
+		}
+	});
+}
+
+// ADR 0103, decision 1: a submission kairod cannot check against the run of
+// its id is refused with the same error as embedded (ADR 0099).
+test('a submission kairod cannot check is refused as unverifiable', async () => {
+	const seen: { method: string; path: string; body: unknown }[] = [];
+	const kairod = await serveHTTP(async (req) => {
+		if (req.path === '/v1/features') return { status: 200, body: '{"resubmission_check":1}' };
+		const refusal = { error: 'run r cannot be checked', code: 'request_unverifiable', run_id: 'r', reason: 'its input digest is malformed' };
+		return { status: 422, headers: { 'content-type': 'application/json' }, body: JSON.stringify(refusal) };
+	}, seen);
+	try {
+		await assert.rejects(
+			new HttpBackend({ url: kairod.url }).run('plan', null, { runId: 'r' }),
+			(e) => e instanceof RequestUnverifiableError && e.runId === 'r' && e.reason === 'its input digest is malformed',
+		);
+		assert.equal(seen.filter((r) => r.method === 'POST').length, 1, 'submitted once, not retried');
+	} finally {
+		kairod.server.close();
+	}
+});
+
+// ADR 0103, decision 3: a workflow's drive on kairod makes and reaches its
+// calls, waits and children naming the parent run it drives, by its
+// generation; so do a wait made by a signal sent ahead of it and a run
+// attached under the workflow from outside.
+describe('kairod parent generations', { skip: !hasGo }, () => {
+	test('the runs made under a workflow name its run by its generation', async () => {
+		const seen: { method: string; path: string; body: unknown }[] = [];
+		const proxy = await serveHTTP(async (req) => {
+			const res = await fetch(url + req.path, {
+				method: req.method,
+				headers: req.body.length ? { 'content-type': 'application/json' } : undefined,
+				body: req.body.length ? new Uint8Array(req.body) : undefined,
+			});
+			const headers: Record<string, string> = {};
+			const retry = res.headers.get('retry-after');
+			if (retry !== null) headers['retry-after'] = retry;
+			return { status: res.status, headers, body: Buffer.from(await res.arrayBuffer()) };
+		}, seen);
+		const id = 'ts-parent-gen';
+		const sub = 'ts-parent-gen-sub';
+		let acting = false;
+		let release!: () => void;
+		const gate = new Promise<void>((r) => (release = r));
+		const k = new Kairo({ backend: new HttpBackend({ url: proxy.url, worker: sock, concurrency: 8 }) });
+		try {
+			k.defineAction('ts-parent-gen-act', {
+				effect: 'unprotected',
+				handler: async (x: string) => {
+					acting = true;
+					await gate;
+					return `did ${x}`;
+				},
+			});
+			k.workflow('ts-parent-gen-child', async () => 'child');
+			k.workflow('ts-parent-gen-sub', async () => 'sub');
+			k.workflow('ts-parent-gen', async (ctx) => {
+				const did = await ctx.call<string>('ts-parent-gen-act', 'x');
+				const child = await ctx.workflow<string>('ts-parent-gen-child', null);
+				return `${did} ${child} ${await ctx.waitFor<string>('go')}`;
+			});
+			await k.start();
+			const out = k.run('ts-parent-gen', null, { id });
+			await waitUntil(() => acting);
+			// While its call runs: a signal ahead of its wait, and a run
+			// attached under it from outside.
+			await k.signal(id, 'go', 'early');
+			assert.equal(await k.run('ts-parent-gen-sub', null, { id: sub, parent: id }), 'sub');
+			release();
+			assert.equal(await out, 'did x child early');
+			const wf = (await (await fetch(`${url}/v1/runs/${id}`)).json()) as { generation?: string };
+			assert.ok(wf.generation, 'the workflow has a generation');
+			const submits = seen.filter((r) => r.method === 'POST' && r.path === '/v1/runs').map((r) => r.body as Record<string, unknown>);
+			const made = {
+				call: submits.filter((b) => b.plan === 'kairo.call/ts-parent-gen-act'),
+				wait: submits.filter((b) => b.plan === 'kairo.wait/go' && !b.initial_signal),
+				'signal ahead': submits.filter((b) => b.plan === 'kairo.wait/go' && b.initial_signal),
+				child: submits.filter((b) => b.drive && (b.input as { workflow?: string }).workflow === 'ts-parent-gen-child'),
+				attached: submits.filter((b) => b.drive && b.run_id === sub),
+			};
+			for (const [what, bodies] of Object.entries(made)) {
+				assert.ok(bodies.length > 0, `no ${what} submitted`);
+				for (const b of bodies)
+					assert.deepEqual([b.parent, b.parent_gen], [id, wf.generation], `${what} submitted as ${JSON.stringify(b)}`);
+			}
+		} finally {
+			release();
+			await k.close();
+			proxy.server.close();
+		}
+	});
+});
 
 describe('kairod suspend', { skip: !hasGo }, () => {
 	test('waits for quiescence and resumes from tick', async () => {

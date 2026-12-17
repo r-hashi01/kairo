@@ -1692,6 +1692,14 @@ export class Kairo {
 		if (requestedParent && rt) {
 			const p = await rt.row(requestedParent);
 			if (p) [parentGen, needParentGen] = [p.generation ?? '', !p.generation];
+		} else if (requestedParent && this.backend instanceof HttpBackend) {
+			// Attached under the parent run of now (ADR 0103); a parent that is
+			// not there is refused by kairod.
+			try {
+				parentGen = (await this.backend.get(requestedParent)).generation ?? '';
+			} catch (e) {
+				if (!(e instanceof KairoError && e.status === 404)) throw e;
+			}
 		}
 		const generated = id === undefined;
 		for (let attempt = 0; attempt < (generated ? GENERATED_ID_ATTEMPTS : 1); attempt++) {
@@ -2038,8 +2046,9 @@ export class Kairo {
 		}
 		if (wf.plan !== PLAN_WORKFLOW) throw new Error(`no workflow ${id}`);
 		if (finished(wf)) throw new Error(`workflow ${id} has finished`);
-		// Made under the run of id now, and only under it (ADR 0097).
-		const parentGen = await this.generationOf(id, wf);
+		// Made under the run of id now, and only under it (ADR 0097; on
+		// kairod, ADR 0103).
+		const parentGen = this.rt ? await this.generationOf(id, wf) : (wf.generation ?? '');
 		if (this.rt && !parentGen) throw new Error(`no workflow ${id}`); // removed meanwhile
 		const r = await this.backend.run(PLAN_WAIT + name, { in: null }, {
 			runId,
@@ -2256,7 +2265,9 @@ export class Kairo {
 		}
 		this.drivingIds.add(driveKey(id, gen));
 		const div = new Divergence(id, () => this.backend.children(id), (r) => this.hasEffect(id, r));
-		const ctx = new Context(this, id, abort.signal, cancelled, div, gen, rule);
+		// On kairod, the generation of the run driven: its calls and children
+		// are made and reached under it (ADR 0103).
+		const ctx = new Context(this, id, abort.signal, cancelled, div, gen, rule, this.rt ? '' : (info.generation ?? ''));
 		// Left its record (ADR 0084): nothing more was made, and no outcome
 		// is recorded, even if the workflow caught the error. The drive is
 		// given up for a lease period, as for a transient error (ADR 0063).
@@ -2504,13 +2515,14 @@ export class Kairo {
 		// request is not recovered (ADR 0062, 0099).
 		const request = rt ? callRequest(plan, text, destination) : undefined;
 		const reach = rt ? { gen: ctx.gen, on: false } : undefined;
+		const parentGen = parentGenOf(ctx, !!rt);
 		try {
 			// Kept and removed with the workflow that makes it (ADR 0054), made
-			// only under the run driven (ADR 0097).
+			// only under the run driven (ADR 0097, 0103).
 			let made: Awaited<ReturnType<Backend['run']>>;
 			try {
 				made = await this.backend.run(plan, { in: exactValue(text), ...(destination ? { destination } : {}) },
-					{ runId, parent: ctx.id, signal: ctx.signal, ...(ctx.gen ? { parentGen: ctx.gen } : {}), ...(request ? { request, check: true, reach } : {}) });
+					{ runId, parent: ctx.id, signal: ctx.signal, ...(parentGen ? { parentGen } : {}), ...(request ? { request, check: true, reach } : {}) });
 			} catch (e) {
 				// A call this replay reached was made for another request: neither
 				// it goes on nor its result is used, and the drive stops with it,
@@ -2618,6 +2630,7 @@ export class Kairo {
 			await this.backend.run(PLAN_WORKFLOW, workflowInput(name, version, exactValue(text)), {
 				runId: id,
 				parent: ctx.id,
+				...(ctx.kairodGen ? { parentGen: ctx.kairodGen } : {}),
 				signal: ctx.signal,
 				vars: { started_at: this.clock() },
 				drive: newToken(),
@@ -2626,6 +2639,15 @@ export class Kairo {
 		}
 		return this.runAs(name, JSON.parse(text), id, { id: ctx.id, gen: ctx.gen, signal: ctx.signal, cancelled: ctx.cancelled, text });
 	}
+}
+
+/**
+ * The generation of the run ctx drives, as the runs it makes or reaches
+ * name their parent's: embedded, the store's (ADR 0097); on kairod,
+ * kairod's (ADR 0103).
+ */
+function parentGenOf(ctx: Context, embedded: boolean): string {
+	return embedded ? ctx.gen : ctx.kairodGen;
 }
 
 /**
@@ -2936,8 +2958,14 @@ export class Context {
 	 * @internal
 	 */
 	readonly rule: CallIdRule;
+	/**
+	 * On kairod, the generation of the run of id driven: sent as the parent
+	 * generation of the runs it makes or reaches (ADR 0103).
+	 * @internal
+	 */
+	readonly kairodGen: string;
 
-	constructor(k: Kairo, id: string, signal: AbortSignal, cancelled: () => boolean = () => false, div?: Divergence, gen = '', rule: CallIdRule = 'json') {
+	constructor(k: Kairo, id: string, signal: AbortSignal, cancelled: () => boolean = () => false, div?: Divergence, gen = '', rule: CallIdRule = 'json', kairodGen = '') {
 		this.k = k;
 		this.id = id;
 		this.signal = signal;
@@ -2945,6 +2973,7 @@ export class Context {
 		this.div = div;
 		this.gen = gen;
 		this.rule = rule;
+		this.kairodGen = kairodGen;
 	}
 
 	/** What the id of a call of input, made JSON as text, is of: by the run's rule. */
