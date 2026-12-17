@@ -6,6 +6,7 @@ Needs go. Also the serverless mode (suspend)."""
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shutil
@@ -14,9 +15,12 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from kairo_sdk.backend import EmbeddedBackend, HttpBackend
+from kairo_sdk.backend import EmbeddedBackend, HttpBackend, KairodOutdatedError
+from kairo_sdk.identity import RequestMismatchError, RequestUnverifiableError
 from kairo_sdk.observe import STEP_FINISHED, STEP_UNKNOWN
 from kairo_sdk.store import ParentUnavailableError, SQLiteStore
 from kairo_sdk.client import KairoError
@@ -42,6 +46,108 @@ def build_wasm(dir: str) -> str:
     env = dict(os.environ, GOOS="wasip1", GOARCH="wasm")
     subprocess.run(["go", "build", "-buildmode=c-shared", "-o", wasm, "./cmd/kairo-wasm"], cwd=REPO, check=True, env=env)
     return wasm
+
+
+def checking(backend: HttpBackend) -> HttpBackend:
+    """backend, connecting to a kairod that checks a resubmission's request
+    (ADR 0103) without asking one."""
+    backend.client.features = lambda: {"resubmission_check": 1}  # type: ignore[method-assign]
+    return backend
+
+
+class FakeKairod:
+    """An HTTP server on a free local port answering with handle(method,
+    path, body) -> (status, body); each request's method, path and body
+    (JSON, or None) is in seen."""
+
+    def __init__(self, handle) -> None:
+        self.seen: list[tuple[str, str, object]] = []
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _serve(self) -> None:
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n) if n else b""
+                try:
+                    body = json.loads(raw) if raw else None
+                except ValueError:
+                    body = None
+                fake.seen.append((self.command, self.path, body))
+                status, out = handle(self.command, self.path, raw)
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            do_GET = do_POST = _serve
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class KairodConnectTest(unittest.TestCase):
+    def test_a_kairod_that_does_not_check_is_not_connected_to(self) -> None:
+        """ADR 0103, decision 4: a kairod that does not check a
+        resubmission's request is found when connecting, before anything is
+        sent to it."""
+        for what, answer in (("has no features", (404, b"404 page not found\n")), ("does not check", (200, b'{"resubmission_check":0}'))):
+            with self.subTest(what):
+                old = FakeKairod(lambda *_: answer)
+
+                async def main() -> None:
+                    k = Kairo(old.url)
+
+                    @k.action("act", effect="unprotected")
+                    def act(input, ctx):
+                        return input
+
+                    @k.workflow("w")
+                    async def w(ctx, input):
+                        return await ctx.call("act", "x")
+
+                    try:
+                        with self.assertRaises(KairodOutdatedError):
+                            await k.start()
+                        with self.assertRaises(KairodOutdatedError):
+                            await k.run("w", None, id="w")
+                        with self.assertRaises(KairodOutdatedError):
+                            await k.signal("w", "go", None)
+                    finally:
+                        await k.close()
+
+                try:
+                    asyncio.run(main())
+                    self.assertIn(("GET", "/v1/features", None), old.seen, "asked what it does")
+                    self.assertEqual([r for r in old.seen if r[0] != "GET"], [], "sent to it")
+                finally:
+                    old.close()
+
+    def test_a_submission_kairod_cannot_check_is_refused_as_unverifiable(self) -> None:
+        """ADR 0103, decision 1: a submission kairod cannot check against the
+        run of its id is refused with the same error as embedded (ADR 0099)."""
+
+        def handle(method: str, path: str, _body: bytes) -> tuple[int, bytes]:
+            if path == "/v1/features":
+                return 200, b'{"resubmission_check":1}'
+            return 422, json.dumps({"error": "run r cannot be checked", "code": "request_unverifiable", "run_id": "r",
+                                    "reason": "its input digest is malformed"}).encode()
+
+        kairod = FakeKairod(handle)
+        try:
+            with self.assertRaises(RequestUnverifiableError) as cm:
+                asyncio.run(HttpBackend(kairod.url).run("plan", None, run_id="r"))
+            self.assertEqual((cm.exception.run_id, cm.exception.reason), ("r", "its input digest is malformed"))
+            self.assertEqual(len([r for r in kairod.seen if r[0] == "POST"]), 1, "submitted once, not retried")
+        finally:
+            kairod.close()
 
 
 class CancelBeforeDone:
@@ -194,6 +300,7 @@ class TickSerializationTest(unittest.TestCase):
                 return {"run_id": opts["run_id"], "existing": True}
 
             backend.client.run = run  # type: ignore[method-assign]
+            checking(backend)
             out = await backend.run("plan", None, run_id="same")
             self.assertTrue(out["existing"])
             self.assertEqual(calls, ["same", "same"])
@@ -222,6 +329,7 @@ class TickSerializationTest(unittest.TestCase):
                 return {"run_id": opts["run_id"], "existing": False}
 
             backend.client.run = run  # type: ignore[method-assign]
+            checking(backend)
             out = await backend.run("plan", None, run_id="same")
             self.assertFalse(out["existing"])
             self.assertEqual(calls, ["same", "same"])
@@ -245,6 +353,7 @@ class TickSerializationTest(unittest.TestCase):
                 raise KairoError(504, "start not confirmed")
 
             backend.client.run = run  # type: ignore[method-assign]
+            checking(backend)
             running = asyncio.create_task(backend.run("plan", None, run_id="cancelled"))
             self.assertTrue(await asyncio.to_thread(second.wait, 1))
             running.cancel()
@@ -268,6 +377,7 @@ class TickSerializationTest(unittest.TestCase):
                 raise KairoError(504, "start not confirmed")
 
             backend.client.run = run  # type: ignore[method-assign]
+            checking(backend)
             running = asyncio.create_task(backend.run("plan", None, run_id="drained"))
             self.assertTrue(await asyncio.to_thread(entered.wait, 1))
             await backend.drain()
@@ -731,12 +841,15 @@ class WorkflowTest(unittest.TestCase):
             await k1.close()
             with self.assertRaises((StoppedError, asyncio.CancelledError)):
                 await first
-            # Submitted again by another process, approved and under another
-            # workflow's name: kairod refuses it, changing nothing (ADR 0103),
-            # and the run still waits for its approval.
+            # Submitted again by another process, approved, and under another
+            # workflow's name: kairod refuses each, changing nothing, as the
+            # request the run was started for differs (ADR 0103), and the run
+            # still waits for its approval.
             k2 = await approving()
-            with self.assertRaisesRegex(Exception, "started for another request"):
-                await k2.run("refund", {"approved": True}, id=id)
+            for name, differs in (("pay", ["input"]), ("refund", ["name", "input"])):
+                with self.assertRaises(RequestMismatchError, msg=f"approved resubmission as {name}") as cm:
+                    await k2.run(name, {"approved": True}, id=id)
+                self.assertEqual((cm.exception.run_id, cm.exception.differs), (id, differs), name)
             out = asyncio.ensure_future(k2.run("pay", {"approved": False}, id=id))
             for _ in range(400):
                 try:
@@ -749,6 +862,88 @@ class WorkflowTest(unittest.TestCase):
             await k2.close()
 
         asyncio.run(main())
+
+    def test_the_runs_made_under_a_workflow_name_its_run_by_its_generation(self) -> None:
+        """ADR 0103, decision 3: a workflow's drive on kairod makes and
+        reaches its calls, waits and children naming the parent run it
+        drives, by its generation; so do a wait made by a signal sent ahead
+        of it and a run attached under the workflow from outside."""
+        if type(self) is not WorkflowTest:
+            self.skipTest("kairod only")
+        target = self.url
+
+        def forward(method: str, path: str, body: bytes) -> tuple[int, bytes]:
+            req = urllib.request.Request(target + path, data=body or None, method=method)
+            if body:
+                req.add_header("Content-Type", "application/json")
+            try:
+                with urllib.request.urlopen(req, timeout=90) as res:
+                    return res.status, res.read()
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, e.read()
+
+        proxy = FakeKairod(forward)
+        id, sub = "py-parent-gen", "py-parent-gen-sub"
+        acting = threading.Event()
+        release = threading.Event()
+
+        async def main() -> None:
+            k = Kairo(backend=HttpBackend(proxy.url, worker=self.sock, concurrency=8))
+
+            @k.action("py-parent-gen-act", effect="unprotected")
+            def act(input, ctx):
+                acting.set()
+                release.wait(30)
+                return f"did {input}"
+
+            @k.workflow("py-parent-gen-child")
+            async def child(ctx, input):
+                return "child"
+
+            @k.workflow("py-parent-gen-sub")
+            async def attached(ctx, input):
+                return "sub"
+
+            @k.workflow("py-parent-gen")
+            async def wf(ctx, input):
+                did = await ctx.call("py-parent-gen-act", "x")
+                kid = await ctx.workflow("py-parent-gen-child", None)
+                return f"{did} {kid} {await ctx.wait_for('go')}"
+
+            try:
+                await k.start()
+                out = asyncio.ensure_future(k.run("py-parent-gen", None, id=id))
+                self.assertTrue(await asyncio.to_thread(acting.wait, 30))
+                # While its call runs: a signal ahead of its wait, and a run
+                # attached under it from outside.
+                await k.signal(id, "go", "early")
+                self.assertEqual(await k.run("py-parent-gen-sub", None, id=sub, parent=id), "sub")
+                release.set()
+                self.assertEqual(await asyncio.wait_for(out, 30), "did x child early")
+            finally:
+                release.set()
+                await k.close()
+
+        try:
+            asyncio.run(main())
+        finally:
+            proxy.close()
+        with urllib.request.urlopen(f"{target}/v1/runs/{id}", timeout=10) as res:
+            generation = json.load(res).get("generation")
+        self.assertTrue(generation, "the workflow has a generation")
+        submits = [b for m, p, b in proxy.seen if m == "POST" and p == "/v1/runs" and isinstance(b, dict)]
+        made = {
+            "call": [b for b in submits if b.get("plan") == "kairo.call/py-parent-gen-act"],
+            "wait": [b for b in submits if b.get("plan") == "kairo.wait/go" and not b.get("initial_signal")],
+            "signal ahead": [b for b in submits if b.get("plan") == "kairo.wait/go" and b.get("initial_signal")],
+            "child": [b for b in submits if b.get("drive") and (b.get("input") or {}).get("workflow") == "py-parent-gen-child"],
+            "attached": [b for b in submits if b.get("drive") and b.get("run_id") == sub],
+        }
+        for what, bodies in made.items():
+            self.assertTrue(bodies, f"no {what} submitted")
+            for b in bodies:
+                self.assertEqual((b.get("parent"), b.get("parent_gen")), (id, generation), f"{what} submitted as {b}")
 
     def test_a_run_without_its_saved_input_is_not_driven(self) -> None:
         """ADR 0102, decision 4: a run whose saved workflow and input kairod

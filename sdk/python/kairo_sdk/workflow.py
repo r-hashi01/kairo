@@ -769,8 +769,9 @@ _GENERATED_ID_ATTEMPTS = 16
 
 
 def _gen_kw(**kw: str) -> dict[str, str]:
-    """The generations given (ADR 0097), as a backend's keywords: none for a
-    backend that tells runs apart itself (kairod, ADR 0092)."""
+    """The generations given (ADR 0097), as a backend's keywords: those not
+    empty. On kairod, only the parent's generation (kairod's, ADR 0103) is
+    given: kairod tells the runs of an id apart itself (ADR 0092)."""
     return {k: v for k, v in kw.items() if v}
 
 
@@ -2049,12 +2050,22 @@ class Kairo:
         raise RuntimeError(f"kairo: generating id: {_GENERATED_ID_ATTEMPTS} consecutive collisions")
 
     async def _parent_generation(self, id: str) -> tuple[str, bool]:
-        """The generation of parent run id now, read only ("": none, or on
-        kairod), and whether it has none yet: one made before generations is
-        given one only if a run is to be made under it (ADR 0097, 0099)."""
+        """The generation of parent run id now, read only ("": none), and
+        whether it has none yet: one made before generations is given one
+        only if a run is to be made under it (ADR 0097, 0099). On kairod,
+        kairod's: a run attached under it from outside is made or reached
+        under the parent run of now (ADR 0103)."""
         rt = self._rt
         if rt is None:
-            return "", False
+            if not isinstance(self.backend, HttpBackend):
+                return "", False
+            try:
+                p = await self.backend.get(id)
+            except KairoError as e:
+                if e.status != 404:
+                    raise
+                return "", False  # a parent that is not there is refused by kairod
+            return p.get("generation") or "", False
         row = await rt.store.get(id)
         if row is None:
             return "", False
@@ -2325,8 +2336,9 @@ class Kairo:
             raise LookupError(f"no workflow {id}")
         if finished(wf):
             raise LookupError(f"workflow {id} has finished")
-        # Made under the run of id now, and only under it (ADR 0097).
-        parent_gen = await self._rt.ensure_generation(id) if self._rt is not None else ""
+        # Made under the run of id now, and only under it (ADR 0097; on
+        # kairod, ADR 0103).
+        parent_gen = await self._rt.ensure_generation(id) if self._rt is not None else (wf.get("generation") or "")
         if self._rt is not None and not parent_gen:
             raise LookupError(f"no workflow {id}")  # removed meanwhile
         # Embedded, made with the request the wait's own is (ADR 0099); one
@@ -2457,6 +2469,7 @@ class Kairo:
             vars={"started_at": self._now()},
             parent=parent,
             drive=new_token(),
+            **_gen_kw(parent_gen=up.kairod_gen),
         )
         try:
             return await self._drive(id, name, input, parent, 0)
@@ -2597,7 +2610,9 @@ class Kairo:
             watcher = asyncio.ensure_future(watch())
         self._driving_ids.add(_drive_key(id, gen))
         div = Divergence(id, lambda: self.backend.children(id), lambda r: self._has_effect(id, r))
-        ctx = Context(self, id, stop, cancelled, div=div, gen=gen)
+        # On kairod, the generation of the run driven: its calls and children
+        # are made and reached under it (ADR 0103).
+        ctx = Context(self, id, stop, cancelled, div=div, gen=gen, kairod_gen=(info.get("generation") or "") if rt is None else "")
         # A function that raises, at once or later, fails the workflow
         # (unless what it raises comes from a cancellation, ADR 0089); one
         # that does not stop when the workflow is cancelled or the process
@@ -2797,8 +2812,8 @@ class Kairo:
     async def _call_run(self, plan: str, root: dict[str, Any] | None, input: Any, run_id: str,
                         parent: str | None = None, destination: str = "", parent_gen: str = "", text: str = "null") -> Any:
         """Runs call run_id of workflow parent. parent_gen: the generation of
-        the parent run driven (embedded, ADR 0097): the call is made, or
-        resumed, under that run only. input is the value of JSON text text,
+        the parent run driven (embedded, ADR 0097; on kairod, kairod's, ADR
+        0103): the call is made, or resumed, under that run only. input is the value of JSON text text,
         the call's input made once (ADR 0099): its id, its digest, its row
         and its handler all have that text.
 
@@ -3165,10 +3180,14 @@ class Context:
         replay: _ReplayDrive | None = None,
         div: Divergence | None = None,
         gen: str = "",
+        kairod_gen: str = "",
     ) -> None:
         self.id = id
         # The generation of the run of id driven (embedded, ADR 0097).
         self.gen = gen
+        # On kairod, the generation of the run of id driven: sent as the
+        # parent generation of the runs it makes or reaches (ADR 0103).
+        self.kairod_gen = kairod_gen
         self._k = k
         # Checks that this drive's replay keeps to its record (ADR 0084); none in replay().
         self._div = div
@@ -3178,6 +3197,12 @@ class Context:
         # Whether the workflow (or one above it) was cancelled in kairo: only then are its calls cancelled.
         self.cancelled: Callable[[], bool] = cancelled or (lambda: False)
         self._replay = replay
+
+    def _parent_gen(self) -> str:
+        """The generation of the run driven, as the runs it makes or reaches
+        name their parent's: embedded, the store's (ADR 0097); on kairod,
+        kairod's (ADR 0103)."""
+        return self.gen if self._k._rt is not None else self.kairod_gen
 
     def _next(self, kind: str, input: Any) -> str:
         key = kind + "\0" + _canonical(input)
@@ -3221,7 +3246,7 @@ class Context:
 
     async def _call(self, plan: str, root: dict[str, Any] | None, input: Any, run_id: str, destination: str, text: str) -> Any:
         try:
-            return await self._k._call_run(plan, root, input, run_id, self.id, destination, self.gen, text)
+            return await self._k._call_run(plan, root, input, run_id, self.id, destination, self._parent_gen(), text)
         except RequestRefusedError as e:
             # A call this replay reached was made for another request:
             # neither it goes on nor its result is used, and the drive stops

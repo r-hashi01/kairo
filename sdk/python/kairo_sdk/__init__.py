@@ -7,7 +7,7 @@ on a pool of threads; ``kairo_sdk.graphon`` runs Dify's workflow nodes
 API); ``Kairo`` declares actions and workflows written as code.
 """
 
-from .backend import Backend, EmbeddedBackend, HttpBackend
+from .backend import Backend, EmbeddedBackend, HttpBackend, KairodOutdatedError
 from .callrule import CALL_ID_RULE_UNKNOWN, CallIdRuleError
 from .client import Client, KairoError
 from .divergence import DivergedError
@@ -77,6 +77,7 @@ __all__ = [
     "Backend",
     "EmbeddedBackend",
     "HttpBackend",
+    "KairodOutdatedError",
     "PostgresStore",
     "SQLiteStore",
     "Suspended",

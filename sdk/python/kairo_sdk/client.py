@@ -29,10 +29,27 @@ def _retry_after(value: str | None) -> float | None:
 
 
 class KairoError(Exception):
-    def __init__(self, status: int, message: str, retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        retry_after: float | None = None,
+        *,
+        code: str | None = None,
+        run_id: str | None = None,
+        differs: list[str] | None = None,
+        reason: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+        # A submission kairod checked against the run of its id and refused
+        # (ADR 0103): "request_mismatch" or "request_unverifiable", the run,
+        # and what differs or why.
+        self.code = code
+        self.run_id = run_id
+        self.differs = differs
+        self.reason = reason
 
 
 class KairoTransportError(Exception):
@@ -64,14 +81,36 @@ class Client:
                 status, text, headers = e.code, e.read(), e.headers
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
             raise KairoTransportError(str(e)) from e
-        out = json.loads(text) if text else None
+        try:
+            out = json.loads(text) if text else None
+        except ValueError:
+            # An error answered as text (a path an older kairod does not
+            # have): its status tells what it is.
+            if status < 400:
+                raise
+            out = None
         if status >= 400 and status != 504:
-            msg = out.get("error") if isinstance(out, dict) else None
-            raise KairoError(status, msg or f"{method} {path}: {status}", _retry_after(headers.get("Retry-After")))
+            e = out if isinstance(out, dict) else {}
+            differs = e.get("differs")
+            raise KairoError(
+                status,
+                e.get("error") or f"{method} {path}: {status}",
+                _retry_after(headers.get("Retry-After")),
+                code=e.get("code") if isinstance(e.get("code"), str) else None,
+                run_id=e.get("run_id") if isinstance(e.get("run_id"), str) else None,
+                differs=[str(d) for d in differs] if isinstance(differs, list) else None,
+                reason=e.get("reason") if isinstance(e.get("reason"), str) else None,
+            )
         return status, out
     @staticmethod
     def _id(run_id: str) -> str:
         return urllib.parse.quote(run_id, safe="")
+
+    def features(self) -> dict[str, Any]:
+        """What this kairod does: {"resubmission_check": 1} once it checks a
+        resubmission's request (ADR 0103)."""
+        out = self._call("GET", "/v1/features")[1]
+        return out if isinstance(out, dict) else {}
 
     def register_nodes(self, specs: list[dict[str, Any]]) -> None:
         """Registers node specs (ir.NodeSpec): effect is "real" (the default) or "unprotected"."""
@@ -92,6 +131,7 @@ class Client:
         vars: dict[str, Any] | None = None,
         keep_output: bool = False,
         parent: str | None = None,
+        parent_gen: str = "",
         workflow: str | None = None,
         meta: dict[str, Any] | None = None,
         drive: bool = False,
@@ -100,7 +140,8 @@ class Client:
         """Starts a run of plan once its start is durable. With a run id already
         running or recently finished, nothing new starts ("existing").
         keep_output: its output stays after it finishes, across restarts, for
-        the idempotency period (ADR 0050)."""
+        the idempotency period (ADR 0050). parent_gen: the generation of the
+        parent run, which the run is made or reached under only (ADR 0103)."""
         body: dict[str, Any] = {"plan": plan, "input": input, "tenant": tenant}
         if run_id:
             body["run_id"] = run_id
@@ -112,6 +153,8 @@ class Client:
             body["keep_output"] = True
         if parent:
             body["parent"] = parent
+            if parent_gen:
+                body["parent_gen"] = parent_gen
         if workflow:
             body["workflow"] = workflow
         if meta is not None:
