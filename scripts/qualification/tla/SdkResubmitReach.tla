@@ -40,6 +40,23 @@
                   generation the submission made or joined (decision 5);
                   FALSE to show the invariant finds it.
 
+   The upgrade (ADR 0103): kairod is updated while SDKs that do not send
+   the parent's generation still run, and children made before it have no
+   parent generation recorded. Their generation is not guessed.
+     OldGens      the generations of W whose drives are run by an old SDK:
+                  a submission naming the parent sends no generation;
+     OldOutside   the outside submitters of C's id are old SDKs: likewise;
+     Genless      how kairod takes a submission naming a parent without its
+                  generation: "id" by the parent's id (today), "refuse"
+                  refused, changing nothing;
+     LegacyChild  C was made before the update: W is in its second run (the
+                  first removed), C was made under it with no parent
+                  generation recorded, and a drive of the first run goes on
+                  (its process has not noticed);
+     Legacy       how kairod takes a named parent for a child with no
+                  parent generation recorded: "id" by the parent's id,
+                  "noreach" joined but never reached.
+
    As in SdkRunIdentity and SdkResubmitWake, what happened is recorded as
    facts (changes, verdicts, effects, children made, results returned and
    taken), and the invariants judge them against the truth: each run's
@@ -68,7 +85,8 @@
                     run 2 of W (request "x"). *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS ParentCheck, MakeChecksGen, ByOrigin, OmittedReachesExternal, ReturnChecksGen, WInputs, EInputs
+CONSTANTS ParentCheck, MakeChecksGen, ByOrigin, OmittedReachesExternal, ReturnChecksGen, WInputs, EInputs,
+          OldGens, OldOutside, Genless, LegacyChild, Legacy
 
 Gens == {1, 2}
 Ks == {1, 2}              \* generations of C's id
@@ -81,7 +99,9 @@ ChildIn == "a"
 NoW == [gen |-> 0, status |-> "none", sin |-> "none", drive |-> "none"]
 NoC == [k |-> 0, status |-> "none", sin |-> "none", ext |-> FALSE, pg |-> 0,
         unreached |-> FALSE, inflight |-> FALSE]
-NoSub == [st |-> "idle", t |-> "none", in |-> "none", par |-> "none", pgen |-> 0,
+\* pgen: the parent generation the submission sends (0: none); tgen: the
+\* truth, the generation of the parent run it is for.
+NoSub == [st |-> "idle", t |-> "none", in |-> "none", par |-> "none", pgen |-> 0, tgen |-> 0,
           ext |-> FALSE, who |-> "none", seen |-> 0]
 NoDrv == [pc |-> "none", k |-> 0, lease |-> FALSE]
 
@@ -101,20 +121,23 @@ VARIABLES
 vars == <<w, c, startW, startC, originC, madeUnder, lastGen, lastK, drv, subs, nextR, env,
           changes, verdicts, effects, made, returns, taken, op>>
 
+G0 == IF LegacyChild THEN 2 ELSE 1     \* W's run at the start
+
 Init ==
-    /\ \E d \in {"ready", "parked"}, cs \in {"none", "running", "done"} :
-          /\ w = [gen |-> 1, status |-> "running", sin |-> "x", drive |-> d]
+    /\ \E d \in {"ready", "parked"}, cs \in IF LegacyChild THEN {"running", "done"} ELSE {"none", "running", "done"} :
+          /\ w = [gen |-> G0, status |-> "running", sin |-> "x", drive |-> d]
           /\ c = IF cs = "none" THEN NoC
-                 ELSE [k |-> 1, status |-> cs, sin |-> ChildIn, ext |-> FALSE, pg |-> 1,
+                 ELSE [k |-> 1, status |-> cs, sin |-> ChildIn, ext |-> FALSE,
+                       pg |-> IF LegacyChild THEN 0 ELSE 1,
                        unreached |-> FALSE, inflight |-> cs = "running"]
           /\ lastK = IF cs = "none" THEN 0 ELSE 1
           /\ startC = [k \in Ks |-> IF k = 1 /\ cs # "none" THEN ChildIn ELSE "none"]
           /\ originC = [k \in Ks |-> IF k = 1 /\ cs # "none" THEN "replay" ELSE "none"]
-          /\ madeUnder = [k \in Ks |-> IF k = 1 /\ cs # "none" THEN 1 ELSE 0]
+          /\ madeUnder = [k \in Ks |-> IF k = 1 /\ cs # "none" THEN G0 ELSE 0]
           /\ op = <<"init", d, cs>>
-    /\ startW = [g \in Gens |-> IF g = 1 THEN "x" ELSE "none"]
-    /\ lastGen = 1
-    /\ drv = [g \in Gens |-> NoDrv]
+    /\ startW = [g \in Gens |-> IF g <= G0 THEN "x" ELSE "none"]
+    /\ lastGen = G0
+    /\ drv = [g \in Gens |-> IF LegacyChild /\ g = 1 THEN [pc |-> "begin", k |-> 0, lease |-> FALSE] ELSE NoDrv]
     /\ subs = [x \in Ids |-> NoSub]
     /\ nextR = 4
     /\ env = [restarted |-> FALSE, cancelled |-> FALSE]
@@ -149,11 +172,19 @@ ReachC(x) ==
 ChildFound(x, q) ==
     LET named == q.par = "w"
         match == c.sin = q.in
-        genOK == ParentCheck # "gen" \/ q.pgen = c.pg
+        \* No generation recorded (made before the update), or none sent (an
+        \* old SDK): by the parent's id, as today, or not at all.
+        genOK == CASE ParentCheck # "gen" -> TRUE
+                   [] c.pg = 0 -> TRUE
+                   [] q.pgen = 0 -> TRUE
+                   [] OTHER -> q.pgen = c.pg
+        nogen == ParentCheck = "gen" /\ named /\ q.pgen = 0 /\ Genless = "refuse"
+        legacyOK == ~(ParentCheck = "gen" /\ c.pg = 0 /\ Legacy = "noreach")
         originOK == ~ByOrigin \/ c.ext = q.ext
-        reach == IF named THEN genOK /\ originOK
+        reach == IF named THEN genOK /\ originOK /\ legacyOK
                  ELSE ParentCheck = "none" \/ (OmittedReachesExternal /\ c.ext)
-        out == IF ~match THEN "request" ELSE IF named /\ ~genOK THEN "parent" ELSE "match"
+        out == CASE ~match -> "request" [] nogen -> "nogen"
+                 [] named /\ ~genOK -> "parent" [] OTHER -> "match"
     IN /\ subs' = [subs EXCEPT ![x] = [q EXCEPT !.st = IF out = "match" THEN "joined" ELSE "refused",
                                                 !.seen = c.k]]
        /\ verdicts' = verdicts \cup {[x |-> x, out |-> out, k |-> c.k, live |-> FALSE]}
@@ -163,7 +194,8 @@ ChildFound(x, q) ==
 \* Submission x of C's id, request q, no C there: attached to the parent
 \* run there (engine.go attach), or refused.
 ChildMake(x, q) ==
-    LET ok == w.status = "running" /\ (~MakeChecksGen \/ w.gen = q.pgen)
+    LET nogen == MakeChecksGen /\ q.pgen = 0 /\ Genless = "refuse"
+        ok == w.status = "running" /\ ~nogen /\ (~MakeChecksGen \/ q.pgen = 0 \/ w.gen = q.pgen)
         k == lastK + 1
     IN /\ lastK < 2
        /\ IF ok
@@ -172,13 +204,14 @@ ChildMake(x, q) ==
                /\ lastK' = k
                /\ startC' = [startC EXCEPT ![k] = q.in]
                /\ originC' = [originC EXCEPT ![k] = IF q.who = "drive" THEN "replay" ELSE "external"]
-               /\ madeUnder' = [madeUnder EXCEPT ![k] = q.pgen]
-               /\ made' = made \cup {[k |-> k, meant |-> q.pgen, under |-> w.gen]}
+               /\ madeUnder' = [madeUnder EXCEPT ![k] = q.tgen]
+               /\ made' = made \cup {[k |-> k, meant |-> q.tgen, under |-> w.gen, sent |-> q.pgen # 0]}
                /\ effects' = effects \cup {[k |-> k, by |-> 0]}
                /\ subs' = [subs EXCEPT ![x] = [q EXCEPT !.st = "created", !.seen = k]]
                /\ UNCHANGED <<verdicts, changes>>
           ELSE /\ subs' = [subs EXCEPT ![x] = [q EXCEPT !.st = "refused"]]
-               /\ verdicts' = verdicts \cup {[x |-> x, out |-> "parent", k |-> 0, live |-> Live(q.pgen)]}
+               /\ verdicts' = verdicts \cup {[x |-> x, out |-> IF nogen /\ w.status = "running" THEN "nogen" ELSE "parent",
+                                              k |-> 0, live |-> Live(q.tgen)]}
                /\ UNCHANGED <<c, lastK, startC, originC, madeUnder, made, effects, changes>>
 
 \* ---- submitters ----
@@ -200,7 +233,8 @@ SubmitE(x, mode, i) ==
     /\ x = 3 => subs[2].st # "idle"
     /\ LET named == mode = "named"
            q == [NoSub EXCEPT !.t = "C", !.in = i, !.par = IF named THEN "w" ELSE "none",
-                              !.pgen = IF named THEN w.gen ELSE 0, !.ext = named, !.who = "out"]
+                              !.pgen = IF named /\ ~OldOutside THEN w.gen ELSE 0,
+                              !.tgen = IF named THEN w.gen ELSE 0, !.ext = named, !.who = "out"]
        IN IF c.status = "none"
           THEN named /\ ChildMake(x, q)
           ELSE ChildFound(x, q)
@@ -251,7 +285,8 @@ Park(g) ==
 Reach(g) ==
     /\ drv[g].pc = "begin" /\ nextR \in ReachIds
     /\ LET x == nextR
-           q == [NoSub EXCEPT !.t = "C", !.in = ChildIn, !.par = "w", !.pgen = g, !.ext = FALSE, !.who = "drive"]
+           q == [NoSub EXCEPT !.t = "C", !.in = ChildIn, !.par = "w", !.pgen = IF g \in OldGens THEN 0 ELSE g,
+                              !.tgen = g, !.ext = FALSE, !.who = "drive"]
        IN /\ IF c.status = "none" THEN ChildMake(x, q) ELSE ChildFound(x, q)
           /\ drv' = [drv EXCEPT ![g].pc = IF subs'[x].st \in {"joined", "created"} THEN "at" ELSE "stop",
                                 ![g].k = subs'[x].seen]
@@ -337,6 +372,7 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ ParentCheck \in {"none", "id", "gen"}
+    /\ Genless \in {"id", "refuse"} /\ Legacy \in {"id", "noreach"} /\ OldGens \subseteq Gens
     /\ w.gen \in 0..2 /\ c.k \in 0..2 /\ lastK \in 0..2 /\ nextR \in 4..6
     /\ w.drive \in {"none", "ready", "parked", "claimed", "claimed+"}
 
@@ -358,15 +394,39 @@ ChangedOnlyByItsRequest == \A ch \in changes : subs[ch.x].in = Truth(ch.t, ch.n)
 LegitReach(x, k) ==
     /\ subs[x].in = startC[k] /\ ~Refused(x)
     /\ IF originC[k] = "replay"
-       THEN subs[x].who = "drive" /\ subs[x].pgen = madeUnder[k]
-       ELSE subs[x].who = "out" /\ subs[x].par = "w" /\ subs[x].pgen = madeUnder[k]
+       THEN subs[x].who = "drive" /\ subs[x].tgen = madeUnder[k]
+       ELSE subs[x].who = "out" /\ subs[x].par = "w" /\ subs[x].tgen = madeUnder[k]
 
 \* An unreached child goes on only when legitimately reached (ADR 0062,
-\* 0065, 0067).
+\* 0065, 0067), strictly: a child attached from outside only by a
+\* submission naming its parent run.
 ChildGoesOnOnlyWhenReached == \A e \in effects : e.by # 0 => LegitReach(e.by, e.k)
+
+\* The rule ADR 0103 adopts, keeping ADR 0065 decision 2: a child attached
+\* from outside is legitimately reached also by an outside submission
+\* without a parent (the saved parent is its parent); one made by a replay
+\* never is.
+LegitReach65(x, k) ==
+    \/ LegitReach(x, k)
+    \/ /\ subs[x].in = startC[k] /\ ~Refused(x)
+       /\ originC[k] = "external" /\ subs[x].who = "out" /\ subs[x].par = "none"
+
+ChildGoesOnOnlyWhenReached65 == \A e \in effects : e.by # 0 => LegitReach65(e.by, e.k)
+
+\* The same, within the guarantee's scope across an upgrade: a child made
+\* by a submission that sent its parent's generation (not one made before
+\* the update), reached by a submission that sends it or names no parent.
+SentGen(x) == subs[x].par = "none" \/ subs[x].pgen # 0
+ChildInScope(k) == IF \E m \in made : m.k = k THEN \E m \in made : m.k = k /\ m.sent ELSE ~LegacyChild
+
+ChildGoesOnOnlyWhenReached65InScope ==
+    \A e \in effects : e.by # 0 /\ SentGen(e.by) /\ ChildInScope(e.k) => LegitReach65(e.by, e.k)
 
 \* A child is attached under the parent run it was made for.
 ChildMadeUnderItsParent == \A m \in made : m.meant = m.under
+
+\* The same, for submissions that send the parent's generation.
+ChildMadeUnderItsParentInScope == \A m \in made : m.sent => m.meant = m.under
 
 \* A submission changes the generation it found; a result taken or given
 \* back is of the generation made or joined.
@@ -383,7 +443,8 @@ VerdictsTrue ==
         LET t == subs[v.x].t IN
         /\ v.out = "match" => subs[v.x].in = Truth(t, v.k)
         /\ v.out = "request" => subs[v.x].in # Truth(t, v.k)
-        /\ v.out = "parent" => IF v.k = 0 THEN ~v.live ELSE subs[v.x].pgen # madeUnder[v.k]
+        /\ v.out = "parent" => IF v.k = 0 THEN ~v.live ELSE subs[v.x].tgen # madeUnder[v.k]
+        /\ v.out = "nogen" => subs[v.x].par = "w" /\ subs[v.x].pgen = 0
 
 \* ---- the witnesses: violated once the wanted behaviour happened ----
 
@@ -405,6 +466,13 @@ NotExternalReachedAndCompleted ==
     ~(\E ch \in changes : ch.kind = "reach" /\ subs[ch.x].who = "out" /\ subs[ch.x].par = "w"
                           /\ originC[ch.n] = "external" /\ c.k = ch.n /\ c.status = "done"
                           /\ \E r \in returns : r.x = ch.x /\ r.of = ch.n)
+
+\* An old SDK's drive (sending no parent generation) reached its unreached
+\* child after a restart, which went on; W completed with its result.
+NotOldReachedAndCompleted ==
+    ~(\E ch \in changes : ch.kind = "reach" /\ subs[ch.x].who = "drive" /\ subs[ch.x].pgen = 0
+                          /\ c.k = ch.n /\ c.status = "done" /\ w.status = "done"
+                          /\ \E t \in taken : t.of = ch.n)
 
 \* ADR 0065 decision 2, "an omitted parent is the saved one": a child
 \* attached from outside reached by a resubmission without a parent.

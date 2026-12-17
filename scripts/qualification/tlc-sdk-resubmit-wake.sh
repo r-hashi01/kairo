@@ -58,10 +58,38 @@ m=SdkResubmitReach
 # The origin not told apart: an outside submission naming the parent.
 "$t" holds $m SdkResubmitReachNoOrigin
 "$t" breaks $m SdkResubmitReachNoOriginReach ChildGoesOnOnlyWhenReached "$out/reach-no-origin.json" drop-init
-# The draft with ADR 0065's omitted parent as the saved one: by design, an
-# outside submission without a parent reaches a child attached from outside.
+# The rule ADR 0103 adopts (Draft65): the draft keeping ADR 0065's omitted
+# parent as the saved one, for a child attached from outside only. It holds
+# every safety invariant with the reach of that contract
+# (ChildGoesOnOnlyWhenReached65); the strict one it breaks by design.
 "$t" holds $m SdkResubmitReachDraft65
 "$t" breaks $m SdkResubmitReachDraft65Reach ChildGoesOnOnlyWhenReached "$out/reach-draft65.json" drop-init
+# The rules turned down break that contract too.
+"$t" breaks $m SdkResubmitReachTodayReach65 ChildGoesOnOnlyWhenReached65 "$out/reach-today-65.json" drop-init
+"$t" breaks $m SdkResubmitReachIdReach65 ChildGoesOnOnlyWhenReached65 "$out/reach-id-65.json" drop-init
+"$t" breaks $m SdkResubmitReachNoOriginReach65 ChildGoesOnOnlyWhenReached65 "$out/reach-no-origin-65.json" drop-init
+# The upgrade, under the adopted rule. An old SDK sends no parent
+# generation: taken by the parent's id, the guarantee holds for what is
+# made and reached with the generation (InScope), the full one breaks (an
+# old drive of an earlier run makes a child under the later run), and an
+# old SDK's workflow still completes; refused, everything holds, and no old
+# SDK's workflow completes through a child.
+"$t" holds $m SdkResubmitReachDraft65Old
+"$t" breaks $m SdkResubmitReachDraft65OldGap ChildGoesOnOnlyWhenReached65 "$out/reach-old-gap.json" drop-init
+"$t" breaks $m SdkResubmitReachDraft65OldMade ChildMadeUnderItsParent "$out/reach-old-made.json" drop-init
+"$t" breaks $m SdkResubmitReachDraft65OldReaches NotOldReachedAndCompleted "$out/reach-old-reaches.json" drop-init
+"$t" holds $m SdkResubmitReachDraft65OldRefuse
+"$t" holds $m SdkResubmitReachDraft65OldRefuseReaches
+# A child made before the update has no parent generation recorded: taken
+# by the parent's id, the guarantee holds for the children made after, the
+# full one breaks (a drive of the parent's earlier run reaches it), and the
+# replay of its parent run reaches it and completes; never reached, it
+# holds, and the parent never completes.
+"$t" holds $m SdkResubmitReachDraft65Legacy
+"$t" breaks $m SdkResubmitReachDraft65LegacyGap ChildGoesOnOnlyWhenReached65 "$out/reach-legacy-gap.json" drop-init
+"$t" breaks $m SdkResubmitReachDraft65LegacyReaches NotReachedAndCompleted "$out/reach-legacy-reaches.json" drop-init
+"$t" holds $m SdkResubmitReachDraft65LegacyNoReach
+"$t" holds $m SdkResubmitReachDraft65LegacyNoReachReaches
 # The witnesses.
 for r in Today Id NoOrigin Draft Draft65; do
   "$t" breaks $m SdkResubmitReach${r}Wakes NotWokenAndCompleted "$out/reach-$r-wakes.json" drop-init
