@@ -172,7 +172,7 @@ func (e *Engine) answerOnStoppedLane(ctx context.Context, s *shard, id, parent s
 		case r.err != nil:
 			return SubmitResult{}, r.err, false
 		}
-		return SubmitResult{RunID: id, Existing: true, Generation: r.gen.public()}, nil, false
+		return SubmitResult{RunID: id, Existing: true, Generation: r.gen.public(), gen: r.gen, sdk: r.check}, nil, false
 	case <-ctx.Done():
 		return SubmitResult{}, ctx.Err(), false
 	case <-e.stopped:
@@ -191,7 +191,7 @@ func (s *shard) laneStart(m *msg) {
 		// It would wait for an earlier run's cleanup that does not end.
 		m.startReply <- startReply{err: errLaneRefused}
 	case r != nil && !s.laneRefuses(r) && r.started && (m.child == "" || m.child == r.parent):
-		m.startReply <- startReply{existing: true, gen: r.gen} // its lane goes on
+		m.startReply <- startReply{existing: true, gen: r.gen, check: sdkPlan(r.plan)} // its lane goes on
 	case r == nil || !s.laneRefuses(r):
 		m.startReply <- startReply{proceed: true}
 	case m.child != "" && m.child != r.parent:
@@ -199,7 +199,7 @@ func (s *shard) laneStart(m *msg) {
 	case !r.started:
 		m.startReply <- startReply{err: errLaneUnknown}
 	default:
-		m.startReply <- startReply{existing: true, gen: r.gen}
+		m.startReply <- startReply{existing: true, gen: r.gen, check: sdkPlan(r.plan)}
 	}
 }
 

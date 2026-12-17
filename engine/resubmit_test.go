@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -428,5 +429,152 @@ func TestSubmissionOfAnotherPlanChangesNothing(t *testing.T) {
 	}
 	if !unreached(t, e, c) {
 		t.Fatal("a refused submission reached the graph run's child")
+	}
+}
+
+// ADR 0103 on a stopped lane (ADR 0093): a submission that finds a run of
+// its id on a lane that goes on, while another lane stopped, is checked as
+// any other.
+func TestSubmissionWhileALaneIsStoppedIsChecked(t *testing.T) {
+	var broken atomic.Bool
+	e := newEngine(t, Config{Shards: 1, DataDir: t.TempDir(), NoSync: true, Sinks: func(tier Tier, shard int) (wal.Sink, error) {
+		switch tier {
+		case TierMemory:
+			return breakableSink{&wal.MemSink{}, &broken}, nil
+		case TierFile:
+			return &wal.MemSink{}, nil
+		}
+		return nil, nil
+	}})
+	mustPlan(t, e, workflowPlan)
+	mustPlan(t, e, `{"name":"gate","root":{"kind":"wait","id":"w","signal":"go"}}`)
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("work", false)})
+	mt := TierMemory
+	if _, err := e.Submit(context.Background(), SubmitRequest{Plan: "gate", RunID: "g", Tenant: "t", Tier: &mt}); err != nil {
+		t.Fatal(err)
+	}
+	broken.Store(true)
+	if _, err := e.ApplySignal(context.Background(), "g", SignalRequest{Name: "go", ID: "s", Payload: json.RawMessage("1")}); !errors.Is(err, ErrLaneFailed) {
+		t.Fatalf("the memory lane: %v", err)
+	}
+	if _, err := trySubmit(e, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("other", false)}); !errors.Is(err, ErrRequestMismatch) {
+		t.Fatalf("another workflow: %v", err)
+	}
+	if res, err := trySubmit(e, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("work", false)}); err != nil || !res.Existing {
+		t.Fatalf("its request: %+v %v", res, err)
+	}
+}
+
+// ADR 0103, decision 3: a finished child is answered only to a submission
+// naming its parent run, just after it finished and from its marker after a
+// restart.
+func TestFinishedChildIsAnsweredOnlyUnderItsParentRun(t *testing.T) {
+	st := newSharedStorage()
+	start := func() *Engine {
+		e := newEngine(t, st.config())
+		mustPlan(t, e, workflowPlan)
+		mustPlan(t, e, sdkCallPlan)
+		if err := e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	e := start()
+	earlier := mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("parent", false)}).Generation
+	if err := e.CancelTree(context.Background(), "p", "ended"); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, e, "p")
+	e.Close()
+	st.skew.Store(int64(25 * time.Hour)) // its marker expires: the id is made again
+	e = start()
+	pgen := mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("parent", false)}).Generation
+	if pgen == earlier {
+		t.Fatal("the parent's id was not made again")
+	}
+	call := SubmitRequest{Plan: "kairo.call/act", RunID: "c", Parent: "p", ParentGen: pgen, Input: json.RawMessage(`{"in":1}`)}
+	mustSubmit(t, e, call)
+	e.Signal("c", "go", json.RawMessage("1"))
+	wait(t, e, "c")
+	check := func(e *Engine, when string) {
+		t.Helper()
+		stale := call
+		stale.ParentGen = earlier
+		if _, err := trySubmit(e, stale); !errors.Is(err, ErrParentUnavailable) {
+			t.Fatalf("%s: from the earlier run of the parent: %v", when, err)
+		}
+		if res, err := trySubmit(e, call); err != nil || !res.Existing {
+			t.Fatalf("%s: from its parent run: %+v %v", when, res, err)
+		}
+	}
+	check(e, "finished")
+	e.Close()
+	e = start()
+	defer e.Close()
+	check(e, "from its marker")
+}
+
+// markerTree is a parent workflow p running, and its call c finished with
+// marker m (written as version writes it), as a kairod of that version
+// left them.
+func markerTree(t *testing.T, version byte, digest runDigest) (*Engine, string) {
+	t.Helper()
+	st := newSharedStorage()
+	start := func() *Engine {
+		e := newEngine(t, st.config())
+		mustPlan(t, e, workflowPlan)
+		mustPlan(t, e, sdkCallPlan)
+		if err := e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	e1 := start()
+	pgen := mustSubmit(t, e1, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("parent", false)}).Generation
+	e1.Close()
+	g, _ := newRunGen()
+	m := marker{runID: "c", at: time.Now().UnixMilli(), status: "completed", parent: "p", run: g, known: true, digest: digest}
+	if err := st.sink("done-0").Append(wal.Frame(nil, encodeMarkerVersion(nil, m, version))); err != nil {
+		t.Fatal(err)
+	}
+	e := start()
+	t.Cleanup(e.Close)
+	return e, pgen
+}
+
+// ADR 0099 decision 6, ADR 0102 decision 3: a call finished before input
+// digests keeps none in its marker: the replay of its parent run takes its
+// result as recorded; another submission is refused as unverifiable.
+func TestMarkerBeforeDigestsIsTakenOnlyByTheParentReplay(t *testing.T) {
+	e, pgen := markerTree(t, markerVersionAbandoned, runDigest{})
+	call := SubmitRequest{Plan: "kairo.call/act", RunID: "c", Parent: "p", ParentGen: pgen, Input: json.RawMessage(`{"in":1}`)}
+	if res, err := trySubmit(e, call); err != nil || !res.Existing {
+		t.Fatalf("the parent's replay: %+v %v", res, err)
+	}
+	other, _ := newRunGen()
+	stale := call
+	stale.ParentGen = other.public()
+	if _, err := trySubmit(e, stale); !errors.Is(err, ErrParentUnavailable) {
+		t.Fatalf("from another run of the parent: %v", err)
+	}
+	outside := call
+	outside.Parent, outside.ParentGen = "", ""
+	if _, err := trySubmit(e, outside); !errors.Is(err, ErrRequestUnverifiable) {
+		t.Fatalf("from outside: %v", err)
+	}
+}
+
+// ADR 0099 decision 6: the exception is the earlier format's only: a marker
+// of the format with the digest, without it, is unverifiable to every
+// submission, the parent's replay too.
+func TestMarkerWithoutItsDigestIsUnverifiable(t *testing.T) {
+	e, pgen := markerTree(t, markerVersion, runDigest{form: inputDigestForm})
+	call := SubmitRequest{Plan: "kairo.call/act", RunID: "c", Parent: "p", ParentGen: pgen, Input: json.RawMessage(`{"in":1}`)}
+	if _, err := trySubmit(e, call); !errors.Is(err, ErrRequestUnverifiable) {
+		t.Fatalf("the parent's replay: %v", err)
 	}
 }

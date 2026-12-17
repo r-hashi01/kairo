@@ -28,7 +28,6 @@ import (
 	"github.com/r-hashi01/kairo/blob"
 	"github.com/r-hashi01/kairo/core"
 	"github.com/r-hashi01/kairo/internal/durablefs"
-	"github.com/r-hashi01/kairo/internal/inputdigest"
 	"github.com/r-hashi01/kairo/ir"
 	"github.com/r-hashi01/kairo/live"
 	"github.com/r-hashi01/kairo/metrics"
@@ -932,6 +931,10 @@ type SubmitResult struct {
 	Existing bool `json:"existing"`
 	// ErrorCode: the existing run failed for this reason (RunInfo.ErrorCode).
 	ErrorCode string `json:"error_code,omitempty"`
+	// gen, sdk: the existing run found on a stopped lane's path, for the
+	// check of the request against it (ADR 0103).
+	gen runGen
+	sdk bool
 	// Generation is the generation of the run answering (ADR 0092, 0099
 	// decision 5): the new one's, or the existing one's (RunInfo.Generation).
 	// Empty for a legacy run, or a marker written before generations.
@@ -1032,36 +1035,26 @@ func (e *Engine) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, e
 func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, tier Tier, id string, generated bool) (SubmitResult, error) {
 	// The finished run of id, read once: its parent and generation are of
 	// the record found, not of another read when that one has expired.
-	var parent string
-	var gen runGen
+	f := found{finished: true}
 	e.waitMu.Lock()
 	ri, done := e.finished[id]
 	if done {
-		parent, gen = ri.Parent, ri.gen
+		f.parent, f.gen, f.digest = ri.Parent, ri.gen, ri
 	}
 	e.waitMu.Unlock()
 	if !done {
 		var en doneEntry
 		if en, done = e.marker(id); done {
-			parent, gen = en.parent, en.answering()
-			ri = markerDigest(en)
+			f.parent, f.gen, f.digest, f.legacy = en.parent, en.answering(), markerDigest(en), en.digest == nil
 		}
 	}
-	_, _, sdk := inputdigest.SDKPlan(p.Name)
 	if done {
 		if generated {
 			return SubmitResult{}, errGeneratedRunIDCollision
 		}
-		if req.Parent != "" && req.Parent != parent {
-			return SubmitResult{}, ErrParentUnavailable
-		}
-		if sdk {
-			// Checked by the digest it keeps (ADR 0102, 0103).
-			if err := checkFinished(id, requestOfSubmission(p.Name, req.Input), ri); err != nil {
-				return SubmitResult{}, err
-			}
-		}
-		return SubmitResult{RunID: id, Existing: true, Generation: gen.public()}, nil
+		// Answered by the rule every run found is (ADR 0103).
+		res, _, err := e.answerExisting(ctx, req, p, id, f)
+		return res, err
 	}
 	attached := false
 	var parentGen runGen
@@ -1115,6 +1108,9 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		// A lane stopped (ADR 0093): answered at once, holding no slot and
 		// no place in a queue, unless it is not that lane's to answer.
 		if res, err, proceed := e.answerOnStoppedLane(ctx, sh, id, req.Parent, tier, generated); !proceed {
+			if err == nil && res.Existing {
+				return e.answerFound(ctx, req, p, tier, id, generated, attached, found{gen: res.gen, sdk: res.sdk})
+			}
 			if err != nil && attached && !errors.Is(err, ErrUnconfirmed) {
 				e.detach(req.Parent, id)
 			}
@@ -1160,6 +1156,9 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			// which answers for it.
 			return e.submitID(ctx, req, p, tier, id, generated)
 		}
+		if err == nil && res.Existing {
+			return e.answerFound(ctx, req, p, tier, id, generated, attached, found{gen: res.gen, sdk: res.sdk})
+		}
 		if err != nil && attached && !errors.Is(err, ErrUnconfirmed) {
 			e.detach(req.Parent, id)
 		}
@@ -1201,17 +1200,8 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			}
 			return SubmitResult{}, errGeneratedRunIDCollision
 		}
-		if r.existing && (r.check || sdk) {
-			// Checked before it changes the run (ADR 0103); asked again of
-			// what is there if the run checked is gone.
-			res, again, err := e.joinChecked(ctx, req, id, r.gen, requestOfSubmission(p.Name, req.Input))
-			if (again || err != nil) && attached {
-				e.detach(req.Parent, id)
-			}
-			if again {
-				return e.submitID(ctx, req, p, tier, id, generated)
-			}
-			return res, err
+		if r.existing {
+			return e.answerFound(ctx, req, p, tier, id, generated, attached, found{gen: r.gen, sdk: r.check})
 		}
 		return SubmitResult{RunID: id, Existing: r.existing, Generation: r.gen.public()}, nil
 	case <-ctx.Done():
@@ -1236,6 +1226,21 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		// durable is unknown, and the next Start knows (issue 146).
 		return SubmitResult{RunID: id}, fmt.Errorf("%w (%w)", ErrUnconfirmed, e.closedErr())
 	}
+}
+
+// answerFound answers a submission its shard found a run of its id for (by
+// the rule answerExisting keeps, ADR 0103), giving back the place its
+// attach reserved if it was refused or the run checked is gone; asked
+// again of what is there then.
+func (e *Engine) answerFound(ctx context.Context, req SubmitRequest, p *ir.Plan, tier Tier, id string, generated, attached bool, f found) (SubmitResult, error) {
+	res, again, err := e.answerExisting(ctx, req, p, id, f)
+	if (again || err != nil) && attached {
+		e.detach(req.Parent, id)
+	}
+	if again {
+		return e.submitID(ctx, req, p, tier, id, generated)
+	}
+	return res, err
 }
 
 // attach adds child to the children of parent's run, of generation gen if

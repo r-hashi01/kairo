@@ -167,12 +167,39 @@ func externalChild(plan string, input []byte) bool {
 	return ok && r.ExternalParent
 }
 
-// joinChecked answers a submission of an SDK plan that found a run of its
-// id not finished, generation gen (ADR 0103): checked against the run's
-// start input (an evicted run is loaded for it), and, matched, the run is
-// woken or reached as the submission may, if it is still that generation.
-// Done again with what is there if the run checked is gone.
-func (e *Engine) joinChecked(ctx context.Context, req SubmitRequest, id string, gen runGen, sub subRequest) (SubmitResult, bool, error) {
+// found is a run of a submission's id, where Submit found it: finished
+// (its record of finishing: no input, but its digest), or not (answered by
+// its shard; read for the check).
+type found struct {
+	gen      runGen
+	finished bool
+	sdk      bool // not finished: the shard says it is an SDK plan's run
+	// Finished: its parent, and the digest its record keeps; legacy: the
+	// record is a marker before the digest (ADR 0102, decision 3).
+	parent string
+	digest RunInfo
+	legacy bool
+}
+
+// answerExisting answers a submission that found a run of its id, on every
+// path that finds one (finished, on a stopped lane, or by its shard), by
+// one rule (ADR 0103): of the parent it names, of that parent's run there
+// now if it names its generation; of the request the run was made for;
+// and, matched and not finished, only then woken or reached, as the run
+// checked. Graph runs are answered as before. again: the run checked is
+// gone, and the submission is to be done again with what is there.
+func (e *Engine) answerExisting(ctx context.Context, req SubmitRequest, p *ir.Plan, id string, f found) (SubmitResult, bool, error) {
+	existing := SubmitResult{RunID: id, Existing: true, Generation: f.gen.public()}
+	if f.finished && req.Parent != "" && req.Parent != f.parent {
+		return SubmitResult{}, false, ErrParentUnavailable
+	}
+	if !sdkPlan(p) && !f.sdk && !(f.finished && f.digest.InputDigestVersion != 0) {
+		return existing, false, nil
+	}
+	sub := requestOfSubmission(p.Name, req.Input)
+	if f.finished {
+		return existing, false, e.checkFinishedRun(id, req, sub, f)
+	}
 	ri, err := e.GetInput(ctx, id)
 	switch {
 	case errors.Is(err, ErrUnknownRun), errors.Is(err, ErrKeptOutputUnverified):
@@ -185,7 +212,7 @@ func (e *Engine) joinChecked(ctx context.Context, req SubmitRequest, id string, 
 	case err != nil:
 		return SubmitResult{}, false, err
 	}
-	if ri.gen != gen {
+	if ri.gen != f.gen {
 		return SubmitResult{}, true, nil
 	}
 	if ri.Input == nil && !finishedStatus(ri.Status) {
@@ -193,11 +220,8 @@ func (e *Engine) joinChecked(ctx context.Context, req SubmitRequest, id string, 
 		return SubmitResult{}, false, fmt.Errorf("%w: run %s could not be loaded to check the request", ErrNotAccepted, id)
 	}
 	if ri.Input == nil {
-		// Finished and forgotten but for its digest (ADR 0102).
-		if err := checkFinished(id, sub, ri); err != nil {
-			return SubmitResult{}, false, err
-		}
-		return SubmitResult{RunID: id, Existing: true, Generation: gen.public()}, false, nil
+		// Finished meanwhile, and kept but for its digest (ADR 0102).
+		return existing, false, e.checkFinishedRun(id, req, sub, found{gen: f.gen, finished: true, parent: ri.Parent, digest: ri})
 	}
 	if err := checkLive(id, sub, ri.Plan, ri.Input); err != nil {
 		return SubmitResult{}, false, err
@@ -215,7 +239,7 @@ func (e *Engine) joinChecked(ctx context.Context, req SubmitRequest, id string, 
 		testBeforeResume(id)
 	}
 	reply := make(chan error, 1)
-	e.shardFor(id).inbox.Push(msg{kind: mResume, runID: id, gen: gen, reach: reach, drive: req.Drive, errReply: reply})
+	e.shardFor(id).inbox.Push(msg{kind: mResume, runID: id, gen: f.gen, reach: reach, drive: req.Drive, errReply: reply})
 	// Matched: applied whatever the submitter does now, as attach is.
 	select {
 	case err := <-reply:
@@ -230,7 +254,48 @@ func (e *Engine) joinChecked(ctx context.Context, req SubmitRequest, id string, 
 	case <-e.stopped:
 		return SubmitResult{}, false, e.closedErr()
 	}
-	return SubmitResult{RunID: id, Existing: true, Generation: gen.public()}, false, nil
+	return existing, false, nil
+}
+
+// checkFinishedRun checks a submission against a finished run (ADR 0103):
+// one naming its parent's generation, against the parent's run there now
+// (a child does not finish after its parent run, nor outlive it: ADR 0067);
+// its request, by the digest the run keeps (ADR 0102). A marker before the
+// digest keeps none: the replay of the parent run takes its result as
+// recorded; another submission is refused as unverifiable (ADR 0099,
+// decision 6; ADR 0102, decision 3).
+func (e *Engine) checkFinishedRun(id string, req SubmitRequest, sub subRequest, f found) error {
+	if req.Parent != "" && req.ParentGen != "" {
+		if now, ok := e.genNow(req.Parent); !ok || now.public() != req.ParentGen {
+			return ErrParentUnavailable
+		}
+	}
+	if f.legacy {
+		if req.Parent != "" && !externalChild(inputdigest.PlanWorkflow, req.Input) {
+			return nil
+		}
+		return &RequestUnverifiableError{RunID: id, Reason: "it finished before input digests, keeping none: read its result by its id"}
+	}
+	return checkFinished(id, sub, f.digest)
+}
+
+// genNow is the generation of the run of id there now: running, or
+// finished and remembered. ok is false when there is none.
+func (e *Engine) genNow(id string) (runGen, bool) {
+	if g, ok := e.runGenOf(id); ok {
+		return g, true
+	}
+	e.waitMu.Lock()
+	ri, done := e.finished[id]
+	e.waitMu.Unlock()
+	if done {
+		return ri.gen, !ri.gen.legacy()
+	}
+	if en, ok := e.marker(id); ok {
+		g := en.answering()
+		return g, !g.legacy()
+	}
+	return runGen{}, false
 }
 
 // resume applies a matched submission to generation gen of run id (shard
@@ -240,6 +305,11 @@ func (s *shard) resume(m *msg) {
 	r := s.runs[m.runID]
 	if r == nil || r.gen != m.gen {
 		m.errReply <- errGenerationGone
+		return
+	}
+	if s.laneRefuses(r) {
+		// Its lane stopped (ADR 0093): answered as it is, not changed.
+		m.errReply <- nil
 		return
 	}
 	if r.unreached && m.reach {
