@@ -25,11 +25,11 @@ type Context struct {
 	k  *Kairo
 	id string
 	// gen is the generation of the run of id driven (ADR 0097; embedded).
-	gen    string
+	gen string
 	// kairodGen: on kairod, the generation of the run driven, sent as the
 	// parent generation of the runs it makes or reaches (ADR 0103).
 	kairodGen string
-	replay *replayDrive
+	replay    *replayDrive
 	// lane names a branch of Parallel: its calls' ids carry it, so that
 	// branches running at once number their calls without racing.
 	lane string
