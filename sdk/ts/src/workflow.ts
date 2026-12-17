@@ -1004,7 +1004,7 @@ export class Kairo {
 					continue;
 				}
 				try {
-					await this.runAs(w.name, w.input, claim.run.run_id, claim.run.parent ? { id: claim.run.parent } : undefined);
+					await this.runAs(w.name, w.input, claim.run.run_id, claim.run.parent ? { id: claim.run.parent } : undefined, '', claim.run.generation ?? '');
 					await this.backend.releaseWorkflow(claim);
 				} catch (e) {
 					await this.backend.releaseWorkflow(claim, releaseRetry(e));
@@ -1820,7 +1820,7 @@ export class Kairo {
 		}
 		rt?.driving(true);
 		try {
-			return await this.runAs(name, input, id, parent ? { id: parent } : undefined, gen);
+			return await this.runAs(name, input, id, parent ? { id: parent } : undefined, gen, claim?.run.generation ?? '');
 		} catch (e) {
 			if ((this.draining || this.closing) && remote && claim) {
 				await remote.releaseWorkflow(claim, true);
@@ -2128,6 +2128,11 @@ export class Kairo {
 	 * with signal and cancelled when it runs inside it (a child workflow),
 	 * and gen, the generation of the parent run driven. Embedded, gen is the
 	 * generation of the run of id to drive ("": the run of id now; ADR 0097).
+	 *
+	 * driven, on kairod: the generation of the run kairod gave this process
+	 * to drive (its claim). That run is found as it is, not submitted again:
+	 * a submission naming the parent without its generation would reach it
+	 * by the parent's id, were it unreached again by a restart (ADR 0103).
 	 */
 	private async runAs(
 		name: string,
@@ -2135,12 +2140,13 @@ export class Kairo {
 		id: string,
 		parent?: { id: string; gen?: string; signal?: AbortSignal; cancelled?: () => boolean; text?: string },
 		gen = '',
+		driven = '',
 	): Promise<unknown> {
 		// The reach of the run, once published: by the parent's replay that
 		// checked or made it (mark), or by a drive of a child run (parentGen).
 		const reached: { parentGen?: string; mark?: { gen: string; on: boolean } } = {};
 		try {
-			return await this.runAsReached(name, input, id, parent, gen, reached);
+			return await this.runAsReached(name, input, id, parent, gen, reached, driven);
 		} finally {
 			if (this.rt && reached.parentGen !== undefined) this.rt.reach(id, reached.parentGen, false);
 			if (this.rt && reached.mark?.on) this.rt.reach(id, reached.mark.gen, false);
@@ -2154,6 +2160,7 @@ export class Kairo {
 		parent: { id: string; gen?: string; signal?: AbortSignal; cancelled?: () => boolean; text?: string } | undefined,
 		gen: string,
 		reached: { parentGen?: string; mark?: { gen: string; on: boolean } },
+		driven: string,
 	): Promise<unknown> {
 		const current = this.currentVersion(name);
 		if (current === undefined) throw new Error(`no workflow ${name}`);
@@ -2174,8 +2181,9 @@ export class Kairo {
 		// A new run starts with the current version; one that exists goes on
 		// with the version it started with (ADR 0060). Of a run of the id (gen
 		// given): found only if it is still there, as that run; none is made
-		// for it (ADR 0097).
-		const started = await this.backend.run(
+		// for it (ADR 0097). On kairod, a run given to drive here exists, and
+		// is not submitted again (ADR 0103).
+		const started = !this.rt && driven ? { run_id: id, existing: true } : await this.backend.run(
 			PLAN_WORKFLOW,
 			workflowInput(name, current, exactValue(text)),
 			{
@@ -2204,6 +2212,10 @@ export class Kairo {
 				reached.parentGen = g.parentGeneration;
 			}
 		}
+		// On kairod, the run of id now is the run given to drive here, or the
+		// drive is for an earlier run of the id.
+		if (!this.rt && driven && (info.generation ?? '') !== driven)
+			throw new StaleRunError(`kairo: the work is for an earlier run of the same id: workflow ${id}`);
 		if (finished(info)) return done(id, info);
 		// Driven with the workflow, version and input it started with, whoever
 		// drives it, embedded or on kairod: not the input of a submission that

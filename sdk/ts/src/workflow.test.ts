@@ -17,7 +17,7 @@ import { KairoError } from './client.ts';
 import { ObservationKind, StepStatus } from './observe.ts';
 import { MetricName, type Metric } from './metrics.ts';
 import { PostgresStore, SQLiteStore } from './store.ts';
-import { ParentUnavailableError } from './store.ts';
+import { ParentUnavailableError, StaleRunError } from './store.ts';
 import { CallError, CancelledError, Kairo, RetryableError, RunSettledError, Suspended, UnknownOutcomeError } from './workflow.ts';
 import { RequestMismatchError, RequestUnverifiableError } from './identity.ts';
 
@@ -812,8 +812,44 @@ test('a submission kairod cannot check is refused as unverifiable', async () => 
 // ADR 0103, decision 3: a workflow's drive on kairod makes and reaches its
 // calls, waits and children naming the parent run it drives, by its
 // generation; so do a wait made by a signal sent ahead of it and a run
-// attached under the workflow from outside.
+// attached under the workflow from outside. A run kairod gave a process to
+// drive is not submitted again: no submission names a parent without its
+// generation.
 describe('kairod parent generations', { skip: !hasGo }, () => {
+	// ADR 0103: a run kairod gave a process to drive is driven only as the
+	// run of that generation; another run of its id is not driven for it.
+	// A drive given with the run (claimWorkflow with its id), or by the
+	// drives' loop (a tick, without one).
+	for (const by of ['run', 'tick'] as const) {
+		test(`a drive given for another run of the id by its ${by} is stopped`, async () => {
+			const backend = new HttpBackend({ url, worker: sock, concurrency: 8 });
+			const claim = backend.claimWorkflow.bind(backend);
+			backend.claimWorkflow = async (...args) => {
+				const c = await claim(...args);
+				if (c && (by === 'run') === (args[1] !== undefined)) c.run = { ...c.run, generation: 'an-earlier-run' };
+				return c;
+			};
+			let went = 0;
+			const id = `ts-stale-${by}`;
+			const k = new Kairo({ backend, mode: 'suspend', wake: async () => {} });
+			try {
+				k.workflow(id, async (ctx) => {
+					await ctx.waitFor('go');
+					return ++went;
+				});
+				await k.start();
+				if (by === 'run') await assert.rejects(k.run(id, null, { id }), StaleRunError);
+				else {
+					await assert.rejects(k.run(id, null, { id }), Suspended);
+					await assert.rejects(k.signal(id, 'go', null), StaleRunError);
+				}
+				assert.equal(went, 0, 'driven for another run of its id');
+			} finally {
+				await k.close();
+			}
+		});
+	}
+
 	test('the runs made under a workflow name its run by its generation', async () => {
 		const seen: { method: string; path: string; body: unknown }[] = [];
 		const proxy = await serveHTTP(async (req) => {
@@ -861,6 +897,8 @@ describe('kairod parent generations', { skip: !hasGo }, () => {
 			const wf = (await (await fetch(`${url}/v1/runs/${id}`)).json()) as { generation?: string };
 			assert.ok(wf.generation, 'the workflow has a generation');
 			const submits = seen.filter((r) => r.method === 'POST' && r.path === '/v1/runs').map((r) => r.body as Record<string, unknown>);
+			for (const b of submits)
+				if (b.parent !== undefined) assert.ok(b.parent_gen, `submitted naming a parent without its generation: ${JSON.stringify(b)}`);
 			const made = {
 				call: submits.filter((b) => b.plan === 'kairo.call/ts-parent-gen-act'),
 				wait: submits.filter((b) => b.plan === 'kairo.wait/go' && !b.initial_signal),
