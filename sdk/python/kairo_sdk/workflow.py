@@ -1226,7 +1226,7 @@ class Kairo:
                     await self.backend.release(claim)
                     continue
                 try:
-                    await self._run_as(w[0], w[2], run["run_id"], run.get("parent"))
+                    await self._run_as(w[0], w[2], run["run_id"], run.get("parent"), driven=run.get("generation") or "")
                 except (Suspended, _NotHere):
                     await self.backend.release(claim)
                 except BaseException as e:
@@ -2125,7 +2125,7 @@ class Kairo:
         if rt is not None:
             rt.driving(True)
         try:
-            return await self._run_as(name, input, id, parent, gen=gen)
+            return await self._run_as(name, input, id, parent, gen=gen, driven=(claim["run"].get("generation") or "") if claim is not None else "")
         except BaseException as e:
             if (self._draining or self._closing) and remote is not None and claim is not None:
                 await remote.release(claim, True)
@@ -2404,18 +2404,24 @@ class Kairo:
                 await self._wake_up()
 
     async def _run_as(self, name: str, input: Any, id: str, parent: str | None = None, up: Context | None = None,
-                      gen: str = "", parent_gen: str = "", text: str | None = None) -> Any:
+                      gen: str = "", parent_gen: str = "", text: str | None = None, driven: str = "") -> Any:
         """Drives workflow id here. parent: the workflow that made it, if any;
         up, its context when it runs inside it (a child workflow). Embedded,
         gen is the generation of the run of id to drive ("": the run of id
         now), and parent_gen that of the parent run driven, for a child
-        workflow it reaches (ADR 0097)."""
+        workflow it reaches (ADR 0097).
+
+        driven, on kairod: the generation of the run kairod gave this process
+        to drive (its claim). That run is found as it is, not submitted
+        again: a submission naming the parent without its generation would
+        reach it by the parent's id, were it unreached again by a restart
+        (ADR 0103)."""
         # What _run_as_reached marked reached: (id, the parent run's
         # generation); and the reach its start publishes, once committed.
         reached: list[tuple[str, str]] = []
         marks: list[ReachMark] = []
         try:
-            return await self._run_as_reached(name, input, id, parent, up, gen, parent_gen, reached, marks, text)
+            return await self._run_as_reached(name, input, id, parent, up, gen, parent_gen, reached, marks, text, driven)
         finally:
             if self._rt is not None:
                 for run_id, made_under in reached:
@@ -2482,7 +2488,7 @@ class Kairo:
 
     async def _run_as_reached(self, name: str, input: Any, id: str, parent: str | None = None, up: Context | None = None,
                               gen: str = "", parent_gen: str = "", reached: list[tuple[str, str]] | None = None,
-                              marks: list[ReachMark] | None = None, text: str | None = None) -> Any:
+                              marks: list[ReachMark] | None = None, text: str | None = None, driven: str = "") -> Any:
         current = self._current_version(name)
         if current is None:
             raise KeyError(f"no workflow {name}")
@@ -2505,25 +2511,32 @@ class Kairo:
                 if marks is not None:
                     marks.append(mark)
         # A new run starts with the current version; one that exists goes on
-        # with the version it started with (ADR 0060).
-        started = await self.backend.run(
-            PLAN_WORKFLOW,
-            _workflow_input(name, current, input),
-            run_id=id,
-            vars={"started_at": self._now()},
-            parent=parent,
-            workflow=name,
-            **identity,
-            # Of a run of the id (gen given): found only if it is still there,
-            # as that run; none is made for it (ADR 0097).
-            **_gen_kw(parent_gen=parent_gen, existing_gen=gen),
-        )
+        # with the version it started with (ADR 0060). On kairod, a run given
+        # to drive here exists, and is not submitted again (ADR 0103).
+        started: dict[str, Any] = {"run_id": id, "existing": True}
+        if rt is not None or not driven:
+            started = await self.backend.run(
+                PLAN_WORKFLOW,
+                _workflow_input(name, current, input),
+                run_id=id,
+                vars={"started_at": self._now()},
+                parent=parent,
+                workflow=name,
+                **identity,
+                # Of a run of the id (gen given): found only if it is still
+                # there, as that run; none is made for it (ADR 0097).
+                **_gen_kw(parent_gen=parent_gen, existing_gen=gen),
+            )
         if rt is not None and not gen:
             # Made, or checked (and, made before generations, given one in
             # the same transaction).
             gen = started.get("generation") or ""
         info, run_gen, run_parent_gen = await self._read(id, input=True)
         if rt is not None and (run_gen != gen or (parent_gen and run_parent_gen != parent_gen)):
+            raise StaleRunError(f"workflow {id}: the work is for an earlier run of the same id")
+        # On kairod, the run of id now is the run given to drive here, or the
+        # drive is for an earlier run of the id.
+        if rt is None and driven and (info.get("generation") or "") != driven:
             raise StaleRunError(f"workflow {id}: the work is for an earlier run of the same id")
         if rt is not None and parent is not None and reached is not None and mark is None:
             # A drive of a child run: reached, as a child of the parent run it

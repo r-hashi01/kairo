@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from kairo_sdk.backend import EmbeddedBackend, HttpBackend, KairodOutdatedError
 from kairo_sdk.identity import RequestMismatchError, RequestUnverifiableError
 from kairo_sdk.observe import STEP_FINISHED, STEP_UNKNOWN
-from kairo_sdk.store import ParentUnavailableError, SQLiteStore
+from kairo_sdk.store import ParentUnavailableError, SQLiteStore, StaleRunError
 from kairo_sdk.client import KairoError
 from kairo_sdk.metrics import Metric, MetricEmitter
 from kairo_sdk.workflow import CallError, Cancelled, Kairo, RunSettledError, StoppedError, Suspended, UnknownOutcomeError
@@ -867,7 +867,9 @@ class WorkflowTest(unittest.TestCase):
         """ADR 0103, decision 3: a workflow's drive on kairod makes and
         reaches its calls, waits and children naming the parent run it
         drives, by its generation; so do a wait made by a signal sent ahead
-        of it and a run attached under the workflow from outside."""
+        of it and a run attached under the workflow from outside. A run
+        kairod gave a process to drive is not submitted again: no submission
+        names a parent without its generation."""
         if type(self) is not WorkflowTest:
             self.skipTest("kairod only")
         target = self.url
@@ -933,6 +935,9 @@ class WorkflowTest(unittest.TestCase):
             generation = json.load(res).get("generation")
         self.assertTrue(generation, "the workflow has a generation")
         submits = [b for m, p, b in proxy.seen if m == "POST" and p == "/v1/runs" and isinstance(b, dict)]
+        for b in submits:
+            if "parent" in b:
+                self.assertTrue(b.get("parent_gen"), f"submitted naming a parent without its generation: {b}")
         made = {
             "call": [b for b in submits if b.get("plan") == "kairo.call/py-parent-gen-act"],
             "wait": [b for b in submits if b.get("plan") == "kairo.wait/go" and not b.get("initial_signal")],
@@ -944,6 +949,60 @@ class WorkflowTest(unittest.TestCase):
             self.assertTrue(bodies, f"no {what} submitted")
             for b in bodies:
                 self.assertEqual((b.get("parent"), b.get("parent_gen")), (id, generation), f"{what} submitted as {b}")
+
+    def test_a_drive_given_for_another_run_of_the_id_is_stopped(self) -> None:
+        """ADR 0103: a run kairod gave a process to drive is driven only as
+        the run of that generation; another run of its id is not driven for
+        it. Given with the run (a claim of its id), or by the drives' loop
+        (a tick, without one)."""
+        if type(self) is not WorkflowTest:
+            self.skipTest("kairod only")
+        for by in ("run", "tick"):
+            with self.subTest(by):
+                went = 0
+                id = f"py-stale-{by}"
+
+                async def main() -> None:
+                    nonlocal went
+                    backend = HttpBackend(self.url, worker=self.sock, concurrency=8)
+                    claim = backend.claim
+
+                    async def tampered(workflows, run_id="", timeout_ms=0):
+                        c = await claim(workflows, run_id, timeout_ms)
+                        if c is not None and (by == "run") == bool(run_id):
+                            c["run"] = dict(c["run"], generation="an-earlier-run")
+                        return c
+
+                    backend.claim = tampered  # type: ignore[method-assign]
+                    k = Kairo(backend=backend, mode="wait" if by == "run" else "suspend", wake=None if by == "run" else self._no_wake)
+
+                    @k.workflow(id)
+                    async def wf(ctx, input):
+                        nonlocal went
+                        if by == "tick":
+                            await ctx.wait_for("go")
+                        went += 1
+                        return went
+
+                    try:
+                        await k.start()
+                        if by == "run":
+                            with self.assertRaises(StaleRunError):
+                                await k.run(id, None, id=id)
+                        else:
+                            with self.assertRaises(Suspended):
+                                await k.run(id, None, id=id)
+                            with self.assertRaises(StaleRunError):
+                                await k.signal(id, "go", None)
+                    finally:
+                        await k.close()
+
+                asyncio.run(main())
+                self.assertEqual(went, 0, "driven for another run of its id")
+
+    @staticmethod
+    async def _no_wake(_at: int) -> None:
+        pass
 
     def test_a_run_without_its_saved_input_is_not_driven(self) -> None:
         """ADR 0102, decision 4: a run whose saved workflow and input kairod
