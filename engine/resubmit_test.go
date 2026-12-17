@@ -1,0 +1,432 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/r-hashi01/kairo/core"
+	"github.com/r-hashi01/kairo/wal"
+)
+
+// An SDK's call: a wait, so that nothing of it goes on but a reach.
+const sdkCallPlan = `{"name":"kairo.call/act","root":{"kind":"wait","id":"hold","signal":"go"}}`
+
+func resubmitEngine(t *testing.T, dir string) *Engine {
+	t.Helper()
+	e := newEngine(t, Config{Shards: 4, DataDir: dir, NoSync: true})
+	mustPlan(t, e, workflowPlan)
+	mustPlan(t, e, sdkCallPlan)
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// otherShard is an id of prefix whose shard is not id's.
+func otherShard(e *Engine, id, prefix string) string {
+	for i := 0; ; i++ {
+		c := prefix + strconv.Itoa(i)
+		if e.shardFor(c) != e.shardFor(id) {
+			return c
+		}
+	}
+}
+
+func startRecord(workflow string, external bool) json.RawMessage {
+	if external {
+		return json.RawMessage(`{"workflow":"` + workflow + `","input":null,"external_parent":true}`)
+	}
+	return json.RawMessage(`{"workflow":"` + workflow + `","input":null}`)
+}
+
+func mustSubmit(t *testing.T, e *Engine, req SubmitRequest) SubmitResult {
+	t.Helper()
+	ft := TierFile
+	req.Tier, req.Tenant = &ft, "t"
+	res, err := e.Submit(context.Background(), req)
+	if err != nil {
+		t.Fatalf("submit %s: %v", req.RunID, err)
+	}
+	return res
+}
+
+func trySubmit(e *Engine, req SubmitRequest) (SubmitResult, error) {
+	ft := TierFile
+	req.Tier, req.Tenant = &ft, "t"
+	return e.Submit(context.Background(), req)
+}
+
+func unreached(t *testing.T, e *Engine, id string) bool {
+	t.Helper()
+	ri, err := e.Get(context.Background(), id)
+	if err != nil {
+		t.Fatalf("get %s: %v", id, err)
+	}
+	return ri.unreached
+}
+
+// A parent workflow p and its call c on another shard, both running when
+// kairod restarts: c is unreached after it.
+func restartedTree(t *testing.T) (e *Engine, p, c, pgen string) {
+	t.Helper()
+	dir := t.TempDir()
+	e1 := resubmitEngine(t, dir)
+	p = "p"
+	c = otherShard(e1, p, "c")
+	pgen = mustSubmit(t, e1, SubmitRequest{Plan: "kairo.workflow", RunID: p, Input: startRecord("parent", false)}).Generation
+	mustSubmit(t, e1, SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: p, ParentGen: pgen, Input: json.RawMessage(`{"in":1}`)})
+	e1.Close()
+	e = resubmitEngine(t, dir)
+	t.Cleanup(e.Close)
+	if !unreached(t, e, c) {
+		t.Fatal("the call is reached by the restart")
+	}
+	return e, p, c, pgen
+}
+
+// ADR 0103, decisions 1 and 3: an unreached call is reached only by a
+// submission of its request naming its parent run; one refused, or one
+// that may not reach it, changes nothing.
+func TestResubmissionReachesOnlyWhenItMatches(t *testing.T) {
+	e, p, c, pgen := restartedTree(t)
+	other, _ := newRunGen()
+
+	_, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: p, ParentGen: pgen, Input: json.RawMessage(`{"in":2}`)})
+	var mismatch *RequestMismatchError
+	if !errors.As(err, &mismatch) || !slices.Equal(mismatch.Differs, []string{"input"}) {
+		t.Fatalf("another input: %v, want its input differs", err)
+	}
+	if !unreached(t, e, c) {
+		t.Fatal("a refused submission reached the call")
+	}
+	if res := mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: c, Input: json.RawMessage(`{"in":1}`)}); !res.Existing {
+		t.Fatalf("without its parent: %+v", res)
+	}
+	if !unreached(t, e, c) {
+		t.Fatal("a submission without the parent reached a call its replay made")
+	}
+	if _, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: p, ParentGen: other.public(), Input: json.RawMessage(`{"in":1}`)}); !errors.Is(err, ErrParentUnavailable) {
+		t.Fatalf("another run of the parent: %v, want ErrParentUnavailable", err)
+	}
+	if !unreached(t, e, c) {
+		t.Fatal("a submission naming another run of the parent reached the call")
+	}
+	res := mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: p, ParentGen: pgen, Input: json.RawMessage(`{"in":1}`)})
+	if ri, _ := e.Get(context.Background(), c); !res.Existing || res.Generation != ri.Generation {
+		t.Fatalf("the parent's replay: %+v, want the call's generation %s", res, ri.Generation)
+	}
+	if unreached(t, e, c) {
+		t.Fatal("the parent's replay did not reach the call")
+	}
+}
+
+// ADR 0103, decision 3: a submission without the parent's generation (an
+// SDK before it) compares the parent by its id, as before.
+func TestSubmissionWithoutTheParentGenerationReachesByTheParentID(t *testing.T) {
+	e, p, c, _ := restartedTree(t)
+	if res := mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: p, Input: json.RawMessage(`{"in":1}`)}); !res.Existing {
+		t.Fatalf("%+v", res)
+	}
+	if unreached(t, e, c) {
+		t.Fatal("not reached by its parent's id")
+	}
+}
+
+// ADR 0103, decision 3: a child is made only under the parent run named.
+func TestChildIsMadeOnlyUnderTheParentRunNamed(t *testing.T) {
+	e := resubmitEngine(t, t.TempDir())
+	defer e.Close()
+	pgen := mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("parent", false)}).Generation
+	other, _ := newRunGen()
+	c := otherShard(e, "p", "c")
+	if _, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: "p", ParentGen: other.public(), Input: json.RawMessage(`{"in":1}`)}); !errors.Is(err, ErrParentUnavailable) {
+		t.Fatalf("under another run of the parent: %v", err)
+	}
+	if _, err := e.Get(context.Background(), c); !errors.Is(err, ErrUnknownRun) {
+		t.Fatalf("made under another run of its parent: %v", err)
+	}
+	if res := mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: "p", ParentGen: pgen, Input: json.RawMessage(`{"in":1}`)}); res.Existing {
+		t.Fatalf("%+v", res)
+	}
+	if children, err := e.Children(context.Background(), "p"); err != nil || len(children) != 1 || children[0].RunID != c {
+		t.Fatalf("children: %+v %v", children, err)
+	}
+}
+
+// ADR 0103, decision 3: a child attached from outside is reached by an
+// outside submission naming its parent run, or naming none (ADR 0065); one
+// its parent's replay made only by that replay.
+func TestChildIsReachedByWhoMadeIt(t *testing.T) {
+	dir := t.TempDir()
+	e1 := resubmitEngine(t, dir)
+	pgen := mustSubmit(t, e1, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("parent", false)}).Generation
+	ext := otherShard(e1, "p", "ext")
+	made := otherShard(e1, "p", "made")
+	mustSubmit(t, e1, SubmitRequest{Plan: "kairo.workflow", RunID: ext, Parent: "p", ParentGen: pgen, Input: startRecord("x", true)})
+	mustSubmit(t, e1, SubmitRequest{Plan: "kairo.workflow", RunID: made, Parent: "p", ParentGen: pgen, Input: startRecord("m", false)})
+	e1.Close()
+	e := resubmitEngine(t, dir)
+	defer e.Close()
+
+	// Outside submissions do not reach a child the replay made.
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: made, Input: startRecord("m", false)})
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: made, Parent: "p", ParentGen: pgen, Input: startRecord("m", true)})
+	if !unreached(t, e, made) {
+		t.Fatal("an outside submission reached a child the replay made")
+	}
+	// The replay does not reach a child attached from outside.
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: ext, Parent: "p", ParentGen: pgen, Input: startRecord("x", false)})
+	if !unreached(t, e, ext) {
+		t.Fatal("the replay reached a child attached from outside")
+	}
+	// An outside submission without its parent reaches it.
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: ext, Input: startRecord("x", false)})
+	if unreached(t, e, ext) {
+		t.Fatal("an outside submission without its parent did not reach a child attached from outside")
+	}
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: made, Parent: "p", ParentGen: pgen, Input: startRecord("m", false)})
+	if unreached(t, e, made) {
+		t.Fatal("the replay did not reach its child")
+	}
+}
+
+// ADR 0103, decision 3: a child made before the update keeps no parent
+// generation; one sent is compared with the parent's run there now.
+func TestChildWithoutAParentGenerationIsComparedWithTheParentRunThere(t *testing.T) {
+	st := newSharedStorage()
+	start := func() *Engine {
+		e := newEngine(t, st.config())
+		mustPlan(t, e, workflowPlan)
+		mustPlan(t, e, sdkCallPlan)
+		if err := e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	e1 := start()
+	pgen := mustSubmit(t, e1, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("parent", false)}).Generation
+	call, _ := e1.planForSubmit("kairo.call/act")
+	e1.Close()
+	// The child, as a kairod before ADR 0103 wrote it.
+	g, _ := newRunGen()
+	m := &startMeta{RunID: "c", Gen: g, Parent: "p", Plan: call.Name, PlanHash: call.Hash, Tenant: "t", Tier: TierFile}
+	rec := encodeStart(nil, m)
+	if rec[0] != recStartV2 {
+		t.Fatalf("a child without a parent generation is written as before ADR 0103: %d", rec[0])
+	}
+	ev := encodeEvent(nil, "c", &core.Event{Kind: core.EvStart, At: time.Now().UnixMilli(), Data: json.RawMessage(`{"in":1}`)})
+	for _, r := range [][]byte{rec, ev} {
+		if err := st.sink("file-0").Append(wal.Frame(nil, r)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := start()
+	defer e.Close()
+	if !unreached(t, e, "c") {
+		t.Fatal("the child is reached by the restart")
+	}
+	other, _ := newRunGen()
+	if _, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Parent: "p", ParentGen: other.public(), Input: json.RawMessage(`{"in":1}`)}); !errors.Is(err, ErrParentUnavailable) {
+		t.Fatalf("another run of the parent: %v", err)
+	}
+	if !unreached(t, e, "c") {
+		t.Fatal("reached by a submission naming another run of the parent")
+	}
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Parent: "p", ParentGen: pgen, Input: json.RawMessage(`{"in":1}`)})
+	if unreached(t, e, "c") {
+		t.Fatal("not reached by the replay of the parent run there")
+	}
+}
+
+// ADR 0103, decision 3: a child is reached only from the parent run its
+// record names, though another run of the parent's id is there now.
+func TestChildIsReachedOnlyFromTheParentRunItsRecordNames(t *testing.T) {
+	st := newSharedStorage()
+	start := func() *Engine {
+		e := newEngine(t, st.config())
+		mustPlan(t, e, workflowPlan)
+		mustPlan(t, e, sdkCallPlan)
+		if err := e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	e1 := start()
+	pgen := mustSubmit(t, e1, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("parent", false)}).Generation
+	call, _ := e1.planForSubmit("kairo.call/act")
+	e1.Close()
+	g, _ := newRunGen()
+	earlier, _ := newRunGen()
+	m := &startMeta{RunID: "c", Gen: g, Parent: "p", ParentGen: earlier, Plan: call.Name, PlanHash: call.Hash, Tenant: "t", Tier: TierFile}
+	ev := encodeEvent(nil, "c", &core.Event{Kind: core.EvStart, At: time.Now().UnixMilli(), Data: json.RawMessage(`{"in":1}`)})
+	for _, r := range [][]byte{encodeStart(nil, m), ev} {
+		if err := st.sink("file-0").Append(wal.Frame(nil, r)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := start()
+	defer e.Close()
+	if _, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Parent: "p", ParentGen: pgen, Input: json.RawMessage(`{"in":1}`)}); !errors.Is(err, ErrParentUnavailable) {
+		t.Fatalf("from a run of the parent its record does not name: %v", err)
+	}
+	if !unreached(t, e, "c") {
+		t.Fatal("reached from a run of the parent its record does not name")
+	}
+}
+
+// ADR 0103, decision 1: a finished run is checked by the digest it keeps.
+func TestFinishedRunIsCheckedByItsDigest(t *testing.T) {
+	dir := t.TempDir()
+	e1 := resubmitEngine(t, dir)
+	mustSubmit(t, e1, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Input: json.RawMessage(`{"in":1}`)})
+	e1.Signal("c", "go", json.RawMessage(`1`))
+	wait(t, e1, "c")
+	check := func(e *Engine, when string) {
+		t.Helper()
+		if _, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Input: json.RawMessage(`{"in":2}`)}); !errors.Is(err, ErrRequestMismatch) {
+			t.Fatalf("%s: another input: %v", when, err)
+		}
+		if res, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Input: json.RawMessage(`{"in":1.0}`)}); err != nil || !res.Existing {
+			t.Fatalf("%s: its input: %+v %v", when, res, err)
+		}
+	}
+	check(e1, "finished here")
+	e1.Close()
+	e2 := resubmitEngine(t, dir)
+	defer e2.Close()
+	check(e2, "by its marker")
+}
+
+// ADR 0103, decision 2: an evicted run is loaded to be checked.
+func TestEvictedRunIsCheckedWhenLoaded(t *testing.T) {
+	e := newEngine(t, Config{Shards: 1, DataDir: t.TempDir(), NoSync: true, EvictAfter: time.Millisecond})
+	defer e.Close()
+	mustPlan(t, e, sdkCallPlan)
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Input: json.RawMessage(`{"in":1}`)})
+	waitFor(t, func() bool { ri, err := e.Get(context.Background(), "c"); return err == nil && ri.Evicted })
+	if _, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Input: json.RawMessage(`{"in":2}`)}); !errors.Is(err, ErrRequestMismatch) {
+		t.Fatalf("another input: %v", err)
+	}
+	if res, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Input: json.RawMessage(`{"in":1}`)}); err != nil || !res.Existing {
+		t.Fatalf("its input: %+v %v", res, err)
+	}
+}
+
+// ADR 0103, decision 3: the parent's run cannot change between the check
+// of a submission and the reach it makes, the parent and the child on
+// other shards: the parent's run does not end while the child is not
+// finished. The order is set: the parent is asked to finish after the
+// check, before the reach.
+func TestParentRunDoesNotChangeBetweenTheCheckAndTheReach(t *testing.T) {
+	e, p, c, pgen := restartedTree(t)
+	finished := make(chan error, 1)
+	testBeforeResume = func(id string) {
+		if id == c {
+			finished <- e.FinishWorkflow(context.Background(), p, json.RawMessage(`{}`))
+		}
+	}
+	defer func() { testBeforeResume = nil }()
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: p, ParentGen: pgen, Input: json.RawMessage(`{"in":1}`)})
+	if err := <-finished; !errors.Is(err, ErrChildrenUnsettled) {
+		t.Fatalf("the parent finished between the check and the reach: %v", err)
+	}
+	if unreached(t, e, c) {
+		t.Fatal("not reached")
+	}
+}
+
+// ADR 0103, decision 2: a match changes only the generation checked: the
+// change for another generation of the id changes nothing.
+func TestResumeIsOfTheGenerationChecked(t *testing.T) {
+	e, _, c, _ := restartedTree(t)
+	other, _ := newRunGen()
+	reply := make(chan error, 1)
+	e.shardFor(c).inbox.Push(msg{kind: mResume, runID: c, gen: other, reach: true, drive: true, errReply: reply})
+	if err := <-reply; !errors.Is(err, errGenerationGone) {
+		t.Fatalf("another generation: %v", err)
+	}
+	if !unreached(t, e, c) {
+		t.Fatal("reached for another generation")
+	}
+}
+
+// A run ended between the check and the change: it stays ended.
+func TestRunEndedBetweenTheCheckAndTheReachStaysEnded(t *testing.T) {
+	e, p, c, pgen := restartedTree(t)
+	testBeforeResume = func(id string) {
+		if id != c {
+			return
+		}
+		if err := e.CancelTree(context.Background(), c, "ended"); err != nil {
+			t.Error(err)
+		}
+		wait(t, e, c)
+	}
+	defer func() { testBeforeResume = nil }()
+	if res, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: p, ParentGen: pgen, Input: json.RawMessage(`{"in":1}`)}); err != nil || !res.Existing {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if ri, _ := e.Get(context.Background(), c); ri.Status != "cancelled" {
+		t.Fatalf("the cancelled call went on: %+v", ri)
+	}
+}
+
+// The parent generation is kept in the start and checkpoint records, and
+// read back; one without a parent is not read (ADR 0103).
+func TestParentGenerationRecords(t *testing.T) {
+	g, _ := newRunGen()
+	pg, _ := newRunGen()
+	m := &startMeta{RunID: "c", Gen: g, Parent: "p", ParentGen: pg, Plan: "kairo.call/act", Tenant: "t", Tier: TierFile}
+	for _, rec := range [][]byte{encodeStart(nil, m), encodeCheckpoint(nil, m, 7)} {
+		got, err := decodeRecord(rec)
+		if err != nil || got.meta.ParentGen != pg || got.meta.Gen != g || got.meta.Parent != "p" {
+			t.Fatalf("record %d: %+v %v", rec[0], got.meta, err)
+		}
+	}
+	bad := encodeStart(nil, &startMeta{RunID: "c", Gen: g, Plan: "x", Tenant: "t", Tier: TierFile})
+	bad[0] = recStartV3
+	bad = append(bad, pg[:]...)
+	if _, err := decodeRecord(bad); err == nil {
+		t.Fatal("a parent generation without a parent is read")
+	}
+}
+
+// ADR 0103: a submission of an SDK's plan that finds a run of another plan
+// is checked too, before anything changes: the graph run's child is not
+// reached.
+func TestSubmissionOfAnotherPlanChangesNothing(t *testing.T) {
+	dir := t.TempDir()
+	e1 := newEngine(t, Config{Shards: 4, DataDir: dir, NoSync: true})
+	mustPlan(t, e1, workflowPlan)
+	mustPlan(t, e1, sdkCallPlan)
+	mustPlan(t, e1, childWaitPlan)
+	if err := e1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pgen := mustSubmit(t, e1, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("parent", false)}).Generation
+	c := otherShard(e1, "p", "g")
+	mustSubmit(t, e1, SubmitRequest{Plan: "child-wait", RunID: c, Parent: "p"})
+	e1.Close()
+	e := newEngine(t, Config{Shards: 4, DataDir: dir, NoSync: true})
+	mustPlan(t, e, workflowPlan)
+	mustPlan(t, e, sdkCallPlan)
+	mustPlan(t, e, childWaitPlan)
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if _, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: "p", ParentGen: pgen, Input: json.RawMessage(`{"in":1}`)}); !errors.Is(err, ErrRequestUnverifiable) {
+		t.Fatalf("an SDK's call on a graph run: %v", err)
+	}
+	if !unreached(t, e, c) {
+		t.Fatal("a refused submission reached the graph run's child")
+	}
+}

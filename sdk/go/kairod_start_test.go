@@ -61,13 +61,13 @@ func TestKairodDrivesARunWithTheInputItStartedWith(t *testing.T) {
 	if _, err := kairo.Run[string](ctx, k, "pay", payment{}, kairo.WithID("w")); !errors.Is(err, kairo.ErrSuspended) {
 		t.Fatalf("first run: %v", err)
 	}
-	// Submitted again, approved, and under another workflow's name: the run
-	// still waits for its approval.
-	if out, err := kairo.Run[string](ctx, k, "pay", payment{Approved: true}, kairo.WithID("w")); !errors.Is(err, kairo.ErrSuspended) {
-		t.Fatalf("approved resubmission: out=%q err=%v", out, err)
-	}
-	if out, err := kairo.Run[string](ctx, k, "refund", payment{Approved: true}, kairo.WithID("w")); !errors.Is(err, kairo.ErrSuspended) {
-		t.Fatalf("resubmission as refund: out=%q err=%v", out, err)
+	// Submitted again, approved, and under another workflow's name: kairod
+	// refuses it, changing nothing (ADR 0103), and the run still waits for
+	// its approval.
+	for _, wf := range []string{"pay", "refund"} {
+		if out, err := kairo.Run[string](ctx, k, wf, payment{Approved: true}, kairo.WithID("w")); err == nil || !strings.Contains(err.Error(), "started for another request") {
+			t.Fatalf("approved resubmission as %s: out=%q err=%v", wf, out, err)
+		}
 	}
 	if err := k.Signal(ctx, "w", "approve", "alice"); err != nil {
 		t.Fatal(err)

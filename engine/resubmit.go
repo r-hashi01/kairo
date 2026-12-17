@@ -1,0 +1,253 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/r-hashi01/kairo/core"
+	"github.com/r-hashi01/kairo/internal/inputdigest"
+	"github.com/r-hashi01/kairo/ir"
+)
+
+// A submission of an SDK plan's run with the id of a run there is checked
+// against that run's start request before it changes it (ADR 0103): in the
+// submit, by the request's kind, name, destination and the digest of its
+// input (ADR 0099, 0102). Only a match joins the run, and only a match may
+// wake it or reach it (an unreached child, ADR 0067), and only the
+// generation checked. The check runs outside the shard loop, on the
+// submitter's goroutine; what it changes is applied by the shard after it
+// confirms the generation checked is still the run of the id.
+
+// ErrRequestMismatch: a run of the id was started for another request.
+// Nothing of the run changed.
+var ErrRequestMismatch = errors.New("engine: the run was started for another request")
+
+// RequestMismatchError says which run, and what of the request differs:
+// "kind", "name", "destination", "input"; none when the run keeps only its
+// digest (a finished run).
+type RequestMismatchError struct {
+	RunID   string
+	Differs []string
+}
+
+func (e *RequestMismatchError) Error() string {
+	if len(e.Differs) == 0 {
+		return fmt.Sprintf("engine: run %s was started for another request (ADR 0103)", e.RunID)
+	}
+	return fmt.Sprintf("engine: run %s was started for another request: its %s differs (ADR 0103)", e.RunID, strings.Join(e.Differs, ", "))
+}
+
+func (e *RequestMismatchError) Is(target error) bool { return target == ErrRequestMismatch }
+
+// ErrRequestUnverifiable: a run of the id exists, but a request cannot be
+// checked against it. Nothing of the run changed.
+var ErrRequestUnverifiable = errors.New("engine: the run's start request cannot be checked")
+
+// RequestUnverifiableError says which run, and why.
+type RequestUnverifiableError struct {
+	RunID, Reason string
+}
+
+func (e *RequestUnverifiableError) Error() string {
+	return fmt.Sprintf("engine: run %s cannot be checked against the request: %s (ADR 0103)", e.RunID, e.Reason)
+}
+
+func (e *RequestUnverifiableError) Is(target error) bool { return target == ErrRequestUnverifiable }
+
+// testBeforeResume, if set by a test, runs between the check of a
+// submission and the change it makes: the order of the two is set there.
+var testBeforeResume func(id string)
+
+// errGenerationGone: the generation checked is no longer the run of the id.
+var errGenerationGone = errors.New("engine: the run checked is gone")
+
+// sdkPlan: a run of p is an SDK's, made for a request (ADR 0099).
+func sdkPlan(p *ir.Plan) bool {
+	_, _, ok := inputdigest.SDKPlan(p.Name)
+	return ok
+}
+
+// subRequest is a submission's request and its digest.
+type subRequest struct {
+	q      inputdigest.Request
+	digest string
+	err    error // the submission cannot be read as the request of its plan
+}
+
+func requestOfSubmission(plan string, input []byte) subRequest {
+	q, ok := inputdigest.RequestOf(plan, input)
+	if !ok {
+		return subRequest{err: errors.New("the request cannot be read")}
+	}
+	d, err := inputdigest.Digest(q.Kind, q.Name, q.Destination, q.Input)
+	if err != nil {
+		return subRequest{err: fmt.Errorf("the request has no canonical form: %w", err)}
+	}
+	return subRequest{q: q, digest: d}
+}
+
+// checkLive checks sub against a run not finished, by its start input.
+func checkLive(id string, sub subRequest, plan string, input []byte) error {
+	if sub.err != nil {
+		return &RequestUnverifiableError{RunID: id, Reason: sub.err.Error()}
+	}
+	q, ok := inputdigest.RequestOf(plan, input)
+	if !ok {
+		return &RequestUnverifiableError{RunID: id, Reason: "its start input cannot be read"}
+	}
+	d, err := inputdigest.Digest(q.Kind, q.Name, q.Destination, q.Input)
+	if err != nil {
+		return &RequestUnverifiableError{RunID: id, Reason: "its start input has no canonical form: " + err.Error()}
+	}
+	if d == sub.digest {
+		return nil
+	}
+	var differs []string
+	if q.Kind != sub.q.Kind {
+		differs = append(differs, "kind")
+	}
+	if q.Name != sub.q.Name {
+		differs = append(differs, "name")
+	}
+	if (q.Destination == nil) != (sub.q.Destination == nil) || q.Destination != nil && *q.Destination != *sub.q.Destination {
+		differs = append(differs, "destination")
+	}
+	if differs == nil {
+		differs = append(differs, "input")
+	} else if d2, err := inputdigest.Digest(q.Kind, q.Name, q.Destination, sub.q.Input); err != nil || d2 != d {
+		differs = append(differs, "input")
+	}
+	return &RequestMismatchError{RunID: id, Differs: differs}
+}
+
+// checkFinished checks sub against a finished run, by the digest its marker
+// keeps (ADR 0102).
+func checkFinished(id string, sub subRequest, ri RunInfo) error {
+	switch {
+	case sub.err != nil:
+		return &RequestUnverifiableError{RunID: id, Reason: sub.err.Error()}
+	case ri.InputDigestVersion != inputDigestForm:
+		return &RequestUnverifiableError{RunID: id, Reason: "it finished keeping no input digest"}
+	case ri.InputDigest == "":
+		return &RequestUnverifiableError{RunID: id, Reason: "its input digest is not known"}
+	case ri.InputDigest == sub.digest:
+		return nil
+	}
+	return &RequestMismatchError{RunID: id}
+}
+
+// markerDigest is the digest a finished run's marker keeps, as RunInfo
+// gives it.
+func markerDigest(en doneEntry) RunInfo {
+	var out RunInfo
+	if en.digest != nil {
+		en.digest.info(&out)
+	}
+	return out
+}
+
+// finishedStatus: status is a finished run's.
+func finishedStatus(status string) bool {
+	switch status {
+	case core.StatusCompleted.String(), core.StatusFailed.String(), core.StatusCancelled.String():
+		return true
+	}
+	return false
+}
+
+// externalChild: a workflow run attached to its parent from outside (ADR
+// 0065), by the mark of its start record.
+func externalChild(plan string, input []byte) bool {
+	if plan != inputdigest.PlanWorkflow {
+		return false
+	}
+	r, ok := inputdigest.ReadStartRecord(input)
+	return ok && r.ExternalParent
+}
+
+// joinChecked answers a submission of an SDK plan that found a run of its
+// id not finished, generation gen (ADR 0103): checked against the run's
+// start input (an evicted run is loaded for it), and, matched, the run is
+// woken or reached as the submission may, if it is still that generation.
+// Done again with what is there if the run checked is gone.
+func (e *Engine) joinChecked(ctx context.Context, req SubmitRequest, id string, gen runGen, sub subRequest) (SubmitResult, bool, error) {
+	ri, err := e.GetInput(ctx, id)
+	switch {
+	case errors.Is(err, ErrUnknownRun), errors.Is(err, ErrKeptOutputUnverified):
+		// Gone, or finished and forgotten meanwhile: asked again of what
+		// is there.
+		return SubmitResult{}, true, nil
+	case ctx.Err() != nil:
+		// Nothing changed: the caller may ask again.
+		return SubmitResult{}, false, fmt.Errorf("%w: %w", ErrNotAccepted, ctx.Err())
+	case err != nil:
+		return SubmitResult{}, false, err
+	}
+	if ri.gen != gen {
+		return SubmitResult{}, true, nil
+	}
+	if ri.Input == nil && !finishedStatus(ri.Status) {
+		// Evicted, and its state could not be loaded now: nothing changed.
+		return SubmitResult{}, false, fmt.Errorf("%w: run %s could not be loaded to check the request", ErrNotAccepted, id)
+	}
+	if ri.Input == nil {
+		// Finished and forgotten but for its digest (ADR 0102).
+		if err := checkFinished(id, sub, ri); err != nil {
+			return SubmitResult{}, false, err
+		}
+		return SubmitResult{RunID: id, Existing: true, Generation: gen.public()}, false, nil
+	}
+	if err := checkLive(id, sub, ri.Plan, ri.Input); err != nil {
+		return SubmitResult{}, false, err
+	}
+	// Reached only by the replay of its parent run (a submission naming
+	// the parent, of its generation, checked by attach and startRun), or,
+	// attached from outside, by an outside submission naming its parent or
+	// none (decision 3).
+	childExt := externalChild(ri.Plan, ri.Input)
+	reach := childExt
+	if req.Parent != "" {
+		reach = externalChild(ri.Plan, req.Input) == childExt
+	}
+	if testBeforeResume != nil {
+		testBeforeResume(id)
+	}
+	reply := make(chan error, 1)
+	e.shardFor(id).inbox.Push(msg{kind: mResume, runID: id, gen: gen, reach: reach, drive: req.Drive, errReply: reply})
+	// Matched: applied whatever the submitter does now, as attach is.
+	select {
+	case err := <-reply:
+		if errors.Is(err, errGenerationGone) {
+			return SubmitResult{}, true, nil
+		}
+		if err != nil {
+			return SubmitResult{}, false, err
+		}
+	case <-e.fenced:
+		return SubmitResult{}, false, ErrFenced
+	case <-e.stopped:
+		return SubmitResult{}, false, e.closedErr()
+	}
+	return SubmitResult{RunID: id, Existing: true, Generation: gen.public()}, false, nil
+}
+
+// resume applies a matched submission to generation gen of run id (shard
+// loop): an unreached child it may reach is recovered; a workflow it
+// drives, not left unreached, is made claimable.
+func (s *shard) resume(m *msg) {
+	r := s.runs[m.runID]
+	if r == nil || r.gen != m.gen {
+		m.errReply <- errGenerationGone
+		return
+	}
+	if r.unreached && m.reach {
+		r.unreached = false
+		s.event(r, core.Event{Kind: core.EvRecover})
+	}
+	if m.drive && !r.unreached {
+		s.driveReady(r.id)
+	}
+	m.errReply <- nil
+}

@@ -433,7 +433,7 @@ func (s *shard) recover(rc *recovery) error {
 			start()
 			return nil
 		}
-		r := &run{id: id, gen: x.meta.Gen, parent: x.meta.Parent, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder, created: startAt, updated: lastAt,
+		r := &run{id: id, gen: x.meta.Gen, parent: x.meta.Parent, parentGen: x.meta.ParentGen, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder, created: startAt, updated: lastAt,
 			plan: p, tenant: x.meta.Tenant, tier: x.tier, keep: x.meta.Keep, st: st, timers: map[uint32]timerwheel.Handle{},
 			lastLSN: last, startLSN: x.startLSN, status: st.Status, started: true, feedLSN: feedLast}
 		if r.parent != "" {

@@ -66,6 +66,12 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/workflow-drives/{id}/renew", a.renewWorkflow)
 	mux.HandleFunc("POST /v1/workflow-drives/{id}/release", a.releaseWorkflow)
 	mux.HandleFunc("GET /v1/stats", func(w http.ResponseWriter, r *http.Request) { reply(w, 200, a.E.Stats()) })
+	// What this kairod does that an SDK must know before it submits
+	// (ADR 0103, decision 4): it checks a resubmission's request in the
+	// submit, and takes a parent's generation (parent_gen).
+	mux.HandleFunc("GET /v1/features", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, 200, map[string]int{"resubmission_check": 1})
+	})
 	// The data kept for abandoned runs (ADR 0095), as the engine's Start
 	// found it: deleted by naming the runs at a start (-delete-preserved).
 	// With it, the data whose run is unknown that the engine recorded, and
@@ -96,6 +102,26 @@ func fail(w http.ResponseWriter, code int, err error) {
 		code = http.StatusServiceUnavailable
 	}
 	reply(w, code, map[string]string{"error": err.Error()})
+}
+
+// failRequestCheck answers a submission refused by the check of its
+// request against the run of its id (ADR 0103): 422, with a stable code
+// the SDKs map to their errors, and what differs. Nothing of the run
+// changed.
+func failRequestCheck(w http.ResponseWriter, err error) {
+	body := map[string]any{"error": err.Error()}
+	var mismatch *engine.RequestMismatchError
+	var unverifiable *engine.RequestUnverifiableError
+	switch {
+	case errors.As(err, &mismatch):
+		body["code"], body["run_id"] = "request_mismatch", mismatch.RunID
+		if len(mismatch.Differs) > 0 {
+			body["differs"] = mismatch.Differs
+		}
+	case errors.As(err, &unverifiable):
+		body["code"], body["run_id"], body["reason"] = "request_unverifiable", unverifiable.RunID, unverifiable.Reason
+	}
+	reply(w, http.StatusUnprocessableEntity, body)
 }
 
 func failRequest(w http.ResponseWriter, err error) {
@@ -273,6 +299,8 @@ func (a *API) postRun(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, err)
 	case errors.Is(err, engine.ErrParentUnavailable):
 		fail(w, 409, err)
+	case errors.Is(err, engine.ErrRequestMismatch), errors.Is(err, engine.ErrRequestUnverifiable):
+		failRequestCheck(w, err)
 	case err != nil:
 		fail(w, 400, err)
 	case res.Existing:

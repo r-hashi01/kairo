@@ -218,7 +218,7 @@ func TestSubmissionFindingAMarkerAnswersItsGeneration(t *testing.T) {
 	ms := int64(1999) // the marker is due until 2000; each reading of the clock is 1ms later
 	e := &Engine{cfg: Config{IdempotencyTTL: time.Second, Now: func() time.Time { ms++; return time.UnixMilli(ms) }},
 		shards: []*shard{{doneLog: &doneLog{idx: doneIndex{m: map[string]doneEntry{"x": {at: 1000, known: true, run: gen}}}}}}}
-	r, err := e.submitID(context.Background(), SubmitRequest{}, nil, TierFile, "x", false)
+	r, err := e.submitID(context.Background(), SubmitRequest{}, &ir.Plan{Name: "graph"}, TierFile, "x", false)
 	if err != nil || !r.Existing || r.Generation != gen.public() {
 		t.Fatalf("submitted: %+v %v; want existing, generation %s", r, err, gen.public())
 	}

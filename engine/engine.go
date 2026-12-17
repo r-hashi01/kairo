@@ -28,6 +28,7 @@ import (
 	"github.com/r-hashi01/kairo/blob"
 	"github.com/r-hashi01/kairo/core"
 	"github.com/r-hashi01/kairo/internal/durablefs"
+	"github.com/r-hashi01/kairo/internal/inputdigest"
 	"github.com/r-hashi01/kairo/ir"
 	"github.com/r-hashi01/kairo/live"
 	"github.com/r-hashi01/kairo/metrics"
@@ -214,6 +215,11 @@ type SubmitRequest struct {
 	RunID  string          `json:"run_id,omitempty"`
 	// Parent is the unfinished code workflow that owns this run (ADR 0067).
 	Parent string `json:"parent,omitempty"`
+	// ParentGen is the generation of the parent run (RunInfo.Generation)
+	// the submitter drives or names: the run is made or reached only under
+	// that run of Parent (ADR 0103). Empty: by Parent's id only, as SDKs
+	// before it submit.
+	ParentGen string `json:"parent_gen,omitempty"`
 	// Workflow and Meta identify a code-workflow root for List (ADR 0068).
 	Workflow string          `json:"workflow,omitempty"`
 	Meta     json.RawMessage `json:"meta,omitempty"`
@@ -320,6 +326,9 @@ type RunInfo struct {
 	creationOrder int64
 	// gen is the run's generation (ADR 0092), as Generation says it.
 	gen runGen
+	// unreached: a recovered child its parent's replay has not reached yet
+	// (ADR 0067, 0103).
+	unreached bool
 	// Input is the run's input, as it was submitted: given by GetInput
 	// only (for a run not finished), not by Get.
 	Input json.RawMessage `json:"input,omitempty"`
@@ -976,6 +985,11 @@ func (e *Engine) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, e
 			return SubmitResult{}, errors.New("engine: meta must be a JSON object on a workflow run")
 		}
 	}
+	if req.ParentGen != "" {
+		if _, ok := genOf(req.ParentGen); !ok || req.Parent == "" {
+			return SubmitResult{}, errors.New("engine: parent_gen must be a parent run's generation, with its parent")
+		}
+	}
 	if e.cfg.MaxDepth > 0 && req.Depth > e.cfg.MaxDepth {
 		return SubmitResult{}, fmt.Errorf("%w: depth %d > %d", ErrTooDeep, req.Depth, e.cfg.MaxDepth)
 	}
@@ -1030,8 +1044,10 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		var en doneEntry
 		if en, done = e.marker(id); done {
 			parent, gen = en.parent, en.answering()
+			ri = markerDigest(en)
 		}
 	}
+	_, _, sdk := inputdigest.SDKPlan(p.Name)
 	if done {
 		if generated {
 			return SubmitResult{}, errGeneratedRunIDCollision
@@ -1039,12 +1055,25 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		if req.Parent != "" && req.Parent != parent {
 			return SubmitResult{}, ErrParentUnavailable
 		}
+		if sdk {
+			// Checked by the digest it keeps (ADR 0102, 0103).
+			if err := checkFinished(id, requestOfSubmission(p.Name, req.Input), ri); err != nil {
+				return SubmitResult{}, err
+			}
+		}
 		return SubmitResult{RunID: id, Existing: true, Generation: gen.public()}, nil
 	}
 	attached := false
+	var parentGen runGen
+	parentGenSent := false
 	if req.Parent != "" {
+		var sent runGen
+		if req.ParentGen != "" {
+			sent, _ = genOf(req.ParentGen)
+			parentGenSent = true
+		}
 		var err error
-		attached, err = e.attach(req.Parent, id)
+		attached, parentGen, err = e.attach(req.Parent, id, sent)
 		if err != nil {
 			return SubmitResult{}, err
 		}
@@ -1069,7 +1098,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		}
 		return SubmitResult{}, fmt.Errorf("engine: drawing the run's generation: %w", err)
 	}
-	sr := &startReq{runID: id, gen: gen, generated: generated, parent: req.Parent, workflow: req.Workflow, meta: req.Meta, tenant: req.Tenant, plan: p, tier: tier, input: req.Input, entry: req.Entry, limits: lim, depth: req.Depth, vars: req.Vars, drive: req.Drive, initialSignal: req.InitialSignal,
+	sr := &startReq{runID: id, gen: gen, generated: generated, parent: req.Parent, parentGen: parentGen, parentGenSent: parentGenSent, workflow: req.Workflow, meta: req.Meta, tenant: req.Tenant, plan: p, tier: tier, input: req.Input, entry: req.Entry, limits: lim, depth: req.Depth, vars: req.Vars, drive: req.Drive, initialSignal: req.InitialSignal,
 		keep: req.KeepOutput && tier >= TierFile, reply: reply}
 	if req.Parent != "" || req.Workflow != "" {
 		order, err := e.nextCreationOrder()
@@ -1172,6 +1201,18 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			}
 			return SubmitResult{}, errGeneratedRunIDCollision
 		}
+		if r.existing && (r.check || sdk) {
+			// Checked before it changes the run (ADR 0103); asked again of
+			// what is there if the run checked is gone.
+			res, again, err := e.joinChecked(ctx, req, id, r.gen, requestOfSubmission(p.Name, req.Input))
+			if (again || err != nil) && attached {
+				e.detach(req.Parent, id)
+			}
+			if again {
+				return e.submitID(ctx, req, p, tier, id, generated)
+			}
+			return res, err
+		}
 		return SubmitResult{RunID: id, Existing: r.existing, Generation: r.gen.public()}, nil
 	case <-ctx.Done():
 		if startTicket != nil && startTicket.Cancel() {
@@ -1197,17 +1238,19 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 	}
 }
 
-func (e *Engine) attach(parent, child string) (bool, error) {
+// attach adds child to the children of parent's run, of generation gen if
+// not zero (ADR 0103), and returns that run's generation.
+func (e *Engine) attach(parent, child string, gen runGen) (bool, runGen, error) {
 	reply := make(chan attachReply, 1)
-	e.shardFor(parent).inbox.Push(msg{kind: mAttach, runID: parent, child: child, attachReply: reply})
+	e.shardFor(parent).inbox.Push(msg{kind: mAttach, runID: parent, child: child, gen: gen, attachReply: reply})
 	// Once the request is in the inbox, wait for its result even if Submit's
 	// context is cancelled. Otherwise the shard could add a child after Submit
 	// returned, leaving a reservation that nobody can remove.
 	select {
 	case r := <-reply:
-		return r.added, r.err
+		return r.added, r.gen, r.err
 	case <-e.stopped:
-		return false, e.closedErr()
+		return false, runGen{}, e.closedErr()
 	}
 }
 
