@@ -107,5 +107,6 @@
 | [0100](0100-a-run-keeps-the-call-id-rule-it-started-with.md) | 呼び出しの ID は入力を 1 回 JSON にしたテキストから求め、実行は開始時の呼び出しの ID の規則で最後まで動く | 0101 により置き換え |
 | [0101](0101-call-id-rule-is-recorded-and-unversioned-runs-keep-their-sdks-rule.md) | 呼び出しの ID の規則は版として記録し、版のない実行は駆動する SDK のこれまでの規則で続ける | 承認（2026-12-15） |
 | [0102](0102-kairod-derives-the-input-digest-when-a-run-finishes.md) | kairod は、コードで書くワークフローの実行の照合用ダイジェストを、実行が終わるときに開始時の入力から求め、終了マーカーにだけ残す | 承認（2026-12-17） |
+| [0103](0103-kairod-checks-a-resubmission-before-it-changes-the-run.md) | kairod は、既存の実行への再投入と到達を、その投入の中で開始時の依頼と照合し、一致したときだけその世代の実行を進める | 提案 |
 
 0001〜0015 は v0 の実装時に下した判断を後からまとめて起票したもので、2026-10-01 に承認されました。
