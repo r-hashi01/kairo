@@ -228,7 +228,8 @@ type startReq struct {
 type startReply struct {
 	gen       runGen // the run answering: a new one's, or the existing one's
 	existing  bool
-	check     bool // existing, an SDK plan's run: Submit checks the request before it changes it (ADR 0103)
+	check     bool       // existing, an SDK plan's run: Submit checks the request before it changes it (ADR 0103)
+	marker    *doneEntry // existing, found by its marker: Submit answers it as a finished run by it (ADR 0103)
 	collision bool
 	err       error
 	proceed   bool // mLaneStart: not the stopped lane's to answer; start as usual
@@ -850,7 +851,7 @@ func (s *shard) answerInputs(r *run) {
 
 func (s *shard) info(r *run) RunInfo {
 	ri := RunInfo{RunID: r.id, Parent: r.parent, Workflow: r.workflow, Meta: r.meta, Plan: r.plan.Name, Tenant: r.tenant, Tier: r.tier,
-		Status: r.status.String(), Evicted: r.st == nil, Reviews: r.reviews, Waits: r.waits, creationOrder: r.creationOrder, gen: r.gen, unreached: r.unreached, Generation: r.genString()}
+		Status: r.status.String(), Evicted: r.st == nil, Reviews: r.reviews, Waits: r.waits, creationOrder: r.creationOrder, gen: r.gen, unreached: r.unreached, parentGen: r.parentGen, Generation: r.genString()}
 	ri.CreatedAt, ri.UpdatedAt = r.created, r.updated
 	if st := r.st; st != nil {
 		ri.Output, ri.Error, ri.Exceptions = st.Output, st.Error, int(st.Exceptions)
@@ -978,7 +979,7 @@ func (s *shard) startRun(sr *startReq) {
 		if sdkPlan(r.plan) || sdkPlan(sr.plan) {
 			// Checked by Submit before it changes the run (ADR 0103): of
 			// the parent run it was attached to, if recorded.
-			if sr.parentGenSent && !r.parentGen.legacy() && sr.parentGen != r.parentGen {
+			if sr.parentGenSent && parentGenRefused(r, sr.parentGen) {
 				sr.reply <- startReply{err: ErrParentUnavailable}
 				return
 			}
@@ -1003,7 +1004,7 @@ func (s *shard) startRun(sr *startReq) {
 			s.e.starts.Drop(sr.startTicket)
 			// Finished within IdempotencyTTL (ADR 0027).
 			s.e.adm.Release(sr.tenant)
-			sr.reply <- startReply{existing: !sr.generated, collision: sr.generated, gen: en.answering()}
+			sr.reply <- startReply{existing: !sr.generated, collision: sr.generated, gen: en.answering(), marker: &en}
 			return
 		}
 	}

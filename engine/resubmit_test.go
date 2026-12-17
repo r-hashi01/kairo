@@ -578,3 +578,99 @@ func TestMarkerWithoutItsDigestIsUnverifiable(t *testing.T) {
 		t.Fatalf("the parent's replay: %v", err)
 	}
 }
+
+// outlivedTree: parent p (run g1) and its call c, the parent's run ended
+// without its child (an unguarded cancel) and made again (run g2) once its
+// marker expired, while c goes on. The clock is skew's.
+func outlivedTree(t *testing.T, cfg Config, skew *atomic.Int64) (e *Engine, g1, g2 string) {
+	t.Helper()
+	cfg.RecentRuns = 1
+	cfg.Now = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	e = newEngine(t, cfg)
+	mustPlan(t, e, workflowPlan)
+	mustPlan(t, e, sdkCallPlan)
+	mustPlan(t, e, `{"name":"gate","root":{"kind":"wait","id":"w","signal":"go"}}`)
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	g1 = mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("parent", false)}).Generation
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Parent: "p", ParentGen: g1, Input: json.RawMessage(`{"in":1}`)})
+	e.Cancel("p", "unguarded") // the parent's run ends; its child goes on
+	wait(t, e, "p")
+	mustSubmit(t, e, SubmitRequest{Plan: "gate", RunID: "x"})
+	e.Signal("x", "go", json.RawMessage("1"))
+	wait(t, e, "x") // p is no longer among the recent runs
+	skew.Add(int64(25 * time.Hour))
+	g2 = mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("parent", false)}).Generation
+	if g2 == g1 {
+		t.Fatal("the parent's id was not made again")
+	}
+	return e, g1, g2
+}
+
+// ADR 0103, decision 3: a child the run of its parent it was attached to
+// ended without is answered only to that run, not to the parent's run made
+// again: while it goes on, also on the path of a stopped lane (ADR 0093).
+func TestChildOutlivingItsParentRunIsNotTakenByTheNextRun(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		var broken atomic.Bool
+		var skew atomic.Int64
+		e, _, g2 := outlivedTree(t, Config{Shards: 1, DataDir: t.TempDir(), NoSync: true, Sinks: func(tier Tier, shard int) (wal.Sink, error) {
+			switch tier {
+			case TierMemory:
+				return breakableSink{&wal.MemSink{}, &broken}, nil
+			case TierFile:
+				return &wal.MemSink{}, nil
+			}
+			return nil, nil
+		}}, &skew)
+		if stop {
+			mt := TierMemory
+			if _, err := e.Submit(context.Background(), SubmitRequest{Plan: "gate", RunID: "g", Tenant: "t", Tier: &mt}); err != nil {
+				t.Fatal(err)
+			}
+			broken.Store(true)
+			if _, err := e.ApplySignal(context.Background(), "g", SignalRequest{Name: "go", ID: "s", Payload: json.RawMessage("1")}); !errors.Is(err, ErrLaneFailed) {
+				t.Fatalf("the memory lane: %v", err)
+			}
+		}
+		if _, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Parent: "p", ParentGen: g2, Input: json.RawMessage(`{"in":1}`)}); !errors.Is(err, ErrParentUnavailable) {
+			t.Fatalf("lane stopped %v: from the parent's next run: %v", stop, err)
+		}
+		if kids, err := e.Children(context.Background(), "p"); err != nil || len(kids) != 0 {
+			t.Fatalf("lane stopped %v: attached to the parent's next run: %+v %v", stop, kids, err)
+		}
+		e.Close()
+	}
+}
+
+// ADR 0103, decision 3: so too once it finished: by the parent run its
+// record keeps, just after and from its marker after a restart.
+func TestFinishedChildOutlivingItsParentRunIsNotTakenByTheNextRun(t *testing.T) {
+	st := newSharedStorage()
+	cfg := st.config()
+	var skew atomic.Int64
+	e, g1, g2 := outlivedTree(t, cfg, &skew)
+	e.Signal("c", "go", json.RawMessage("1"))
+	wait(t, e, "c")
+	check := func(e *Engine, when string) {
+		t.Helper()
+		if _, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Parent: "p", ParentGen: g2, Input: json.RawMessage(`{"in":1}`)}); !errors.Is(err, ErrParentUnavailable) {
+			t.Fatalf("%s: from the parent's next run: %v", when, err)
+		}
+		if res, err := trySubmit(e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Parent: "p", ParentGen: g1, Input: json.RawMessage(`{"in":1}`)}); err != nil || !res.Existing {
+			t.Fatalf("%s: from the parent run it was attached to: %+v %v", when, res, err)
+		}
+	}
+	check(e, "finished")
+	e.Close()
+	cfg.Now = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	e2 := newEngine(t, cfg)
+	mustPlan(t, e2, workflowPlan)
+	mustPlan(t, e2, sdkCallPlan)
+	if err := e2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer e2.Close()
+	check(e2, "from its marker")
+}

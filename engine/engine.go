@@ -328,6 +328,9 @@ type RunInfo struct {
 	// unreached: a recovered child its parent's replay has not reached yet
 	// (ADR 0067, 0103).
 	unreached bool
+	// parentGen: the generation of the parent run it was attached to (ADR
+	// 0103); zero: none recorded.
+	parentGen runGen
 	// Input is the run's input, as it was submitted: given by GetInput
 	// only (for a run not finished), not by Get.
 	Input json.RawMessage `json:"input,omitempty"`
@@ -1039,13 +1042,13 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 	e.waitMu.Lock()
 	ri, done := e.finished[id]
 	if done {
-		f.parent, f.gen, f.digest = ri.Parent, ri.gen, ri
+		f.parent, f.parentGen, f.gen, f.digest = ri.Parent, ri.parentGen, ri.gen, ri
 	}
 	e.waitMu.Unlock()
 	if !done {
 		var en doneEntry
 		if en, done = e.marker(id); done {
-			f.parent, f.gen, f.digest, f.legacy = en.parent, en.answering(), markerDigest(en), en.digest == nil
+			f.parent, f.parentGen, f.gen, f.digest, f.legacy = en.parent, en.parentGen, en.answering(), markerDigest(en), en.digest == nil
 		}
 	}
 	if done {
@@ -1057,16 +1060,15 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		return res, err
 	}
 	attached := false
-	var parentGen runGen
+	var parentGen, sentParentGen runGen
 	parentGenSent := false
 	if req.Parent != "" {
-		var sent runGen
 		if req.ParentGen != "" {
-			sent, _ = genOf(req.ParentGen)
+			sentParentGen, _ = genOf(req.ParentGen)
 			parentGenSent = true
 		}
 		var err error
-		attached, parentGen, err = e.attach(req.Parent, id, sent)
+		attached, parentGen, err = e.attach(req.Parent, id, sentParentGen)
 		if err != nil {
 			return SubmitResult{}, err
 		}
@@ -1107,7 +1109,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 	if e.laneStopped(sh, tier) || (!generated && sh.anyLaneStopped()) {
 		// A lane stopped (ADR 0093): answered at once, holding no slot and
 		// no place in a queue, unless it is not that lane's to answer.
-		if res, err, proceed := e.answerOnStoppedLane(ctx, sh, id, req.Parent, tier, generated); !proceed {
+		if res, err, proceed := e.answerOnStoppedLane(ctx, sh, id, req.Parent, sentParentGen, tier, generated); !proceed {
 			if err == nil && res.Existing {
 				return e.answerFound(ctx, req, p, tier, id, generated, attached, found{gen: res.gen, sdk: res.sdk})
 			}
@@ -1150,7 +1152,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			<-active
 			e.adm.Release(req.Tenant)
 		}
-		res, err, proceed := e.answerOnStoppedLane(ctx, sh, id, req.Parent, tier, generated)
+		res, err, proceed := e.answerOnStoppedLane(ctx, sh, id, req.Parent, sentParentGen, tier, generated)
 		if proceed {
 			// The id names a run of a lane that goes on: start as usual,
 			// which answers for it.
@@ -1199,6 +1201,16 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 				e.detach(req.Parent, id)
 			}
 			return SubmitResult{}, errGeneratedRunIDCollision
+		}
+		if r.existing && r.marker != nil {
+			// Finished meanwhile: answered by its marker, as any finished
+			// run is (ADR 0103).
+			en := r.marker
+			res, _, err := e.answerFinished(id, req, p, found{gen: r.gen, finished: true, parent: en.parent, parentGen: en.parentGen, digest: markerDigest(*en), legacy: en.digest == nil})
+			if err != nil && attached {
+				e.detach(req.Parent, id)
+			}
+			return res, err
 		}
 		if r.existing {
 			return e.answerFound(ctx, req, p, tier, id, generated, attached, found{gen: r.gen, sdk: r.check})

@@ -344,6 +344,9 @@ func (s *shard) keepAbandoned(id string, x *recovered, regen uint64, pending []m
 			mark = &marker{runID: id, parent: x.meta.Parent, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder,
 				created: x.meta.Created, updated: x.abandonAt, at: x.abandonAt, status: core.StatusFailed.String(), run: x.meta.Gen, known: true, abandoned: true,
 				digest: digestAbandoned(x.meta.Plan)}
+			if mark.digest.form != 0 {
+				mark.parentGen = x.meta.ParentGen
+			}
 		}
 	}
 	if answers && x.meta.Parent != "" {

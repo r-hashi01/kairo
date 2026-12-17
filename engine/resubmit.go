@@ -174,11 +174,14 @@ type found struct {
 	gen      runGen
 	finished bool
 	sdk      bool // not finished: the shard says it is an SDK plan's run
-	// Finished: its parent, and the digest its record keeps; legacy: the
-	// record is a marker before the digest (ADR 0102, decision 3).
-	parent string
-	digest RunInfo
-	legacy bool
+	// Finished: its parent, the generation of the parent run it was
+	// attached to (zero: none recorded), and the digest its record keeps;
+	// legacy: the record is a marker before the digest (ADR 0102, decision
+	// 3).
+	parent    string
+	parentGen runGen
+	digest    RunInfo
+	legacy    bool
 }
 
 // answerExisting answers a submission that found a run of its id, on every
@@ -189,16 +192,12 @@ type found struct {
 // checked. Graph runs are answered as before. again: the run checked is
 // gone, and the submission is to be done again with what is there.
 func (e *Engine) answerExisting(ctx context.Context, req SubmitRequest, p *ir.Plan, id string, f found) (SubmitResult, bool, error) {
-	existing := SubmitResult{RunID: id, Existing: true, Generation: f.gen.public()}
-	if f.finished && req.Parent != "" && req.Parent != f.parent {
-		return SubmitResult{}, false, ErrParentUnavailable
-	}
-	if !sdkPlan(p) && !f.sdk && !(f.finished && f.digest.InputDigestVersion != 0) {
-		return existing, false, nil
-	}
-	sub := requestOfSubmission(p.Name, req.Input)
 	if f.finished {
-		return existing, false, e.checkFinishedRun(id, req, sub, f)
+		return e.answerFinished(id, req, p, f)
+	}
+	existing := SubmitResult{RunID: id, Existing: true, Generation: f.gen.public()}
+	if !sdkPlan(p) && !f.sdk {
+		return existing, false, nil
 	}
 	ri, err := e.GetInput(ctx, id)
 	switch {
@@ -221,9 +220,9 @@ func (e *Engine) answerExisting(ctx context.Context, req SubmitRequest, p *ir.Pl
 	}
 	if ri.Input == nil {
 		// Finished meanwhile, and kept but for its digest (ADR 0102).
-		return existing, false, e.checkFinishedRun(id, req, sub, found{gen: f.gen, finished: true, parent: ri.Parent, digest: ri})
+		return e.answerFinished(id, req, p, found{gen: f.gen, finished: true, parent: ri.Parent, parentGen: ri.parentGen, digest: ri})
 	}
-	if err := checkLive(id, sub, ri.Plan, ri.Input); err != nil {
+	if err := checkLive(id, requestOfSubmission(p.Name, req.Input), ri.Plan, ri.Input); err != nil {
 		return SubmitResult{}, false, err
 	}
 	// Reached only by the replay of its parent run (a submission naming
@@ -257,19 +256,40 @@ func (e *Engine) answerExisting(ctx context.Context, req SubmitRequest, p *ir.Pl
 	return existing, false, nil
 }
 
-// checkFinishedRun checks a submission against a finished run (ADR 0103):
-// one naming its parent's generation, against the parent's run there now
-// (a child does not finish after its parent run, nor outlive it: ADR 0067);
-// its request, by the digest the run keeps (ADR 0102). A marker before the
-// digest keeps none: the replay of the parent run takes its result as
-// recorded; another submission is refused as unverifiable (ADR 0099,
-// decision 6; ADR 0102, decision 3).
-func (e *Engine) checkFinishedRun(id string, req SubmitRequest, sub subRequest, f found) error {
+// answerFinished answers a submission that found a finished run of its id,
+// by its record (ADR 0103): of the parent it names, and of the parent run
+// it was attached to if it names its generation (recorded; for a child
+// that keeps none, the parent's run there now, as for one made before ADR
+// 0103 not finished); of its request, by the digest it keeps (ADR 0102).
+// A graph plan's submission that finds a graph run (or a run that keeps no
+// digest) is answered as before.
+func (e *Engine) answerFinished(id string, req SubmitRequest, p *ir.Plan, f found) (SubmitResult, bool, error) {
+	if req.Parent != "" && req.Parent != f.parent {
+		return SubmitResult{}, false, ErrParentUnavailable
+	}
 	if req.Parent != "" && req.ParentGen != "" {
-		if now, ok := e.genNow(req.Parent); !ok || now.public() != req.ParentGen {
-			return ErrParentUnavailable
+		want, ok := f.parentGen, !f.parentGen.legacy()
+		if !ok {
+			want, ok = e.genNow(req.Parent)
+		}
+		if !ok || want.public() != req.ParentGen {
+			return SubmitResult{}, false, ErrParentUnavailable
 		}
 	}
+	if sdkPlan(p) || f.digest.InputDigestVersion != 0 {
+		if err := checkFinishedRun(id, req, requestOfSubmission(p.Name, req.Input), f); err != nil {
+			return SubmitResult{}, false, err
+		}
+	}
+	return SubmitResult{RunID: id, Existing: true, Generation: f.gen.public()}, false, nil
+}
+
+// checkFinishedRun checks a submission's request against a finished run,
+// by the digest it keeps (ADR 0102). A marker before the digest keeps none:
+// the replay of the parent run takes its result as recorded; another
+// submission is refused as unverifiable (ADR 0099, decision 6; ADR 0102,
+// decision 3).
+func checkFinishedRun(id string, req SubmitRequest, sub subRequest, f found) error {
 	if f.legacy {
 		if req.Parent != "" && !externalChild(inputdigest.PlanWorkflow, req.Input) {
 			return nil
@@ -320,4 +340,12 @@ func (s *shard) resume(m *msg) {
 		s.driveReady(r.id)
 	}
 	m.errReply <- nil
+}
+
+// parentGenRefused: a submission naming parent run sent (zero: none sent)
+// finds r, recorded as attached to another run of its parent (ADR 0103).
+// One that keeps none is compared with the parent's run there now, by
+// attach.
+func parentGenRefused(r *run, sent runGen) bool {
+	return !sent.legacy() && !r.parentGen.legacy() && sent != r.parentGen
 }

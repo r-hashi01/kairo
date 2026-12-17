@@ -153,7 +153,7 @@ func (e *Engine) laneStopped(shard *shard, t Tier) bool {
 // without admission (ADR 0093). A run the shard holds is answered for by
 // its own lane: as it stands if that lane stopped. A new run is refused if
 // it was to go to a stopped lane. proceed: neither; start as usual.
-func (e *Engine) answerOnStoppedLane(ctx context.Context, s *shard, id, parent string, tier Tier, generated bool) (res SubmitResult, err error, proceed bool) {
+func (e *Engine) answerOnStoppedLane(ctx context.Context, s *shard, id, parent string, parentGen runGen, tier Tier, generated bool) (res SubmitResult, err error, proceed bool) {
 	if generated {
 		if e.laneStopped(s, tier) {
 			return SubmitResult{}, errLaneRefused, false
@@ -161,7 +161,7 @@ func (e *Engine) answerOnStoppedLane(ctx context.Context, s *shard, id, parent s
 		return SubmitResult{}, nil, true
 	}
 	reply := make(chan startReply, 1)
-	s.inbox.Push(msg{kind: mLaneStart, runID: id, child: parent, tier: tier, startReply: reply})
+	s.inbox.Push(msg{kind: mLaneStart, runID: id, child: parent, gen: parentGen, tier: tier, startReply: reply})
 	select {
 	case r := <-reply:
 		switch {
@@ -185,6 +185,9 @@ func (e *Engine) answerOnStoppedLane(ctx context.Context, s *shard, id, parent s
 func (s *shard) laneStart(m *msg) {
 	r := s.runs[m.runID]
 	switch {
+	case r != nil && m.child != "" && m.child == r.parent && parentGenRefused(r, m.gen):
+		// Of another run of its parent (ADR 0103), as startRun answers.
+		m.startReply <- startReply{err: ErrParentUnavailable}
 	case r == nil && s.logs[m.tier] != nil && s.logs[m.tier].stopped.Load():
 		m.startReply <- startReply{err: errLaneRefused}
 	case r == nil && s.pins[m.runID] != nil && s.cleanupStops(s.pins[m.runID]):
