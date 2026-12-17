@@ -480,6 +480,8 @@ go test -race -tags qualification ./engine -run '^TestResubmitReachQualification
   - 退けた規則の反例（6 本）：`Today`・`Id` の `ChildGoesOnOnlyWhenReached65` と `ChildMadeUnderItsParent`、`NoOrigin` の `ChildGoesOnOnlyWhenReached65`、`Draft65LegacyGap`（Legacy "id"）の `ChildGoesOnOnlyWhenReached65`。`NoOrigin` は子を作るときに世代を確かめるので、`ChildMadeUnderItsParent` の反例はありません（スクリプトで成り立つことを確かめます）。
 - **写し方：** W と C はどちらも `kairo.workflow` の実行です。外からの印（`external_parent`）を持てるのはワークフローの開始の記録だけだからです。投入は `Submit`、駆動の取得と返却は `ClaimWorkflow`・`ReleaseWorkflow`、`call-done` は C の `FinishWorkflow`、`restart` はエンジンを閉じて開き直すことに当てます。`remove` は、時計を `IdempotencyTTL` より進め、ほかの実行を 2 つ終わらせて、W と C を最近の実行から外します（`Config.RecentRuns` は 2）。古い世代の駆動は、前の世代の Generation を ParentGen に持つ投入です。
 - **参照：** モデルの規則を Go で書き直したもの（`rsModel`）を、テストの中にだけ置きます。各段で、エンジンから読んだ状態と、エンジンの答えから記録した事実（判定、見つけた世代、作った子とその親の実行、子に届いたか、W を起こしたか、返した結果）が、参照と一致することを確かめます。そのうえで、構成の不変条件を、エンジンの事実の上で確かめます。
+- **結果の照合：** W と C は、世代ごとに別の結果で終わります（C の k 世代は `{"c":k}`、W の g 世代は取った C の結果を含む `{"took":…,"w":g}`）。どの実行も KeepOutput で出力を保持し、再起動の後や、最近の実行から外れた後にも読めるようにします。各段の W と C の結果、`return` で受け取った結果、`after` で W が取った C の結果を、参照の期待値と照合します。
+- **ファイル：** `engine/resubmit_reference_test.go`（参照と不変条件）、`engine/resubmit_engine_test.go`（モデルの操作とエンジンの対応・観測）、`engine/resubmit_model_test.go`（軌跡の再生と種）。
 - **反例の扱い：** まず参照を軌跡の規則のまま流し、すべての段が進み、最後の段で不変条件が破れることを確かめます（Go の参照が TLA と同じであることの確認）。次にエンジンを採った規則で流し、答えが分かれる段を表と照らし合わせます。最後の段まで進んでも、エンジンの事実の上では不変条件が成り立つことを確かめます。
 - **種：** 固定の種（既定 30、`KAIRO_MODEL_SEEDS`）で、モデルの操作を無作為に選び、モデルが許すものだけを当てます。W の投入の照合と変更の間に、W の実行の取り消し・削除・作り直しを挟む操作（`across`、`testBeforeResume`）も選びます。変更されるのは照合した世代だけで、そうでなければ照合し直すこと（resume）を確かめます。
 - **モデルとの違い：** エンジンは、依頼より先に親を確かめます。モデルでは依頼が先です。どちらでも拒み、何も変えず、判定はどちらも正しいので、参照はエンジンの順に合わせます。
