@@ -76,6 +76,10 @@ type marker struct {
 	// parentGen: the generation of the parent run it was attached to (ADR
 	// 0103), of a run of an SDK's plan (version 9); zero: none recorded.
 	parentGen runGen
+	// graph: a graph run with a parent, recorded as one (version 9, ADR
+	// 0104), so that it is not taken for an SDK run's marker before the
+	// digest. A graph run without a parent keeps the earlier versions.
+	graph bool
 }
 
 // runDigest is what a finished run keeps of its input digest (ADR 0102,
@@ -173,8 +177,8 @@ var errBadMarker = errors.New("engine: malformed done-log record")
 
 func encodeMarker(b []byte, m marker) []byte {
 	switch {
-	case m.digest.form != 0:
-		return encodeMarkerVersion(b, m, markerVersion) // an SDK plan's run (ADR 0102, 0103)
+	case m.digest.form != 0 || m.graph:
+		return encodeMarkerVersion(b, m, markerVersion) // an SDK plan's run, or a graph run with a parent (ADR 0102-0104)
 	case m.abandoned:
 		return encodeMarkerVersion(b, m, markerVersionAbandoned)
 	}
@@ -222,9 +226,12 @@ func encodeMarkerVersion(b []byte, m marker, version byte) []byte {
 		b = append(b, flags)
 	}
 	if version >= 8 {
-		if !m.digest.ok {
+		switch {
+		case m.graph && version >= 9:
+			b = append(b, 2) // a graph run, keeping no digest (ADR 0104)
+		case !m.digest.ok:
 			b = append(b, 0)
-		} else {
+		default:
 			b = append(b, 1)
 			b = append(b, m.digest.sum[:]...)
 		}
@@ -325,6 +332,14 @@ func decodeMarker(rec []byte) (marker, error) {
 	if version >= 8 && ok1 && ok2 {
 		m.digest.form = inputDigestForm
 		switch {
+		case version >= 9 && len(rec) > 0 && rec[0] == 2:
+			// A graph run with a parent (ADR 0104): no digest, and not an
+			// SDK run's.
+			if m.parent == "" {
+				return m, errBadMarker
+			}
+			m.digest.form, m.graph = 0, true
+			rec = rec[1:]
 		case len(rec) > 0 && rec[0] == 0:
 			rec = rec[1:]
 		case len(rec) > len(m.digest.sum) && rec[0] == 1:
@@ -373,8 +388,9 @@ type doneEntry struct {
 	// digest: see marker; nil when it records none (a graph run's, or a
 	// marker before version 8), so that those pay no more than a pointer.
 	digest *runDigest
-	// parentGen: see marker.
+	// parentGen, graph: see marker.
 	parentGen runGen
+	graph     bool
 }
 
 // doneIndex is written by the shard loop and read by Submit, Get and Wait.
@@ -468,7 +484,7 @@ func (e *Engine) marker(id string) (doneEntry, bool) {
 func doneFromMarker(m marker, lsn uint64) doneEntry {
 	return doneEntry{at: m.at, lsn: lsn, status: m.status, parent: m.parent, workflow: m.workflow, meta: m.meta,
 		creationOrder: m.creationOrder, created: m.created, updated: m.updated, kept: m.kept, gen: m.gen, run: m.run, known: m.known,
-		abandoned: m.abandoned, digest: m.digest.entry(), parentGen: m.parentGen}
+		abandoned: m.abandoned, digest: m.digest.entry(), parentGen: m.parentGen, graph: m.graph}
 }
 
 // answering is the generation of the run en answers for: zero when it is
@@ -489,6 +505,8 @@ func (s *shard) addMarker(r *run, status string, kept bool, gen uint64, digest r
 		at: s.now, status: status, kept: kept, gen: gen, run: r.gen, known: true, digest: digest}
 	if digest.form != 0 {
 		m.parentGen = r.parentGen // a run of an SDK's plan (ADR 0103)
+	} else if r.parent != "" {
+		m.graph = true // a graph run with a parent (ADR 0104)
 	}
 	d.buf = wal.Frame(d.buf, encodeMarker(nil, m))
 	d.lsn++

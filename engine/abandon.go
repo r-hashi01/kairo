@@ -346,6 +346,8 @@ func (s *shard) keepAbandoned(id string, x *recovered, regen uint64, pending []m
 				digest: digestAbandoned(x.meta.Plan)}
 			if mark.digest.form != 0 {
 				mark.parentGen = x.meta.ParentGen
+			} else if x.meta.Parent != "" {
+				mark.graph = true // ADR 0104
 			}
 		}
 	}

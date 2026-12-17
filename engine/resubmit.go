@@ -138,14 +138,17 @@ func checkFinished(id string, sub subRequest, ri RunInfo) error {
 	return &RequestMismatchError{RunID: id}
 }
 
-// markerDigest is the digest a finished run's marker keeps, as RunInfo
-// gives it.
-func markerDigest(en doneEntry) RunInfo {
-	var out RunInfo
+// foundOfMarker is the finished run en is the marker of: the digest it
+// keeps, as RunInfo gives it; legacy when it is a marker before the digest,
+// which keeps none and is not recorded as a graph run's (ADR 0102 decision
+// 3, ADR 0104).
+func foundOfMarker(en doneEntry) found {
+	f := found{gen: en.answering(), finished: true, parent: en.parent, parentGen: en.parentGen,
+		legacy: en.digest == nil && !en.graph}
 	if en.digest != nil {
-		en.digest.info(&out)
+		en.digest.info(&f.digest)
 	}
-	return out
+	return f
 }
 
 // finishedStatus: status is a finished run's.

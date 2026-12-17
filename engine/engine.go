@@ -1048,7 +1048,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 	if !done {
 		var en doneEntry
 		if en, done = e.marker(id); done {
-			f.parent, f.parentGen, f.gen, f.digest, f.legacy = en.parent, en.parentGen, en.answering(), markerDigest(en), en.digest == nil
+			f = foundOfMarker(en)
 		}
 	}
 	if done {
@@ -1205,8 +1205,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		if r.existing && r.marker != nil {
 			// Finished meanwhile: answered by its marker, as any finished
 			// run is (ADR 0103).
-			en := r.marker
-			res, _, err := e.answerFinished(id, req, p, found{gen: r.gen, finished: true, parent: en.parent, parentGen: en.parentGen, digest: markerDigest(*en), legacy: en.digest == nil})
+			res, _, err := e.answerFinished(id, req, p, foundOfMarker(*r.marker))
 			if err != nil && attached {
 				e.detach(req.Parent, id)
 			}

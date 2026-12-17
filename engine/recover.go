@@ -378,6 +378,8 @@ func (s *shard) recover(rc *recovery) error {
 							digest: digestOfRun(p.Name, st.Input)} // as when it finished (ADR 0102)
 						if m.digest.form != 0 {
 							m.parentGen = x.meta.ParentGen
+						} else if x.meta.Parent != "" {
+							m.graph = true // ADR 0104
 						}
 						write := true
 						if x.meta.Keep {
