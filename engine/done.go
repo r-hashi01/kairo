@@ -472,7 +472,10 @@ func (s *shard) addMarker(r *run, status string, kept bool, gen uint64, digest r
 }
 
 // forgetMarker drops id from the index: a new run with this id started,
-// so Get and Wait must not report the old one.
+// so Get and Wait must not report the old one. It leaves id's children: a
+// run recovered with this id keeps the children recovered for it, in
+// whatever order the shards recover them (issue 246); a new run of the id
+// forgets the earlier run's tree itself (startRun).
 func (s *shard) forgetMarker(id string) {
 	d := s.doneLog
 	if d == nil {
@@ -490,7 +493,6 @@ func (s *shard) forgetMarker(id string) {
 	if ok && en.parent != "" {
 		s.e.detach(en.parent, id)
 	}
-	s.forgetTree(id)
 }
 
 // deleteKept deletes kept outputs off the loop. Their markers are kept in
