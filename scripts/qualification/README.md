@@ -466,6 +466,25 @@ cd scripts/qualification/tla
 java -cp tla2tools.jar tlc2.TLC -deadlock -workers 1 -config SdkCallRule.cfg SdkCallRule.tla
 ```
 
+## 子の ID の投入が子に届く条件を、kairod のエンジンで確かめる（ADR 0103）
+
+`tla/SdkResubmitReach.tla` の軌跡を、kairod のエンジン（`engine/`）で再生します。ADR 0103 が採った規則（構成 Draft65）どおりに、エンジンが投入を照合し、子を作り、子に届かせるかを確かめます。
+
+```sh
+scripts/qualification/tlc-sdk-resubmit-reach.sh   # 検査し、12 本の軌跡を sdk/testdata/models/resubmit/ に書く
+go test -race -tags qualification ./engine -run '^TestResubmitReachQualificationModel$' -v
+```
+
+- **軌跡：** 先頭の `init` は、モデルが選んだ初期状態です（W の駆動、C の有無と状態）。ほかのモデルと違って捨てずに残し、再生の側で作ります。
+  - 採った規則の正の確認（6 本）：`Draft65` の `NotWokenAndCompleted`・`NotReachedAndCompleted`・`NotExternalReachedAndCompleted`・`NotOmittedReachedExternal`、更新の構成の `Draft65Old` の `NotOldReachedAndCompleted` と `Draft65Legacy` の `NotReachedAndCompleted`。エンジンで最後まで進み、名前の挙動が起きることを確かめます。
+  - 退けた規則の反例（6 本）：`Today`・`Id` の `ChildGoesOnOnlyWhenReached65` と `ChildMadeUnderItsParent`、`NoOrigin` の `ChildGoesOnOnlyWhenReached65`、`Draft65LegacyGap`（Legacy "id"）の `ChildGoesOnOnlyWhenReached65`。`NoOrigin` は子を作るときに世代を確かめるので、`ChildMadeUnderItsParent` の反例はありません（スクリプトで成り立つことを確かめます）。
+- **写し方：** W と C はどちらも `kairo.workflow` の実行です。外からの印（`external_parent`）を持てるのはワークフローの開始の記録だけだからです。投入は `Submit`、駆動の取得と返却は `ClaimWorkflow`・`ReleaseWorkflow`、`call-done` は C の `FinishWorkflow`、`restart` はエンジンを閉じて開き直すことに当てます。`remove` は、時計を `IdempotencyTTL` より進め、ほかの実行を 2 つ終わらせて、W と C を最近の実行から外します（`Config.RecentRuns` は 2）。古い世代の駆動は、前の世代の Generation を ParentGen に持つ投入です。
+- **参照：** モデルの規則を Go で書き直したもの（`rsModel`）を、テストの中にだけ置きます。各段で、エンジンから読んだ状態と、エンジンの答えから記録した事実（判定、見つけた世代、作った子とその親の実行、子に届いたか、W を起こしたか、返した結果）が、参照と一致することを確かめます。そのうえで、構成の不変条件を、エンジンの事実の上で確かめます。
+- **反例の扱い：** まず参照を軌跡の規則のまま流し、すべての段が進み、最後の段で不変条件が破れることを確かめます（Go の参照が TLA と同じであることの確認）。次にエンジンを採った規則で流し、答えが分かれる段を表と照らし合わせます。最後の段まで進んでも、エンジンの事実の上では不変条件が成り立つことを確かめます。
+- **種：** 固定の種（既定 30、`KAIRO_MODEL_SEEDS`）で、モデルの操作を無作為に選び、モデルが許すものだけを当てます。W の投入の照合と変更の間に、W の実行の取り消し・削除・作り直しを挟む操作（`across`、`testBeforeResume`）も選びます。変更されるのは照合した世代だけで、そうでなければ照合し直すこと（resume）を確かめます。
+- **モデルとの違い：** エンジンは、依頼より先に親を確かめます。モデルでは依頼が先です。どちらでも拒み、何も変えず、判定はどちらも正しいので、参照はエンジンの順に合わせます。
+- **当てない操作：** `nogen`（Genless "refuse"）は採っていないので当てません。親の実行だけが終わって子が残る状態は、モデルにありません（取り消しは木全体を終わらせます）。このため、startRun と laneStart の `parentGenRefused` を外しても、この再生では見つかりません。外すと `TestChildOutlivingItsParentRunIsNotTakenByTheNextRun` が落ちます。
+
 ## 3 つの SDK に共通の検証（`sdk-models.sh`）
 
 ```sh
@@ -474,15 +493,16 @@ scripts/qualification/sdk-models.sh go ts      # 一部の SDK だけ
 KAIRO_SDK_PG_DSN=... KAIRO_SDK_PG_MODULE=... KAIRO_PYTHON=... scripts/qualification/sdk-models.sh
 ```
 
-- **TLC：** 各モデル（`SdkRecovery`、`SdkGeneration`、`SdkRunIdentity`）を 1 回だけ検査し、軌跡を一時的な場所に書きます。検証は、リポジトリの中を何も書き換えません。
+- **TLC：** 各モデル（`SdkRecovery`、`SdkGeneration`、`SdkRunIdentity`、`SdkResubmitReach`）を 1 回だけ検査し、軌跡を一時的な場所に書きます。検証は、リポジトリの中を何も書き換えません。
 - **軌跡の照合：** 一時的な場所の軌跡と、`sdk/testdata/models/` に置いた軌跡が違えば失敗します。
-- **軌跡の書き直し：** 検証とは別の操作です。モデルを変えたら、`tlc-sdk-recovery.sh`・`tlc-sdk-generation.sh`・`tlc-sdk-identity.sh` を引数なしで流して `sdk/testdata/models/` に書き直し、コミットします。
+- **軌跡の書き直し：** 検証とは別の操作です。モデルを変えたら、`tlc-sdk-recovery.sh`・`tlc-sdk-generation.sh`・`tlc-sdk-identity.sh`・`tlc-sdk-resubmit-reach.sh` を引数なしで流して `sdk/testdata/models/` に書き直し、コミットします。
 - **再生が実行されなければ失敗：** 名前を挙げた（または既定のすべての）SDK が、再生を 1 つも実行しなければ失敗します。テストがすべて飛ばされた場合も、対象のテストが 0 件だった場合も同じです。`KAIRO_SDK_PG_DSN` を付けたときは、TypeScript と Python の PostgreSQL での再生も実行されなければ失敗します。
 - **各 SDK の再生：** 各 SDK が、自分の受け持つモデルの軌跡を再生します。
   - Go は、復旧・世代・実行の同一性の 3 つのモデルを受け持ちます。
   - TypeScript は、世代と実行の同一性のモデルを受け持ちます。実行の同一性の再生は SQLite だけで、`KAIRO_SDK_PG_DSN` を付けても PostgreSQL での再生は求めません（`models_ts_pg`）。
   - Python は、世代と実行の同一性の 2 つのモデルを受け持ちます。
   - Rust は、復旧・世代・実行の同一性の 3 つのモデルを受け持ちます。
+  - kairod（`run_kairod`）は、子の ID の投入が子に届く条件のモデル（`resubmit`、ADR 0103）を、エンジンの上で再生します。SDK ではありませんが、同じ形で足しています。
 - **SDK の足し方：** `run_<sdk>` の関数と、受け持つモデルの一覧を 1 つずつ足すだけです。Rust の SDK（ADR 0098）は、この形で足しました（`run_rust`。復旧・世代・実行の同一性の 3 つのモデルを受け持ちます）。
 - **軌跡の置き場所：** 軌跡は言語に依らないので、`sdk/testdata/models/` に置きます。呼び出しの ID の正解（`sdk/testdata/callids.jsonl`）と同じ扱いです。
 
