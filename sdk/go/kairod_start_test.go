@@ -64,9 +64,11 @@ func TestKairodDrivesARunWithTheInputItStartedWith(t *testing.T) {
 	// Submitted again, approved, and under another workflow's name: kairod
 	// refuses it, changing nothing (ADR 0103), and the run still waits for
 	// its approval.
-	for _, wf := range []string{"pay", "refund"} {
-		if out, err := kairo.Run[string](ctx, k, wf, payment{Approved: true}, kairo.WithID("w")); err == nil || !strings.Contains(err.Error(), "started for another request") {
-			t.Fatalf("approved resubmission as %s: out=%q err=%v", wf, out, err)
+	for wf, differs := range map[string]string{"pay": "input", "refund": "name,input"} {
+		out, err := kairo.Run[string](ctx, k, wf, payment{Approved: true}, kairo.WithID("w"))
+		var mismatch *kairo.RequestMismatchError
+		if !errors.As(err, &mismatch) || mismatch.RunID != "w" || strings.Join(mismatch.Differs, ",") != differs {
+			t.Fatalf("approved resubmission as %s: out=%q err=%v, want its %s differs", wf, out, err, differs)
 		}
 	}
 	if err := k.Signal(ctx, "w", "approve", "alice"); err != nil {

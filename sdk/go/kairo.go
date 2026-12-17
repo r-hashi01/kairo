@@ -1168,6 +1168,12 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 			if row != nil {
 				parentGen, needParentGen = row.Generation, row.Generation == ""
 			}
+		} else if p, err := k.runs.get(ctx, o.parent); err == nil {
+			// Attached under the parent run of now (ADR 0103); a parent that
+			// is not there is refused by kairod.
+			parentGen = p.kairodGen
+		} else if !errors.Is(err, ErrUnknownRun) {
+			return "", 0, nil, "", "", err
 		}
 	}
 	attempts := 1
@@ -1405,7 +1411,7 @@ func (k *Kairo) runChildAs(ctx context.Context, name string, in json.RawMessage,
 		return nil, err
 	}
 	if _, err := k.runs.run(ctx, planWorkflow, workflowInput(name, version, in), id, runSpec{
-		vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: parent, drive: token,
+		vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: parent, parentGen: parentGen, drive: token,
 	}); err != nil {
 		return nil, err
 	}
@@ -1627,7 +1633,7 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 			}
 		}()
 	}
-	c := &Context{Context: cctx, k: k, id: id, gen: gen, seen: map[string]int{}, cancelled: cancelled, div: newDivergence()}
+	c := &Context{Context: cctx, k: k, id: id, gen: gen, kairodGen: ri.kairodGen, seen: map[string]int{}, cancelled: cancelled, div: newDivergence()}
 	value, err := callWorkflow(fn, c, in)
 	if derr := c.div.diverged(); derr != nil {
 		// Left its record (ADR 0084), or reached a call or child made for
@@ -1922,7 +1928,7 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 		}()
 	}
 	var made string
-	existing, err := k.runs.run(c, plan, runInput, runID, runSpec{parent: c.id, parentGen: c.gen, genOut: &made, request: q, check: q != nil, reach: reach})
+	existing, err := k.runs.run(c, plan, runInput, runID, runSpec{parent: c.id, parentGen: c.parentGen(), genOut: &made, request: q, check: q != nil, reach: reach})
 	if err != nil {
 		if refused(err) {
 			// A call this replay reached was made for another request:
@@ -2209,7 +2215,7 @@ func (k *Kairo) signalAhead(ctx context.Context, id, name, runID string, payload
 	if err != nil {
 		return false, err
 	}
-	spec := runSpec{parent: id}
+	spec := runSpec{parent: id, parentGen: wf.kairodGen}
 	if k.remote == nil {
 		// Made under the run of id now, and only under it (ADR 0097).
 		if spec.parentGen, err = k.rt.ensureGeneration(ctx, id); err != nil {

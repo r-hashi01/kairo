@@ -135,8 +135,28 @@ func Connect(ctx context.Context, url, worker string, opts Options) (*Kairo, err
 		client: &http.Client{Timeout: 90 * time.Second}, owner: k.rt.owner, lease: time.Duration(k.rt.leaseMs) * time.Millisecond,
 		claims: map[string]remoteDriveClaim{}, startCtx: startCtx, startCancel: startCancel, startChanged: make(chan struct{}), metrics: k.rt.metrics}
 	k.runs = k.remote
+	// A kairod that does not check a resubmission's request is found
+	// before anything is submitted to it (ADR 0103, decision 4).
+	var features struct {
+		ResubmissionCheck int `json:"resubmission_check"`
+	}
+	if _, err := k.remote.call(ctx, http.MethodGet, "/v1/features", nil, &features); err != nil || features.ResubmissionCheck < 1 {
+		startCancel()
+		k.Close()
+		if err != nil {
+			var re *remoteError
+			if !errors.As(err, &re) || re.status != http.StatusNotFound {
+				return nil, fmt.Errorf("kairo: asking kairod what it does: %w", err)
+			}
+		}
+		return nil, ErrKairodOutdated
+	}
 	return k, nil
 }
+
+// ErrKairodOutdated: the kairod Connect was given does not check a
+// resubmission's request in the submit (ADR 0103); update kairod first.
+var ErrKairodOutdated = errors.New("kairo: kairod does not check resubmitted requests (ADR 0103): update kairod before this SDK")
 
 // remote is kairod, over its HTTP API.
 type remote struct {
@@ -172,6 +192,10 @@ type remoteError struct {
 	status     int
 	msg        string
 	retryAfter time.Duration
+	// The check of a request against the run of its id refused it (ADR
+	// 0103): code, the run, and what differs or why.
+	code, runID, reason string
+	differs             []string
 }
 
 type remoteSignalRequest struct {
@@ -221,13 +245,18 @@ func (m *remote) call(ctx context.Context, method, path string, body, out any) (
 	}
 	if resp.StatusCode >= 400 && resp.StatusCode != http.StatusGatewayTimeout {
 		var e struct {
-			Error string `json:"error"`
+			Error   string   `json:"error"`
+			Code    string   `json:"code"`
+			RunID   string   `json:"run_id"`
+			Reason  string   `json:"reason"`
+			Differs []string `json:"differs"`
 		}
 		_ = json.Unmarshal(data, &e)
 		return resp.StatusCode, &remoteError{
 			status:     resp.StatusCode,
 			msg:        e.Error,
 			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+			code:       e.Code, runID: e.RunID, reason: e.Reason, differs: e.Differs,
 		}
 	}
 	if out != nil && len(data) > 0 {
@@ -346,6 +375,10 @@ func (m *remote) run(ctx context.Context, plan string, input any, runID string, 
 	body := map[string]any{"plan": plan, "input": input, "tenant": "default", "run_id": runID, "tier": "file", "keep_output": true}
 	if spec.parent != "" {
 		body["parent"] = spec.parent
+		if spec.parentGen != "" {
+			// Made or reached only under that run of the parent (ADR 0103).
+			body["parent_gen"] = spec.parentGen
+		}
 	}
 	if spec.vars != nil {
 		body["vars"] = spec.vars
@@ -383,6 +416,16 @@ func (m *remote) run(ctx context.Context, plan string, input any, runID string, 
 			var re *remoteError
 			if errors.As(err, &re) && re.status == http.StatusConflict {
 				return false, fmt.Errorf("%w: %s", ErrParentUnavailable, re.msg)
+			}
+			if errors.As(err, &re) && re.status == http.StatusUnprocessableEntity {
+				// kairod checked the request against the run of the id and
+				// refused it, changing nothing (ADR 0103).
+				switch re.code {
+				case "request_mismatch":
+					return false, &RequestMismatchError{RunID: re.runID, Differs: re.differs}
+				case "request_unverifiable":
+					return false, &RequestUnverifiableError{RunID: re.runID, Reason: re.reason}
+				}
 			}
 			if errors.As(err, &re) && re.status == http.StatusTooManyRequests {
 				minimum = re.retryAfter
@@ -436,6 +479,9 @@ type remoteInfo struct {
 	ErrorCode string          `json:"error_code"`
 	Reviews   []remoteReview  `json:"reviews"`
 	NextAt    int64           `json:"next_at"`
+	// Generation is the run's generation on kairod (ADR 0092): the parent
+	// generation its children are made and reached under (ADR 0103).
+	Generation string `json:"generation"`
 }
 
 type remoteReview struct {
@@ -444,7 +490,8 @@ type remoteReview struct {
 
 func (ri remoteInfo) info() RunInfo {
 	out := RunInfo{RunID: ri.RunID, Parent: ri.Parent, Plan: ri.Plan, Status: ri.Status, Workflow: ri.Workflow, Meta: ri.Meta,
-		Output: ri.Output, Error: ri.Error, ErrorCode: ri.ErrorCode, Input: ri.Input, trimmed: ri.Trimmed, nextAt: ri.NextAt}
+		Output: ri.Output, Error: ri.Error, ErrorCode: ri.ErrorCode, Input: ri.Input, trimmed: ri.Trimmed, nextAt: ri.NextAt,
+		kairodGen: ri.Generation}
 	if ri.CreatedAt != 0 {
 		out.Created = time.UnixMilli(ri.CreatedAt)
 	}
