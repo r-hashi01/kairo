@@ -249,3 +249,55 @@ func TestRunInputIsGivenAsSubmitted(t *testing.T) {
 		}
 	}
 }
+
+// kairod answers a submission with the generation of the run answering,
+// and a finished run of an SDK's plan with its input digest (ADR 0099
+// decision 5, ADR 0102).
+func TestSubmissionGenerationAndFinishedInputDigest(t *testing.T) {
+	e, err := engine.New(engine.Config{Shards: 1, NoSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	var def ir.Definition
+	if err := json.Unmarshal([]byte(`{"name":"kairo.workflow","root":{"kind":"wait","id":"done","signal":"done"}}`), &def); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RegisterPlan(&def); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	h := (&API{E: e}).Handler()
+	do := func(method, path, body string) map[string]any {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+		if w.Code/100 != 2 {
+			t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body.String())
+		}
+		var got map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	submit := `{"plan":"kairo.workflow","run_id":"r","input":{"workflow":"pay","input":{"n":1}}}`
+	first := do(http.MethodPost, "/v1/runs", submit)
+	gen, _ := first["generation"].(string)
+	if gen == "" {
+		t.Fatalf("submitted: %v", first)
+	}
+	if again := do(http.MethodPost, "/v1/runs", submit); again["generation"] != gen || again["existing"] != true {
+		t.Fatalf("submitted again: %v", again)
+	}
+	do(http.MethodPost, "/v1/runs/r/signals/done", `null`)
+	got := do(http.MethodGet, "/v1/runs/r/wait", "")
+	if got["input_digest_version"] != float64(1) || got["input_digest"] == "" || got["input_digest"] == nil || got["generation"] != gen {
+		t.Fatalf("finished: %v", got)
+	}
+	if again := do(http.MethodPost, "/v1/runs", submit); again["generation"] != gen || again["existing"] != true {
+		t.Fatalf("submitted once finished: %v", again)
+	}
+}

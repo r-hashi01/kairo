@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/r-hashi01/kairo/internal/inputdigest"
 	"strings"
 )
 
@@ -58,9 +59,9 @@ func refused(err error) bool {
 
 // Kinds of request (ADR 0099): not the call ids' kinds.
 const (
-	requestWorkflow = "workflow"
-	requestAction   = "action"
-	requestWait     = "wait"
+	requestWorkflow = inputdigest.KindWorkflow
+	requestAction   = inputdigest.KindAction
+	requestWait     = inputdigest.KindWait
 )
 
 // request is what a run is made for: its kind and name, an action call's
@@ -109,43 +110,26 @@ func callRequest(plan string, text json.RawMessage, destination string) (*reques
 // planRequest is the kind and name of a call of plan: an action's, or a
 // wait's (its signal's name; its timeout is the plan's, not the call's).
 func planRequest(plan string) (kind, name string, ok bool) {
-	if action, ok := strings.CutPrefix(plan, planCall); ok {
-		return requestAction, action, true
-	}
-	if wait, ok := strings.CutPrefix(plan, planWait); ok {
-		name, _, _ = strings.Cut(wait, "@")
-		return requestWait, name, true
-	}
-	return "", "", false
+	kind, name, ok = inputdigest.SDKPlan(plan)
+	return kind, name, ok && kind != requestWorkflow
 }
 
 // rowRequest is the request row was made for, read from its plan and its
-// input: kind, name, destination and the input's JSON text (readable false:
-// the input cannot be read). A call's input missing is null: TypeScript's
-// JSON.stringify drops an undefined one.
+// input as kairod reads it (inputdigest.RequestOf, ADR 0102): kind, name,
+// destination and the input's JSON text (readable false: the input cannot
+// be read).
 func rowRequest(row *RunRow) (kind, name string, destination *string, input json.RawMessage, readable bool) {
+	if q, ok := inputdigest.RequestOf(row.Plan, row.Input); ok {
+		return q.Kind, q.Name, q.Destination, q.Input, true
+	}
 	if row.Plan == planWorkflow {
-		name, _, in, ok := workflowOf(row.Input)
-		if !ok {
-			return requestWorkflow, row.Workflow, nil, nil, false
-		}
-		return requestWorkflow, name, nil, in, true
+		return requestWorkflow, row.Workflow, nil, nil, false
 	}
 	kind, name, ok := planRequest(row.Plan)
 	if !ok {
 		return "", row.Plan, nil, nil, false
 	}
-	var call struct {
-		In          json.RawMessage `json:"in"`
-		Destination *string         `json:"destination"`
-	}
-	if json.Unmarshal(row.Input, &call) != nil {
-		return kind, name, nil, nil, false
-	}
-	if call.In == nil {
-		call.In = json.RawMessage("null")
-	}
-	return kind, name, call.Destination, call.In, true
+	return kind, name, nil, nil, false
 }
 
 // inputDigestVersion is the form of the digest a new row keeps

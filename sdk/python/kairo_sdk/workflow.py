@@ -2009,7 +2009,10 @@ class Kairo:
                     raise
                 # The parent's id is another run's now.
                 raise ParentUnavailableError(f"parent {requested_parent}: it is another run of its id now") from None
-            gen = started.get("generation") or ""
+            # The embedded runtime's, of the run made or found (ADR 0097).
+            # kairod tells runs apart itself (ADR 0092): the generation it
+            # answers with is not given back to it.
+            gen = (started.get("generation") or "") if rt is not None else ""
             if generated and started.get("existing"):
                 continue
             if not started.get("existing"):

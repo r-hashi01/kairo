@@ -6,9 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/r-hashi01/kairo/internal/inputdigest"
 	"sort"
 	"strconv"
-	"unicode/utf16"
 )
 
 // canonical is v as JSON with object keys sorted, byte for byte what the
@@ -84,50 +84,11 @@ func writeCanonical(b *bytes.Buffer, v any) {
 	}
 }
 
-// writeJSString writes s as JSON.stringify does: only ", \ and control
-// characters are escaped (not <, >, & or U+2028/U+2029, as encoding/json
-// would).
-func writeJSString(b *bytes.Buffer, s string) {
-	const hexd = "0123456789abcdef"
-	b.WriteByte('"')
-	for _, r := range s {
-		switch r {
-		case '"':
-			b.WriteString(`\"`)
-		case '\\':
-			b.WriteString(`\\`)
-		case '\b':
-			b.WriteString(`\b`)
-		case '\f':
-			b.WriteString(`\f`)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case '\t':
-			b.WriteString(`\t`)
-		default:
-			if r < 0x20 {
-				b.WriteString(`\u00`)
-				b.WriteByte(hexd[r>>4])
-				b.WriteByte(hexd[r&0xf])
-			} else {
-				b.WriteRune(r)
-			}
-		}
-	}
-	b.WriteByte('"')
-}
+// writeJSString writes s as JSON.stringify does (inputdigest.WriteJSString).
+func writeJSString(b *bytes.Buffer, s string) { inputdigest.WriteJSString(b, s) }
 
-func lessUTF16(a, b string) bool {
-	ua, ub := utf16.Encode([]rune(a)), utf16.Encode([]rune(b))
-	for i := 0; i < len(ua) && i < len(ub); i++ {
-		if ua[i] != ub[i] {
-			return ua[i] < ub[i]
-		}
-	}
-	return len(ua) < len(ub)
-}
+// lessUTF16 orders strings by UTF-16 code units (inputdigest.LessUTF16).
+func lessUTF16(a, b string) bool { return inputdigest.LessUTF16(a, b) }
 
 // callID is a call's run id (ADR 0049): the workflow's id, a hash of the
 // call's kind and input, and how many such calls came before.

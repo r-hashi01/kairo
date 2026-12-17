@@ -1,12 +1,15 @@
 package engine
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"sync"
 
+	"github.com/r-hashi01/kairo/internal/inputdigest"
 	"github.com/r-hashi01/kairo/wal"
 )
 
@@ -28,7 +31,14 @@ import (
 // Version 7 adds abandoned (ADR 0094). Only the marker of an abandoned run
 // is written as version 7, so a done log without one is still read by
 // binaries predating abandonment.
-const markerVersion = 7
+//
+// Version 8 adds the input digest of a run of an SDK's plan, or that it has
+// none (ADR 0102, decision 3). Every such run's marker is written as
+// version 8, and only theirs: binaries that would answer it without its
+// digest reject it, and the markers of graph runs keep their version.
+const markerVersion = 8
+
+const markerVersionAbandoned = 7
 
 const markerVersionGen = 6
 
@@ -54,6 +64,78 @@ type marker struct {
 	// abandoned: an operator abandoned the run when its state could not be
 	// restored (ADR 0094). Its status is failed.
 	abandoned bool
+	// digest is the input digest of a run of an SDK's plan (ADR 0102),
+	// derived from its input when it finished: the marker is version 8.
+	digest runDigest
+}
+
+// runDigest is what a finished run keeps of its input digest (ADR 0102,
+// decision 3): none recorded (a graph run's, or a marker before version 8),
+// the digest, or that it has none (its input has no canonical form, or it
+// was abandoned without its state).
+type runDigest struct {
+	form uint8 // 0: not recorded; inputDigestForm: recorded
+	ok   bool  // the digest is known
+	sum  [sha256.Size]byte
+}
+
+// inputDigestForm is the form of the input digest a marker of version 8
+// records: RunInfo.InputDigestVersion, as the SDKs' rows keep it (ADR 0099).
+const inputDigestForm = 1
+
+// digestOfRun is the digest recorded for a finished run of plan with input
+// (its start input, which only its start sets): none for a graph run.
+func digestOfRun(plan string, input []byte) runDigest {
+	if _, _, sdk := inputdigest.SDKPlan(plan); !sdk {
+		return runDigest{}
+	}
+	d := runDigest{form: inputDigestForm}
+	if h, ok := inputdigest.OfRun(plan, input); ok {
+		if _, err := hex.Decode(d.sum[:], []byte(h)); err == nil {
+			d.ok = true
+		}
+	}
+	return d
+}
+
+// entry is d as a doneEntry keeps it: nil when none is recorded.
+func (d runDigest) entry() *runDigest {
+	if d.form == 0 {
+		return nil
+	}
+	return &d
+}
+
+// digestAbandoned is the digest recorded for a run of plan abandoned
+// without its state (ADR 0094): none, for a run of an SDK's plan (ADR
+// 0102, decision 2).
+func digestAbandoned(plan string) runDigest {
+	if _, _, sdk := inputdigest.SDKPlan(plan); !sdk {
+		return runDigest{}
+	}
+	return runDigest{form: inputDigestForm}
+}
+
+// digestOfInfo is the digest ri, a finished run's, gives (info).
+func digestOfInfo(ri RunInfo) runDigest {
+	d := runDigest{form: uint8(ri.InputDigestVersion)}
+	if ri.InputDigest != "" {
+		if _, err := hex.Decode(d.sum[:], []byte(ri.InputDigest)); err == nil {
+			d.ok = true
+		}
+	}
+	return d
+}
+
+// info sets the digest of ri, a finished run's.
+func (d runDigest) info(ri *RunInfo) {
+	if d.form == 0 {
+		return
+	}
+	ri.InputDigestVersion = int(d.form)
+	if d.ok {
+		ri.InputDigest = hex.EncodeToString(d.sum[:])
+	}
 }
 
 // keptKey is where a finished run's kept output is (ADR 0050). Not under
@@ -81,8 +163,11 @@ func keptKey(runID string, run runGen, known bool, gen uint64) string {
 var errBadMarker = errors.New("engine: malformed done-log record")
 
 func encodeMarker(b []byte, m marker) []byte {
-	if m.abandoned {
+	switch {
+	case m.digest.form != 0:
 		return encodeMarkerVersion(b, m, markerVersion)
+	case m.abandoned:
+		return encodeMarkerVersion(b, m, markerVersionAbandoned)
 	}
 	return encodeMarkerVersion(b, m, markerVersionGen)
 }
@@ -126,6 +211,14 @@ func encodeMarkerVersion(b []byte, m marker, version byte) []byte {
 			flags |= 1
 		}
 		b = append(b, flags)
+	}
+	if version >= 8 {
+		if !m.digest.ok {
+			b = append(b, 0)
+		} else {
+			b = append(b, 1)
+			b = append(b, m.digest.sum[:]...)
+		}
 	}
 	return b
 }
@@ -217,6 +310,19 @@ func decodeMarker(rec []byte) (marker, error) {
 		}
 		m.abandoned, rec = rec[0]&1 != 0, rec[1:]
 	}
+	if version >= 8 && ok1 && ok2 {
+		m.digest.form = inputDigestForm
+		switch {
+		case len(rec) > 0 && rec[0] == 0:
+			rec = rec[1:]
+		case len(rec) > len(m.digest.sum) && rec[0] == 1:
+			m.digest.ok = true
+			copy(m.digest.sum[:], rec[1:])
+			rec = rec[1+len(m.digest.sum):]
+		default:
+			return m, errBadMarker
+		}
+	}
 	if !ok1 || !ok2 || len(rec) != 0 {
 		return m, errBadMarker
 	}
@@ -238,6 +344,9 @@ type doneEntry struct {
 	run           runGen // see marker
 	known         bool   // see marker
 	abandoned     bool   // see marker
+	// digest: see marker; nil when it records none (a graph run's, or a
+	// marker before version 8), so that those pay no more than a pointer.
+	digest *runDigest
 }
 
 // doneIndex is written by the shard loop and read by Submit, Get and Wait.
@@ -331,15 +440,25 @@ func (e *Engine) marker(id string) (doneEntry, bool) {
 func doneFromMarker(m marker, lsn uint64) doneEntry {
 	return doneEntry{at: m.at, lsn: lsn, status: m.status, parent: m.parent, workflow: m.workflow, meta: m.meta,
 		creationOrder: m.creationOrder, created: m.created, updated: m.updated, kept: m.kept, gen: m.gen, run: m.run, known: m.known,
-		abandoned: m.abandoned}
+		abandoned: m.abandoned, digest: m.digest.entry()}
+}
+
+// answering is the generation of the run en answers for: zero when it is
+// a legacy run's, or a marker's from before generations (ADR 0092).
+func (en doneEntry) answering() runGen {
+	if !en.known {
+		return runGen{}
+	}
+	return en.run
 }
 
 // addMarker logs a marker for a finished run; after runs once it is
 // durable. kept: its output was durably put under keptKey(id, gen) first.
-func (s *shard) addMarker(r *run, status string, kept bool, gen uint64, after func()) {
+// digest: of its start input (digestOfRun).
+func (s *shard) addMarker(r *run, status string, kept bool, gen uint64, digest runDigest, after func()) {
 	d := s.doneLog
 	m := marker{runID: r.id, parent: r.parent, workflow: r.workflow, meta: r.meta, creationOrder: r.creationOrder, created: r.created, updated: r.updated,
-		at: s.now, status: status, kept: kept, gen: gen, run: r.gen, known: true}
+		at: s.now, status: status, kept: kept, gen: gen, run: r.gen, known: true, digest: digest}
 	d.buf = wal.Frame(d.buf, encodeMarker(nil, m))
 	d.lsn++
 	d.idx.mu.Lock()

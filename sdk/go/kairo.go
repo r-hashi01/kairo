@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/r-hashi01/kairo/internal/inputdigest"
 	"io"
 	"log/slog"
 	"math"
@@ -353,25 +354,19 @@ func workflowInput(name, version string, in json.RawMessage) map[string]any {
 // externallyAttached reports whether this workflow was started from outside
 // another workflow with Parent (ADR 0065).
 func externallyAttached(input json.RawMessage) bool {
-	var w struct {
-		ExternalParent bool `json:"external_parent"`
-	}
-	return json.Unmarshal(input, &w) == nil && w.ExternalParent
+	r, ok := inputdigest.ReadStartRecord(input)
+	return ok && r.ExternalParent
 }
 
-// workflowOf reads a workflow run's input, its start record. Every start
-// record holds its input, null when there is none: one without is not read
-// (ADR 0102, decision 4). A version missing is none.
+// workflowOf reads a workflow run's input, its start record, as kairod
+// reads it (inputdigest.ReadStartRecord): one without its input is not
+// read (ADR 0102, decision 4); a version missing is none.
 func workflowOf(input json.RawMessage) (name, version string, in json.RawMessage, ok bool) {
-	var w struct {
-		Workflow string          `json:"workflow"`
-		Version  string          `json:"version"`
-		Input    json.RawMessage `json:"input"` // null: "null"; missing: nil
-	}
-	if json.Unmarshal(input, &w) != nil || w.Workflow == "" || w.Input == nil {
+	r, ok := inputdigest.ReadStartRecord(input)
+	if !ok {
 		return "", "", nil, false
 	}
-	return w.Workflow, w.Version, w.Input, true
+	return r.Workflow, r.Version, r.Input, true
 }
 
 // fnFor is workflow name's function at version (nil: not here).

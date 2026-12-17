@@ -374,7 +374,8 @@ func (s *shard) recover(rc *recovery) error {
 				if en, ok := d.idx.m[id]; !ok || !en.known {
 					if at, due := s.markerDue(lastAt); due {
 						m := marker{runID: id, parent: x.meta.Parent, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder,
-							created: startAt, updated: lastAt, at: at, status: st.Status.String(), run: x.meta.Gen, known: true}
+							created: startAt, updated: lastAt, at: at, status: st.Status.String(), run: x.meta.Gen, known: true,
+							digest: digestOfRun(p.Name, st.Input)} // as when it finished (ADR 0102)
 						write := true
 						if x.meta.Keep {
 							// Its output before its marker, as when it

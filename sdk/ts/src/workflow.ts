@@ -1727,8 +1727,11 @@ export class Kairo {
 				throw e;
 			}
 			if (generated && started.existing) continue;
-			if (!started.existing) return { id: runId, token, parent: requestedParent, gen: started.generation ?? '', value };
-			const gen = started.generation ?? '';
+			// The embedded runtime's, of the run made or found (ADR 0097). kairod
+			// tells runs apart itself (ADR 0092): the generation it answers with
+			// is not given back to it.
+			const gen = rt ? (started.generation ?? '') : '';
+			if (!started.existing) return { id: runId, token, parent: requestedParent, gen, value };
 			let info: RunInfo;
 			try {
 				// The run checked, not one of the id made since (ADR 0097, 0099).
