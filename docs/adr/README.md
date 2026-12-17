@@ -69,9 +69,9 @@
 | [0062](0062-children-run-only-when-replay-reaches-them.md) | 子の実行は親のリプレイが到達したときだけ再開し、親が終わる前に未完了の子孫を取り消す | 承認 |
 | [0063](0063-retry-workflow-after-transient-store-errors.md) | 一時的な保存先エラーではワークフローを失敗にせず、駆動を譲ってリプレイする | 承認 |
 | [0064](0064-atomic-signal-receipts-and-only-if-waiting.md) | Signal の適用を原子的に確認し、待ちの番号と先取りかどうかを返す | 承認 |
-| [0065](0065-attach-external-workflow-to-parent.md) | 外から始めるワークフローを、未完了の親の木へ原子的に加える | 承認 |
+| [0065](0065-attach-external-workflow-to-parent.md) | 外から始めるワークフローを、未完了の親の木へ原子的に加える | 承認（決定項 2・4 を 0103 で補足） |
 | [0066](0066-resolve-code-calls-over-kairod.md) | コードワークフローの Resolve を、既存の kairod API へ接続する | 承認 |
-| [0067](0067-parent-trees-over-kairod.md) | kairod の親子を耐久化し、親 shard で子の開始と親の終端を直列化する | 承認（決定項 4 の順序を 0083 で置き換え） |
+| [0067](0067-parent-trees-over-kairod.md) | kairod の親子を耐久化し、親 shard で子の開始と親の終端を直列化する | 承認（決定項 4 の順序を 0083 で、決定項 5 を 0103 で置き換え） |
 | [0068](0068-list-code-workflows-over-kairod.md) | kairod のコードワークフローを shard 横断で一覧する | 承認（決定項 2 の順序と cursor 比較を 0083 で置き換え） |
 | [0069](0069-suspend-code-workflows-over-kairod.md) | kairod のコードワークフローを、期限付きの駆動権と起床通知で suspend できるようにする | 承認 |
 | [0070](0070-kairod-owns-async-action-callbacks.md) | kairod が非同期 HTTP アクションのコールバックと期限切れを所有する | 承認 |
@@ -103,9 +103,10 @@
 | [0096](0096-record-unknown-run-data-while-its-evidence-is-readable.md) | 所属が分からないデータは、保全の根拠を読めるうちに目録へ記録し、一件ずつ中身と参照を確かめてから消す | 承認（2026-12-09） |
 | [0097](0097-sdk-late-work-applies-only-to-its-run-generation.md) | 埋め込み SDK では、同じ実行 ID を使い直しても、旧実行から遅れて届いた処理は新しい実行の状態と借用を変えない | 承認（2026-12-14） |
 | [0098](0098-rust-sdk.md) | Rust の SDK を、既存の 3 つの SDK と同じドメインの契約で足し、同じ kairo.wasm のコアと同じ検証で受け入れる | 承認（2026-12-14） |
-| [0099](0099-a-run-keeps-the-definition-and-input-it-started-with.md) | コードで書くワークフローの実行は、開始時に確定した定義と入力で動かし続け、同じ RunID の再投入や同じ呼び出しへの到達は、残した入力のダイジェストと照合する | 承認（2026-12-15）。決定項 3 の一部は 0101 により、決定項 2・6 の一部は 0102 により置き換え |
+| [0099](0099-a-run-keeps-the-definition-and-input-it-started-with.md) | コードで書くワークフローの実行は、開始時に確定した定義と入力で動かし続け、同じ RunID の再投入や同じ呼び出しへの到達は、残した入力のダイジェストと照合する | 承認（2026-12-15）。決定項 3 の一部は 0101 により、決定項 2・6 の一部は 0102 により、決定項 2・5 の一部は 0103 により置き換え |
 | [0100](0100-a-run-keeps-the-call-id-rule-it-started-with.md) | 呼び出しの ID は入力を 1 回 JSON にしたテキストから求め、実行は開始時の呼び出しの ID の規則で最後まで動く | 0101 により置き換え |
 | [0101](0101-call-id-rule-is-recorded-and-unversioned-runs-keep-their-sdks-rule.md) | 呼び出しの ID の規則は版として記録し、版のない実行は駆動する SDK のこれまでの規則で続ける | 承認（2026-12-15） |
-| [0102](0102-kairod-derives-the-input-digest-when-a-run-finishes.md) | kairod は、コードで書くワークフローの実行の照合用ダイジェストを、実行が終わるときに開始時の入力から求め、終了マーカーにだけ残す | 承認（2026-12-17） |
+| [0102](0102-kairod-derives-the-input-digest-when-a-run-finishes.md) | kairod は、コードで書くワークフローの実行の照合用ダイジェストを、実行が終わるときに開始時の入力から求め、終了マーカーにだけ残す | 承認（2026-12-17。決定項 1 の一部を 0103 で置き換え） |
+| [0103](0103-kairod-checks-a-resubmission-before-it-changes-the-run.md) | kairod は、既存の実行への再投入と到達を、その投入の中で開始時の依頼と照合し、一致したときだけその世代の実行を進める | 承認（2026-12-17） |
 
 0001〜0015 は v0 の実装時に下した判断を後からまとめて起票したもので、2026-10-01 に承認されました。
