@@ -909,7 +909,7 @@ func (k *Kairo) driveRemoteClaim(ctx context.Context, claim remoteDriveClaim) {
 		return
 	}
 	k.remote.hold(claim)
-	_, err := k.runAs(ctx, name, input, claim.Run.RunID, claim.Run.Parent, nil, "", "")
+	_, err := k.runAs(ctx, name, input, claim.Run.RunID, claim.Run.Parent, nil, "", "", claim.Run.Generation)
 	if ctx.Err() != nil || errors.Is(err, ErrStopped) {
 		_ = k.remote.release(context.Background(), claim, true)
 		return

@@ -1284,7 +1284,7 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			return nil, errDrivenElsewhere
 		}
 		k.remote.hold(*claim)
-		res, err := k.runAs(ctx, name, in, id, parent, nil, "", "")
+		res, err := k.runAs(ctx, name, in, id, parent, nil, "", "", claim.Run.Generation)
 		if ctx.Err() != nil || errors.Is(err, ErrStopped) {
 			// Graceful process stop hands it back for replay. A crash is covered
 			// by the same claim's ordinary expiry.
@@ -1344,7 +1344,7 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 	}
 	k.rt.driving(true)
 	defer k.rt.driving(false)
-	res, err := k.runAs(ctx, name, in, id, parent, nil, gen, "")
+	res, err := k.runAs(ctx, name, in, id, parent, nil, gen, "", "")
 	if err != nil {
 		if retryWorkflow(err) {
 			retryAt := k.rt.now() + k.rt.leaseMs
@@ -1397,7 +1397,7 @@ func (k *Kairo) supportedWorkflows() map[string][]string {
 // parentGen is the generation of the parent run driven (ADR 0097).
 func (k *Kairo) runChildAs(ctx context.Context, name string, in json.RawMessage, id, parent, parentGen string, parentCancelled func() bool) (json.RawMessage, error) {
 	if k.remote == nil {
-		return k.runAs(ctx, name, in, id, parent, parentCancelled, "", parentGen)
+		return k.runAs(ctx, name, in, id, parent, parentCancelled, "", parentGen, "")
 	}
 	version, ok := k.currentVersion(name)
 	if !ok {
@@ -1423,7 +1423,7 @@ func (k *Kairo) runChildAs(ctx context.Context, name string, in json.RawMessage,
 		return nil, errDrivenElsewhere
 	}
 	k.remote.hold(*claim)
-	res, runErr := k.runAs(ctx, name, in, id, parent, parentCancelled, "", "")
+	res, runErr := k.runAs(ctx, name, in, id, parent, parentCancelled, "", "", claim.Run.Generation)
 	if ctx.Err() != nil || errors.Is(runErr, ErrStopped) {
 		_ = k.remote.release(context.Background(), *claim, true)
 		return res, runErr
@@ -1508,7 +1508,11 @@ func (k *Kairo) lostDrive(ctx context.Context, l LeaseRow) error {
 // Embedded, gen is the generation of the run of id to drive ("": the run
 // of id now), and parentGen that of the parent run driven, for a child
 // workflow it reaches (ADR 0097).
-func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, parent string, parentCancelled func() bool, gen, parentGen string) (json.RawMessage, error) {
+// driven, on kairod: the generation of the run kairod gave this process to
+// drive (its claim). That run is found as it is, not submitted again: a
+// submission naming the parent without its generation would reach it by
+// the parent's id, were it unreached again by a restart (ADR 0103).
+func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, parent string, parentCancelled func() bool, gen, parentGen, driven string) (json.RawMessage, error) {
 
 	current, ok := k.currentVersion(name)
 	if !ok {
@@ -1543,9 +1547,11 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 		}
 	}
 	var made string
-	if _, err := k.runs.run(ctx, planWorkflow, workflowInput(name, current, in), id, runSpec{vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: parent, workflow: name, parentGen: parentGen, genOut: &made, existingGen: gen,
-		request: q, check: q != nil, reach: reach}); err != nil {
-		return nil, err
+	if k.remote == nil || driven == "" {
+		if _, err := k.runs.run(ctx, planWorkflow, workflowInput(name, current, in), id, runSpec{vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: parent, workflow: name, parentGen: parentGen, genOut: &made, existingGen: gen,
+			request: q, check: q != nil, reach: reach}); err != nil {
+			return nil, err
+		}
 	}
 	if k.remote == nil && gen == "" {
 		gen = made
@@ -1562,6 +1568,9 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 		return nil, err
 	}
 	if k.remote == nil && (ri.generation != gen || parentGen != "" && ri.parentGeneration != parentGen) {
+		return nil, fmt.Errorf("%w: workflow %s", errStaleRun, id)
+	}
+	if k.remote != nil && driven != "" && ri.kairodGen != driven {
 		return nil, fmt.Errorf("%w: workflow %s", errStaleRun, id)
 	}
 	if k.remote == nil && parent != "" && reach == nil {
@@ -2449,7 +2458,7 @@ func (k *Kairo) Tick(ctx context.Context) (next time.Time, ok bool, err error) {
 				continue
 			}
 			k.remote.hold(*claim)
-			_, driveErr := k.runAs(ctx, name, input, claim.Run.RunID, claim.Run.Parent, nil, "", "")
+			_, driveErr := k.runAs(ctx, name, input, claim.Run.RunID, claim.Run.Parent, nil, "", "", claim.Run.Generation)
 			if ctx.Err() != nil || errors.Is(driveErr, ErrStopped) {
 				k.remote.drop(claim.Run.RunID)
 				return time.Time{}, false, driveErr

@@ -36,7 +36,9 @@ func TestConnectRefusesAKairodThatDoesNotCheck(t *testing.T) {
 }
 
 // ADR 0103, decision 3: a workflow's drive on kairod makes and reaches its
-// calls naming the parent run it drives, by its generation.
+// calls and child workflows naming the parent run it drives, by its
+// generation; a run kairod gave a process to drive is not submitted again
+// (no submission names a parent without its generation).
 func TestKairodCallsNameTheParentRun(t *testing.T) {
 	target, sock := startKairod(t)
 	u, err := url.Parse(target)
@@ -67,7 +69,13 @@ func TestKairodCallsNameTheParentRun(t *testing.T) {
 	}
 	defer k.Close()
 	kairo.Action(k, "act", kairo.Unprotected, func(_ *kairo.TaskContext, in string) (string, error) { return "did " + in, nil })
+	kairo.Workflow(k, "child", func(ctx *kairo.Context, _ any) (string, error) {
+		return kairo.Call[string](ctx, "act", "y")
+	})
 	kairo.Workflow(k, "w", func(ctx *kairo.Context, _ any) (string, error) {
+		if _, err := kairo.Child[string](ctx, "child", nil); err != nil {
+			return "", err
+		}
 		return kairo.Call[string](ctx, "act", "x")
 	})
 	if err := k.Start(ctx); err != nil {
@@ -90,17 +98,89 @@ func TestKairodCallsNameTheParentRun(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	calls := 0
+	calls, children := 0, 0
 	for _, b := range bodies {
-		if b["plan"] != "kairo.call/act" {
+		if b["parent"] != nil && b["parent_gen"] == nil {
+			t.Fatalf("submitted naming a parent without its generation: %v", b)
+		}
+		if b["parent"] != "wf" {
 			continue
 		}
-		calls++
-		if b["parent"] != "wf" || b["parent_gen"] != wf.Generation {
-			t.Fatalf("a call submitted as %v, want parent wf of generation %s", b, wf.Generation)
+		if b["parent_gen"] != wf.Generation {
+			t.Fatalf("submitted under wf as %v, want its generation %s", b, wf.Generation)
+		}
+		switch b["plan"] {
+		case "kairo.call/act":
+			calls++
+		case "kairo.workflow":
+			children++
 		}
 	}
-	if calls == 0 {
-		t.Fatal("no call submitted")
+	if calls == 0 || children == 0 {
+		t.Fatalf("calls %d, child workflows %d submitted under wf", calls, children)
+	}
+}
+
+// ADR 0103: a run kairod gave this process to drive is driven only as the
+// run of the generation given: a claim of another run of the id stops it,
+// its function not run.
+func TestKairodDriveGivenForAnotherRunIsStopped(t *testing.T) {
+	target, sock := startKairod(t)
+	u, err := url.Parse(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(u)
+	rp.ModifyResponse = func(resp *http.Response) error {
+		if resp.Request.URL.Path != "/v1/workflow-drives/claim" || resp.StatusCode != http.StatusOK {
+			return nil
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return err
+		}
+		var out map[string]any
+		if json.Unmarshal(body, &out) == nil {
+			if claim, ok := out["claim"].(map[string]any); ok {
+				if run, ok := claim["run"].(map[string]any); ok {
+					run["generation"] = "00000000000000000000000000000001"
+					if body, err = json.Marshal(out); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		resp.ContentLength = int64(len(body))
+		resp.Header.Del("Content-Length")
+		return nil
+	}
+	srv := httptest.NewServer(rp)
+	defer srv.Close()
+	ctx := context.Background()
+	k, err := kairo.Connect(ctx, srv.URL, sock, kairo.Options{Mode: kairo.Suspend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	var ran sync.Mutex
+	runs := 0
+	kairo.Workflow(k, "w", func(ctx *kairo.Context, _ any) (string, error) {
+		ran.Lock()
+		runs++
+		ran.Unlock()
+		return "done", nil
+	})
+	if err := k.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := kairo.Run[string](ctx, k, "w", nil, kairo.WithID("stale")); err == nil {
+		t.Fatalf("driven as another run of the id: %q", out)
+	}
+	ran.Lock()
+	defer ran.Unlock()
+	if runs != 0 {
+		t.Fatalf("the function ran %d times", runs)
 	}
 }
