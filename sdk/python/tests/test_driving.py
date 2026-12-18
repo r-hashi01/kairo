@@ -511,13 +511,17 @@ class DrivingTest(unittest.TestCase):
     def test_steps_waiting_for_a_slot_are_not_left_for_review_when_the_process_stops(self) -> None:
         """Real steps that wait for a slot have no intent yet: a process that
         stops leaves for review only the steps it was running; the others go
-        again elsewhere (ADR 0085, issue #114)."""
+        again elsewhere (ADR 0085, issue #114). The clock is the test's: the
+        leases expire once, when the test moves it, not because a loaded
+        machine renewed one late (issue #253)."""
         path = self.path("waiting-slots.db")
         started: set[int] = set()
         release = threading.Event()
+        lease_ms = 200
+        clock = [int(time.time() * 1000)]
 
         async def start(store: Any, hang: bool) -> Kairo:
-            k = await self.open(path, store=store, lease_ms=200, concurrency=2)
+            k = await self.open(path, store=store, lease_ms=lease_ms, now=lambda: clock[0], concurrency=2)
 
             @k.action("write")
             def write(n, ctx):
@@ -539,6 +543,7 @@ class DrivingTest(unittest.TestCase):
             await k1.submit("w", None, id="slots-1")
             await wait_until(lambda: len(started) == 2)  # two run; eight wait for a slot
             store.dead = True  # stops: its leases are not renewed
+            clock[0] += 2 * lease_ms  # and they expire
             running = set(started)
 
             k2 = await start(None, False)
