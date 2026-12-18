@@ -1,0 +1,11 @@
+[
+  ["init", "ready", "none"],
+  ["claim", 1],
+  ["cancel"],
+  ["remove"],
+  ["new-gen"],
+  ["reach", 1],
+  ["claim", 2],
+  ["restart"],
+  ["reach", 2]
+]
