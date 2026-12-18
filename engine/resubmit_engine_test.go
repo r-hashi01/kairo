@@ -403,11 +403,9 @@ func (w *rsWorld) compare() {
 	if !reflect.DeepEqual(want, w.v) {
 		w.t.Fatalf("after %s the engine is not the model:\n engine %+v\n  model %+v", w.last, w.v, want)
 	}
-	// W's children: C while it runs, none without C. A finished child is
-	// not compared: after a restart, Children leaves it out once an earlier
-	// run of the parent's id finished (issue #246, not ADR 0103's; compare
-	// it again once its fix, #248, is in).
-	if w.v.w.status == "running" && (w.v.c.status == "running" || w.v.c.status == "none") {
+	// W's children while it runs: C, running or finished, after a restart
+	// as before (issue #246), none without C.
+	if w.v.w.status == "running" {
 		kids, err := w.e.Children(context.Background(), rsWID)
 		if err != nil {
 			w.t.Fatal(err)
