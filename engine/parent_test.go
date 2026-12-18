@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -272,5 +273,176 @@ func TestRecoveredChildWaitsUntilReached(t *testing.T) {
 	}
 	if ri := wait(t, e2, "parent"); ri.Status != "completed" {
 		t.Fatalf("parent after restart: %+v", ri)
+	}
+}
+
+// Issue 246: a recovered tree keeps its children, in whatever order the
+// shards recover the parent and the child: Children lists the child, and
+// the parent's settlement waits for an unfinished one (ADR 0067).
+func TestRecoveredTreeKeepsItsChildren(t *testing.T) {
+	for _, tc := range []struct {
+		parentShard, childShard int
+		done                    bool
+	}{{1, 0, false}, {0, 1, false}, {0, 0, false}, {0, 0, true}, {1, 0, true}, {0, 1, true}} {
+		t.Run(fmt.Sprintf("parent%d-child%d-done%v", tc.parentShard, tc.childShard, tc.done), func(t *testing.T) {
+			st := newSharedStorage()
+			start := func() *Engine {
+				cfg := st.config()
+				cfg.Shards = 2
+				e := newEngine(t, cfg)
+				registerParentPlans(t, e)
+				if err := e.Start(); err != nil {
+					t.Fatal(err)
+				}
+				return e
+			}
+			e := start()
+			n := 0
+			p, c := idOn(e, tc.parentShard, &n), idOn(e, tc.childShard, &n)
+			ft := TierFile
+			ctx := context.Background()
+			if _, err := submit(e, SubmitRequest{Plan: "kairo.workflow", Tenant: "t", Tier: &ft, RunID: p}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := submit(e, SubmitRequest{Plan: "child-wait", Tenant: "t", Tier: &ft, RunID: c, Parent: p, KeepOutput: true}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.done {
+				e.Signal(c, "go", json.RawMessage("1"))
+				wait(t, e, c)
+				waitFor(t, func() bool { _, ok := e.marker(c); return ok })
+			}
+			e.Close()
+			e = start()
+			defer e.Close()
+			if kids, err := e.Children(ctx, p); err != nil || len(kids) != 1 || kids[0].RunID != c {
+				t.Fatalf("children after the restart: %+v %v", kids, err)
+			}
+			if tc.done {
+				return
+			}
+			if err := e.CancelTree(ctx, p, "x"); !errors.Is(err, ErrChildrenUnsettled) {
+				t.Fatalf("the parent cancelled with its child going on: %v", err)
+			}
+			if err := e.FinishWorkflow(ctx, p, json.RawMessage(`{"ok":true}`)); !errors.Is(err, ErrChildrenUnsettled) {
+				t.Fatalf("the parent finished with its child going on: %v", err)
+			}
+		})
+	}
+}
+
+// Issue 246: a new run of a parent's id, once the earlier run's marker
+// expired, does not take the earlier run's children, then and after a
+// restart.
+func TestNewRunOfAParentIDHasNoEarlierChildren(t *testing.T) {
+	st := newSharedStorage()
+	start := func() *Engine {
+		e := newEngine(t, st.config())
+		registerParentPlans(t, e)
+		if err := e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	e := start()
+	ft := TierFile
+	ctx := context.Background()
+	if _, err := submit(e, SubmitRequest{Plan: "kairo.workflow", Tenant: "t", Tier: &ft, RunID: "p"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := submit(e, SubmitRequest{Plan: "child-wait", Tenant: "t", Tier: &ft, RunID: "c", Parent: "p", KeepOutput: true}); err != nil {
+		t.Fatal(err)
+	}
+	e.Signal("c", "go", json.RawMessage("1"))
+	wait(t, e, "c")
+	if err := e.FinishWorkflow(ctx, "p", json.RawMessage(`{"ok":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, e, "p")
+	e.Close()
+	st.skew.Store(int64(25 * time.Hour)) // the earlier run's markers expire
+	e = start()
+	if _, err := submit(e, SubmitRequest{Plan: "kairo.workflow", Tenant: "t", Tier: &ft, RunID: "p"}); err != nil {
+		t.Fatal(err)
+	}
+	if kids, err := e.Children(ctx, "p"); err != nil || len(kids) != 0 {
+		t.Fatalf("the new run's children: %+v %v", kids, err)
+	}
+	e.Close()
+	e = start()
+	defer e.Close()
+	if kids, err := e.Children(ctx, "p"); err != nil || len(kids) != 0 {
+		t.Fatalf("the new run's children after a restart: %+v %v", kids, err)
+	}
+}
+
+// A child that outlived the run of its parent it was attached to (that run
+// ended without it: an unguarded cancel) is not a child of the parent's
+// next run, before and after a restart, in whatever order the shards
+// recover them: neither listed nor waited for. The child itself is kept
+// (ADR 0103).
+func TestChildOutlivingItsParentRunIsNotTheNextRunsAfterARestart(t *testing.T) {
+	for _, tc := range []struct {
+		parentShard, childShard int
+		done                    bool
+	}{{1, 0, false}, {0, 1, false}, {0, 0, false}, {0, 0, true}, {1, 0, true}, {0, 1, true}} {
+		t.Run(fmt.Sprintf("parent%d-child%d-done%v", tc.parentShard, tc.childShard, tc.done), func(t *testing.T) {
+			st := newSharedStorage()
+			start := func() *Engine {
+				cfg := st.config()
+				cfg.Shards = 2
+				e := newEngine(t, cfg)
+				registerParentPlans(t, e)
+				if err := e.Start(); err != nil {
+					t.Fatal(err)
+				}
+				return e
+			}
+			e := start()
+			n := 0
+			p, c := idOn(e, tc.parentShard, &n), idOn(e, tc.childShard, &n)
+			ft := TierFile
+			ctx := context.Background()
+			g1, err := e.Submit(ctx, SubmitRequest{Plan: "kairo.workflow", Tenant: "t", Tier: &ft, RunID: p})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.Submit(ctx, SubmitRequest{Plan: "child-wait", Tenant: "t", Tier: &ft, RunID: c, Parent: p, ParentGen: g1.Generation, KeepOutput: true}); err != nil {
+				t.Fatal(err)
+			}
+			e.Cancel(p, "unguarded") // the parent's run ends; its child goes on
+			wait(t, e, p)
+			if tc.done {
+				// Finished later than its parent's run: its marker outlives
+				// the parent's.
+				st.skew.Store(int64(2 * time.Hour))
+				e.Signal(c, "go", json.RawMessage("1"))
+				wait(t, e, c)
+				waitFor(t, func() bool { _, ok := e.marker(c); return ok })
+			}
+			e.Close()
+			st.skew.Store(int64(25 * time.Hour)) // the parent's marker expires
+			e = start()
+			if _, err := e.Submit(ctx, SubmitRequest{Plan: "kairo.workflow", Tenant: "t", Tier: &ft, RunID: p}); err != nil {
+				t.Fatal(err)
+			}
+			check := func(e *Engine, when string) {
+				t.Helper()
+				if kids, err := e.Children(ctx, p); err != nil || len(kids) != 0 {
+					t.Fatalf("%s: the next run's children: %+v %v", when, kids, err)
+				}
+				if ri, err := e.Get(ctx, c); err != nil || (ri.Status == "completed") != tc.done {
+					t.Fatalf("%s: the child itself: %+v %v", when, ri, err)
+				}
+			}
+			check(e, "before the restart")
+			e.Close()
+			e = start()
+			defer e.Close()
+			check(e, "after the restart")
+			if err := e.FinishWorkflow(ctx, p, json.RawMessage(`{"ok":true}`)); err != nil {
+				t.Fatalf("the next run waited for the earlier run's child: %v", err)
+			}
+		})
 	}
 }
