@@ -1,0 +1,7 @@
+[
+  ["init", "parked", "done"],
+  ["submit-w", "x"],
+  ["claim", 1],
+  ["reach", 1],
+  ["after", 1]
+]
