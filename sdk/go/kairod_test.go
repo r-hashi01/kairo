@@ -23,12 +23,20 @@ import (
 // cmd/kairod assembles them.
 func startKairod(t *testing.T) (url, sock string) {
 	t.Helper()
+	return startKairodWith(t, engine.Config{Shards: 2})
+}
+
+// startKairodWith is startKairod with cfg (its data directory and syncing
+// are set here).
+func startKairodWith(t *testing.T, cfg engine.Config) (url, sock string) {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "kd") // short: a unix socket's path is
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
-	e, err := engine.New(engine.Config{Shards: 2, DataDir: filepath.Join(dir, "data"), NoSync: true})
+	cfg.DataDir, cfg.NoSync = filepath.Join(dir, "data"), true
+	e, err := engine.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

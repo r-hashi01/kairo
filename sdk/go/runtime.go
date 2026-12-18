@@ -59,6 +59,8 @@ type RunInfo struct {
 	// trimmed: finished, its result no longer kept (kairod, ADR 0027).
 	trimmed bool
 	nextAt  int64 // kairod quiescent response (ADR 0069)
+	// kairodGen: the run's generation on kairod (ADR 0103).
+	kairodGen string
 	// generation and parentGeneration are the run's (ADR 0097), internal.
 	generation, parentGeneration string
 }
