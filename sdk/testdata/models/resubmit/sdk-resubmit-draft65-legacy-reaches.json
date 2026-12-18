@@ -1,0 +1,8 @@
+[
+  ["init", "ready", "running"],
+  ["restart"],
+  ["claim", 2],
+  ["reach", 2],
+  ["call-done"],
+  ["after", 2]
+]

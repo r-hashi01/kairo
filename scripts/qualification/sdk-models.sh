@@ -7,14 +7,17 @@
 # 0098). Then each SDK replays the kept traces of the models it covers,
 # with its fixed seeds, on its own implementation. A model an SDK does not
 # replay (recovery, on TypeScript and Python) is still checked by TLC
-# against its kept traces.
+# against its kept traces. kairod's engine replays the model of which
+# submissions of a child's id reach it (resubmit, ADR 0103) as one more
+# runner, kairod.
 #
 # Writing the traces again is another operation, done when a model changes:
 #   scripts/qualification/tlc-sdk-recovery.sh     (writes sdk/testdata/models/recovery)
 #   scripts/qualification/tlc-sdk-generation.sh   (writes sdk/testdata/models/generation)
 #   scripts/qualification/tlc-sdk-identity.sh     (writes sdk/testdata/models/identity)
+#   scripts/qualification/tlc-sdk-resubmit-reach.sh (writes sdk/testdata/models/resubmit)
 #
-#   scripts/qualification/sdk-models.sh [sdk...]   (default: every SDK below)
+#   scripts/qualification/sdk-models.sh [sdk...]   (default: every SDK below, and kairod)
 #
 # Each SDK named must run its replays: one that runs none (its tests all
 # skipped, or none matched) fails. KAIRO_SDK_PG_DSN (and, for TypeScript,
@@ -28,7 +31,7 @@
 # in models_<sdk> and fails unless they ran, and its name in sdks.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-sdks=(go ts python rust)
+sdks=(go ts python rust kairod)
 
 # The models each SDK replays (Rust: ADR 0098, decision 7.4).
 models_go="recovery generation identity"
@@ -37,6 +40,8 @@ models_ts="generation identity"
 models_ts_pg="generation"
 models_python="generation identity"
 models_rust="recovery generation identity"
+# kairod's engine (engine/resubmit_model_test.go).
+models_kairod="resubmit"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -140,6 +145,24 @@ run_rust() {
 	echo "rust: without the feature qualification, no replay ran (as required)"
 }
 
+run_kairod() {
+	local tests=() log=$work/kairod.log
+	for m in $models_kairod; do
+		case $m in
+		resubmit) tests+=(TestResubmitReachQualificationModel) ;;
+		*) fail "kairod: no replay of model $m" ;;
+		esac
+	done
+	local pattern
+	pattern=$(IFS='|'; echo "${tests[*]}")
+	(cd "$root" && go test -race -tags qualification -count=1 -run "^($pattern)\$" -v ./engine) >"$log" 2>&1 ||
+		{ cat "$log" >&2; fail "kairod: the replays failed"; }
+	grep -E '^(--- |ok|FAIL|panic)|_test\.go:[0-9]+: [0-9]+ seeds' "$log" || true
+	for t in "${tests[@]}"; do
+		grep -q "^--- PASS: $t " "$log" || fail "kairod: $t did not run"
+	done
+}
+
 if [ $# -gt 0 ]; then
 	sdks=("$@")
 fi
@@ -148,13 +171,15 @@ for sdk in "${sdks[@]}"; do
 done
 
 echo "== TLC"
-for m in recovery generation identity; do
-	"$root/scripts/qualification/tlc-sdk-$m.sh" "$work/models/$m" >"$work/tlc-$m.log" 2>&1 ||
+for m in recovery generation identity resubmit; do
+	script=tlc-sdk-$m.sh
+	[ "$m" = resubmit ] && script=tlc-sdk-resubmit-reach.sh
+	"$root/scripts/qualification/$script" "$work/models/$m" >"$work/tlc-$m.log" 2>&1 ||
 		{ cat "$work/tlc-$m.log" >&2; fail "TLC: the $m model"; }
 	grep -E 'states found|breaks' "$work/tlc-$m.log"
 	if ! diff -r "$root/sdk/testdata/models/$m" "$work/models/$m" >"$work/diff-$m" 2>&1; then
 		cat "$work/diff-$m" >&2
-		fail "TLC: the traces of the $m model kept in sdk/testdata/models/$m are not the ones it gives (write them with scripts/qualification/tlc-sdk-$m.sh)"
+		fail "TLC: the traces of the $m model kept in sdk/testdata/models/$m are not the ones it gives (write them with scripts/qualification/$script)"
 	fi
 done
 
