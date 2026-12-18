@@ -1212,8 +1212,10 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			if attached {
 				// The place attach took is the finished run's if it is of
 				// the parent run attached to (ADR 0103); not, given back.
+				// Its finish woke the parent already: answered or refused,
+				// this submission does not wake it again.
 				if (childRef{parentGen: r.marker.parentGen}).of(parentGen) {
-					e.childDone(req.Parent, id, parentGen)
+					e.childPlaceDone(req.Parent, id)
 				} else {
 					e.detach(req.Parent, id, parentGen)
 				}
@@ -1294,6 +1296,13 @@ func (e *Engine) childDone(parent, child string, parentGen runGen) {
 	if parent != "" {
 		e.shardFor(parent).inbox.Push(msg{kind: mChildDone, runID: parent, child: child, gen: parentGen})
 	}
+}
+
+// childPlaceDone marks child's place among parent's children finished, a
+// place an attach took for a child that had finished: nothing happened to
+// the parent, which is not woken (its child's finish woke it).
+func (e *Engine) childPlaceDone(parent, child string) {
+	e.shardFor(parent).inbox.Push(msg{kind: mChildPlaceDone, runID: parent, child: child})
 }
 
 // addRecoveredChild runs before shard loops start: child, of the parent
