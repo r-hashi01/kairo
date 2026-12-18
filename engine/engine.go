@@ -1048,7 +1048,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 	if !done {
 		var en doneEntry
 		if en, done = e.marker(id); done {
-			f.parent, f.parentGen, f.gen, f.digest, f.legacy = en.parent, en.parentGen, en.answering(), markerDigest(en), en.digest == nil
+			f = foundOfMarker(en)
 		}
 	}
 	if done {
@@ -1205,8 +1205,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		if r.existing && r.marker != nil {
 			// Finished meanwhile: answered by its marker, as any finished
 			// run is (ADR 0103).
-			en := r.marker
-			res, _, err := e.answerFinished(id, req, p, found{gen: r.gen, finished: true, parent: en.parent, parentGen: en.parentGen, digest: markerDigest(*en), legacy: en.digest == nil})
+			res, _, err := e.answerFinished(id, req, p, foundOfMarker(*r.marker))
 			if err != nil && attached {
 				e.detach(req.Parent, id)
 			}
@@ -1283,15 +1282,17 @@ func (e *Engine) childDone(parent, child string) {
 	}
 }
 
-// addRecoveredChild runs before shard loops start.
-func (e *Engine) addRecoveredChild(parent, child string, done bool) {
+// addRecoveredChild runs before shard loops start: child, of the parent
+// run of generation parentGen (zero: not recorded), in whatever order the
+// shards recover the parent and its children.
+func (e *Engine) addRecoveredChild(parent, child string, parentGen runGen, done bool) {
 	s := e.shardFor(parent)
 	cs := s.children[parent]
 	if cs == nil {
-		cs = map[string]bool{}
+		cs = map[string]childRef{}
 		s.children[parent] = cs
 	}
-	cs[child] = done
+	cs[child] = childRef{parentGen: parentGen, done: done}
 }
 
 // Children returns the direct children of parent, in creation order.
