@@ -60,6 +60,11 @@ func (e *RequestUnverifiableError) Is(target error) bool { return target == ErrR
 // submission and the change it makes: the order of the two is set there.
 var testBeforeResume func(id string)
 
+// testBeforeAttach, if set by a test, runs between a submission's look for
+// a finished run of its id and its attach to its parent: what happens there
+// is found by its start.
+var testBeforeAttach func(id string)
+
 // errGenerationGone: the generation checked is no longer the run of the id.
 var errGenerationGone = errors.New("engine: the run checked is gone")
 
