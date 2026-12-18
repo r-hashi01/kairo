@@ -263,6 +263,7 @@ const (
 	mAttach
 	mDetach
 	mChildDone
+	mChildStarted // a child run started where an earlier run of its id was
 	mQueryChildren
 	mQueryGen     // a run's generation (ADR 0092)
 	mStored       // a result's large parts are stored (storeResult)
@@ -481,19 +482,29 @@ func (s *shard) handle(m *msg) {
 		m.attachReply <- attachReply{added: !existed, gen: r.gen}
 	case mDetach:
 		if cs := s.children[m.runID]; cs != nil {
-			delete(cs, m.child)
-			if len(cs) == 0 {
-				delete(s.children, m.runID)
+			if c, ok := cs[m.child]; ok && c.parentGen == m.gen {
+				delete(cs, m.child)
+				if len(cs) == 0 {
+					delete(s.children, m.runID)
+				}
 			}
 		}
 	case mChildDone:
 		if cs := s.children[m.runID]; cs != nil {
-			if c, ok := cs[m.child]; ok {
+			if c, ok := cs[m.child]; ok && c.parentGen == m.gen {
 				c.done = true
 				cs[m.child] = c
 			}
 		}
-		s.driveReady(m.runID)
+		if r := s.runs[m.runID]; r != nil && (childRef{parentGen: m.gen}).of(r.gen) {
+			s.driveReady(m.runID) // its own child: not one of an earlier run of its id
+		}
+	case mChildStarted:
+		if cs := s.children[m.runID]; cs != nil {
+			if c, ok := cs[m.child]; ok && (c.parentGen == m.gen || c.parentGen.legacy()) {
+				cs[m.child] = childRef{parentGen: m.gen}
+			}
+		}
 	case mLaneStart:
 		s.laneStart(m)
 	case mQueryStoring:
@@ -969,7 +980,7 @@ func (s *shard) startRun(sr *startReq) {
 		}
 		if sr.parent != "" && sr.parent != r.parent {
 			s.e.adm.Release(sr.tenant)
-			s.e.detach(sr.parent, sr.runID)
+			s.e.detach(sr.parent, sr.runID, sr.parentGen)
 			sr.reply <- startReply{err: ErrParentUnavailable}
 			return
 		}
@@ -1033,7 +1044,7 @@ func (s *shard) startRun(sr *startReq) {
 	}
 	r := &run{id: sr.runID, gen: sr.gen, parent: sr.parent, parentGen: sr.parentGen, workflow: sr.workflow, meta: sr.meta, creationOrder: sr.creationOrder, plan: sr.plan, tenant: sr.tenant, tier: sr.tier, keep: sr.keep, startTicket: sr.startTicket,
 		st: core.NewState(sr.runID), timers: map[uint32]timerwheel.Handle{}}
-	s.forgetMarker(r.id) // an expired marker of an earlier run with this id
+	s.forgetMarker(r.id, r) // an expired marker of an earlier run with this id
 	s.forgetTree(r.id)
 	s.runs[r.id] = r
 	if r.plan.Name == "kairo.workflow" {
@@ -1584,7 +1595,7 @@ func (s *shard) finish(r *run) {
 	// Its input digest, as info gave it: the same in what Get answers now
 	// and in its marker (ADR 0102, decision 2).
 	digest := digestOfInfo(ri)
-	s.e.childDone(r.parent, r.id)
+	s.e.childDone(r.parent, r.id, r.parentGen)
 	if r.tier < TierFile || s.doneLog == nil {
 		s.forgetTree(r.id)
 	}

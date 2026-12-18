@@ -521,12 +521,17 @@ func (s *shard) addMarker(r *run, status string, kept bool, gen uint64, digest r
 	s.expireMarkers()
 }
 
-// forgetMarker drops id from the index: a new run with this id started,
-// so Get and Wait must not report the old one. It leaves id's children: a
-// run recovered with this id keeps the children recovered for it, in
-// whatever order the shards recover them (issue 246); a new run of the id
-// forgets the earlier run's tree itself (startRun).
-func (s *shard) forgetMarker(id string) {
+// forgetMarker drops id from the index: r, a new run with this id, started
+// (or was recovered), so Get and Wait must not report the old one. It
+// leaves id's children: a run recovered with this id keeps the children
+// recovered for it, in whatever order the shards recover them (issue 246);
+// a new run of the id forgets the earlier run's tree itself (startRun).
+//
+// The old run's place among its parent's children goes, but not r's: in
+// another run of the parent's id it is the old one's (ADR 0103); in the
+// same run (or one the old run kept no generation of) it is r's now, not
+// finished.
+func (s *shard) forgetMarker(id string, r *run) {
 	d := s.doneLog
 	if d == nil {
 		return
@@ -541,7 +546,11 @@ func (s *shard) forgetMarker(id string) {
 		s.deleteKept([]keptRef{{id: id, gen: en.gen, lsn: en.lsn, run: en.run, known: en.known}})
 	}
 	if ok && en.parent != "" {
-		s.e.detach(en.parent, id)
+		if en.parent == r.parent && (en.parentGen == r.parentGen || en.parentGen.legacy()) {
+			s.e.childStarted(r.parent, id, r.parentGen)
+		} else {
+			s.e.detach(en.parent, id, en.parentGen)
+		}
 	}
 }
 
@@ -622,7 +631,7 @@ func (s *shard) expireMarkers() {
 				delete(d.idx.m, ref.id)
 				s.forgetTree(ref.id)
 				if en.parent != "" {
-					s.e.detach(en.parent, ref.id)
+					s.e.detach(en.parent, ref.id, en.parentGen)
 				}
 				if en.kept {
 					kept = append(kept, keptRef{id: ref.id, gen: en.gen, lsn: ref.lsn, run: en.run, known: en.known})
