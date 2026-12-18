@@ -18,7 +18,7 @@ import { ObservationKind, StepStatus } from './observe.ts';
 import { MetricName, type Metric } from './metrics.ts';
 import { PostgresStore, SQLiteStore } from './store.ts';
 import { ParentUnavailableError, StaleRunError } from './store.ts';
-import { CallError, CancelledError, Kairo, RetryableError, RunSettledError, Suspended, UnknownOutcomeError } from './workflow.ts';
+import { CallError, CancelledError, Kairo, ResultLostError, RetryableError, RunSettledError, Suspended, UnknownOutcomeError } from './workflow.ts';
 import { RequestMismatchError, RequestUnverifiableError } from './identity.ts';
 
 const repo = resolve(import.meta.dirname, '../../..');
@@ -917,6 +917,153 @@ describe('kairod parent generations', { skip: !hasGo }, () => {
 			proxy.server.close();
 		}
 	});
+});
+
+/**
+ * A proxy to kairod that gives back what kairod answered, through rewrite
+ * (its JSON, the request's method and path): what it returns is answered
+ * instead, undefined keeps kairod's. Its URL.
+ */
+async function rewriting(rewrite: (method: string, path: string, json: any) => any): Promise<{ url: string; server: Server }> {
+	return serveHTTP(async (req) => {
+		const res = await fetch(url + req.path, {
+			method: req.method,
+			headers: req.body.length ? { 'content-type': 'application/json' } : undefined,
+			body: req.body.length ? new Uint8Array(req.body) : undefined,
+		});
+		let body = Buffer.from(await res.arrayBuffer());
+		try {
+			const out = rewrite(req.method, req.path, JSON.parse(body.toString()));
+			if (out !== undefined) body = Buffer.from(JSON.stringify(out));
+		} catch {}
+		return { status: res.status, headers: { 'content-type': res.headers.get('content-type') ?? 'application/json' }, body };
+	}, []);
+}
+
+// ADR 0103, decision 2: on kairod, run returns the result of the run kairod
+// made or checked its request with, not another's. Another run of the id
+// read where the result is read (one made once that run finished and its id
+// was free again; here, an answer naming another generation) is the
+// result lost: ResultLostError. Neither is a later run driven for it.
+describe('kairod results of the run checked', { skip: !hasGo }, () => {
+	for (const [where, at] of [
+		['answered', (m: string, p: string) => m === 'POST' && p === '/v1/runs'],
+		['read for its drive', (m: string, p: string) => m === 'GET' && /\/v1\/runs\/[^/?]+\?input=true$/.test(p)],
+	] as const) {
+		test(`another run of the id ${where} is the result lost`, async () => {
+			const id = `ts-gen-${where.replaceAll(' ', '-')}`;
+			let armed = false;
+			const proxy = await rewriting((m, p, j) => (armed && at(m, p) && j?.generation ? ((armed = false), { ...j, generation: 'another-run' }) : undefined));
+			const k = new Kairo({ backend: new HttpBackend({ url: proxy.url, worker: sock, concurrency: 8 }), mode: 'suspend', wake: async () => {} });
+			try {
+				k.workflow(id, async (_ctx, x: string) => x);
+				await k.start();
+				assert.equal(await k.run(id, 'first', { id }), 'first');
+				armed = true;
+				await assert.rejects(k.run(id, 'first', { id }), (e) => e instanceof ResultLostError && e.lost === 'workflow' && e.runId === id);
+				assert.equal(armed, false, 'not read');
+			} finally {
+				await k.close();
+				proxy.server.close();
+			}
+		});
+	}
+
+	// submit, which gives no result, is refused so too: in suspend mode,
+	// what its drive comes to is not thrown.
+	test('another run of the id answered to submit is the result lost', async () => {
+		const id = 'ts-gen-submitted';
+		let armed = false;
+		const proxy = await rewriting((m, p, j) => (armed && m === 'POST' && p === '/v1/runs' && j?.generation ? ((armed = false), { ...j, generation: 'another-run' }) : undefined));
+		const k = new Kairo({ backend: new HttpBackend({ url: proxy.url, worker: sock, concurrency: 8 }), mode: 'suspend', wake: async () => {} });
+		try {
+			k.workflow(id, async (_ctx, x: string) => x);
+			await k.start();
+			assert.equal(await k.run(id, 'first', { id }), 'first');
+			armed = true;
+			await assert.rejects(k.submit(id, 'first', { id }), (e) => e instanceof ResultLostError && e.lost === 'workflow' && e.runId === id);
+		} finally {
+			await k.close();
+			proxy.server.close();
+		}
+	});
+
+	test('a later run of the id given to drive is not driven for it', async () => {
+		const id = 'ts-gen-claimed';
+		// Once the drive of the run checked claims it, kairod gives another run
+		// of the id, and says it is the run of the id now.
+		let armed = false;
+		let later = false;
+		const proxy = await rewriting((m, p, j) => {
+			if (armed && m === 'POST' && p === '/v1/workflow-drives/claim' && j?.claim?.run?.run_id === id) {
+				[armed, later] = [false, true];
+				return { ...j, claim: { ...j.claim, run: { ...j.claim.run, generation: 'a-later-run' } } };
+			}
+			if (later && m === 'GET' && p.startsWith(`/v1/runs/${id}`) && j?.run_id === id) return { ...j, generation: 'a-later-run' };
+			return undefined;
+		});
+		const went: string[] = [];
+		let drivenAgain!: () => void;
+		const again = new Promise<string>((r) => (drivenAgain = () => r('driven for another run of its id')));
+		const k = new Kairo({ backend: new HttpBackend({ url: proxy.url, worker: sock, concurrency: 8 }), mode: 'suspend', wake: async () => {} });
+		try {
+			k.workflow(id, async (ctx, x: string) => {
+				if (went.push(x) > 1) drivenAgain();
+				return `${x} ${await ctx.waitFor<string>('go')}`;
+			});
+			await k.start();
+			await assert.rejects(k.run(id, 'first', { id }), Suspended);
+			armed = true;
+			const outcome = await Promise.race([k.run(id, 'first', { id }).then((v) => `returned ${v}`, (e: unknown) => e), again]);
+			assert.ok(outcome instanceof ResultLostError && outcome.lost === 'workflow' && outcome.runId === id, `${outcome}`);
+			assert.equal(later, true, 'not claimed');
+			assert.deepEqual(went, ['first'], 'driven for another run of its id');
+		} finally {
+			later = false;
+			await k.close();
+			proxy.server.close();
+		}
+	});
+
+	for (const mode of ['suspend', 'wait'] as const) {
+		test(`another run of a call's id is the call's result lost (${mode})`, async () => {
+			const id = `ts-gen-call-${mode}`;
+			let armed = false;
+			const proxy = await rewriting((m, p, j) =>
+				armed && m === 'GET' && p.startsWith(`/v1/runs/${encodeURIComponent(id)}%2F`) && /\/(quiescent|wait)\?/.test(p) && j?.generation
+					? ((armed = false), { ...j, generation: 'another-run' })
+					: undefined,
+			);
+			const lost: unknown[] = [];
+			const saw: string[] = [];
+			const k = new Kairo({
+				backend: new HttpBackend({ url: proxy.url, worker: sock, concurrency: 8 }),
+				...(mode === 'suspend' ? { mode, wake: async () => {} } : {}),
+			});
+			try {
+				k.defineAction(`${id}-act`, { effect: 'unprotected', handler: async (x: string) => `did ${x}` });
+				k.workflow(id, async (ctx) => {
+					armed = true;
+					try {
+						saw.push(await ctx.call<string>(`${id}-act`, 'x'));
+					} catch (e) {
+						lost.push(e);
+						throw e;
+					}
+					return saw[0];
+				});
+				await k.start();
+				await assert.rejects(k.run(id, null, { id }));
+				assert.deepEqual(saw, [], 'went on with another run\'s result');
+				assert.equal(lost.length, 1);
+				const e = lost[0];
+				assert.ok(e instanceof ResultLostError && e.lost === 'call' && e.workflowId === id && e.runId.startsWith(`${id}/`), `the call gave ${e}`);
+			} finally {
+				await k.close();
+				proxy.server.close();
+			}
+		});
+	}
 });
 
 describe('kairod suspend', { skip: !hasGo }, () => {

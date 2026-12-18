@@ -1735,10 +1735,10 @@ export class Kairo {
 				throw e;
 			}
 			if (generated && started.existing) continue;
-			// The embedded runtime's, of the run made or found (ADR 0097). kairod
-			// tells runs apart itself (ADR 0092): the generation it answers with
-			// is not given back to it.
-			const gen = rt ? (started.generation ?? '') : '';
+			// Of the run made or found: the embedded runtime's (ADR 0097), or
+			// kairod's (ADR 0103). Its result is that run's, not a later run's of
+			// the id.
+			const gen = started.generation ?? '';
 			if (!started.existing) return { id: runId, token, parent: requestedParent, gen, value };
 			let info: RunInfo;
 			try {
@@ -1747,6 +1747,7 @@ export class Kairo {
 			} catch (e) {
 				throw this.lostRun(runId, e);
 			}
+			if (!rt) this.ofKairodGen(runId, info, gen);
 			// Joining a run is to drive it: one unfinished of a call-id rule
 			// version unknown here is refused at once, in either mode, and
 			// nothing of it is written (ADR 0101). Finished, its result is
@@ -1772,6 +1773,16 @@ export class Kairo {
 	}
 
 	/**
+	 * On kairod: throws ResultLostError unless info is of the run of id of
+	 * generation gen ("": any), the run kairod made or checked the request
+	 * with (ADR 0103, decision 2): another run of the id, made once that one
+	 * finished and its id was free again, is not it.
+	 */
+	private ofKairodGen(id: string, info: RunInfo, gen: string): void {
+		if (gen && (info.generation ?? '') !== gen) throw lostWorkflow(id, 'the run the request was made or checked with finished, and another run of its id was made since');
+	}
+
+	/**
 	 * The generation of the run of id now, embedded (ADR 0097; "" on
 	 * kairod): info's, if read, or given one first if it was made before
 	 * generations.
@@ -1790,7 +1801,9 @@ export class Kairo {
 	 *
 	 * Embedded, gen is the generation of the run of id to drive ("": the run
 	 * of id now). What the drive changes, it changes of that run only (ADR
-	 * 0097); runAs checks it is the run of id now.
+	 * 0097); runAs checks it is the run of id now. On kairod, gen is the
+	 * generation kairod gave ("": any): neither the result nor the drive of a
+	 * later run of the id is this one's (ADR 0103).
 	 */
 	private async drive(id: string, gen: string, name: string, input: unknown, parent: string | undefined, token: number): Promise<unknown> {
 		const rt = this.rt;
@@ -1798,10 +1811,19 @@ export class Kairo {
 		if (rt && !gen) gen = await rt.currentGeneration(id);
 		if (remote) {
 			const info = await this.backend.get(id, { input: true });
+			this.ofKairodGen(id, info, gen);
 			if (finished(info)) return done(id, info);
 		}
 		let claim = remote ? await remote.claimWorkflow(this.supportedWorkflows(), id, this.suspend ? 0 : 60_000) : undefined;
 		if (remote && !claim) throw new DrivenElsewhere(`workflow ${id} is driven by another process`);
+		if (remote && claim && gen && (claim.run.generation ?? '') !== gen) {
+			// Not the run kairod made or checked the request with: handed back.
+			// That run gone, its result is lost; there still, the claim is the
+			// stale one.
+			await remote.releaseWorkflow(claim, true);
+			this.ofKairodGen(id, await this.backend.get(id), gen);
+			throw new StaleRunError(`kairo: the work is for an earlier run of the same id: workflow ${id}`);
+		}
 		if (rt && token === 0) {
 			const info = await rt.getGen(id, gen); // the run driven, not one of the id after it
 			if (finished(info)) return done(id, info);
@@ -2551,13 +2573,13 @@ export class Kairo {
 			}
 			// The outcome of the call made or checked, not of another run of its
 			// id (ADR 0097, 0099).
-			return await this.callOutcome(plan, runId, ctx, rt ? (made.generation ?? '') : '');
+			return await this.callOutcome(plan, runId, ctx, made.generation ?? '');
 		} finally {
 			if (reach?.on) rt!.reach(runId, reach.gen, false);
 		}
 	}
 
-	/** The outcome of call runId of ctx: embedded, of its run of generation gen ("": whichever run has the id). */
+	/** The outcome of call runId of ctx: of its run of generation gen ("": whichever run has the id), the embedded runtime's or kairod's (ADR 0103). */
 	private async callOutcome(plan: string, runId: string, ctx: Context, gen: string): Promise<unknown> {
 		const rt = this.rt;
 		let r: RunInfo;
@@ -2574,6 +2596,7 @@ export class Kairo {
 				}
 			}
 			// Waiting, or stopped for review until it is resolved (ADR 0058).
+			if (!rt) await this.ofKairodCall(runId, ctx, r, gen);
 			if (!finished(r)) throw new Suspended(`call ${runId} waits`);
 		} else {
 			try {
@@ -2593,8 +2616,15 @@ export class Kairo {
 				}
 				throw await this.lostCallRun(runId, ctx, e);
 			}
+			if (!rt) await this.ofKairodCall(runId, ctx, r, gen);
 		}
 		return callResult(runId, plan, r);
+	}
+
+	/** On kairod: the call's result lost unless r is of its run of generation gen ("": any), the one kairod made or checked (ADR 0103). */
+	private async ofKairodCall(runId: string, ctx: Context, r: RunInfo, gen: string): Promise<void> {
+		if (gen && (r.generation ?? '') !== gen)
+			throw await this.lostCallRun(runId, ctx, new StaleRunError(`kairo: the work is for an earlier run of the same id: call ${runId}`));
 	}
 
 	/**
@@ -2604,7 +2634,14 @@ export class Kairo {
 	 * result, and not the workflow's failure; the call is not made again.
 	 */
 	private async lostCallRun(runId: string, ctx: Context, e: unknown): Promise<unknown> {
-		if (!this.rt || !(e instanceof StaleRunError)) return e;
+		if (!(e instanceof StaleRunError)) return e;
+		if (!this.rt) {
+			// On kairod (ADR 0103): unless the workflow's own run is gone too.
+			if (!ctx.kairodGen) return e;
+			const w = await this.backend.get(ctx.id).catch(() => undefined);
+			if (!w || (w.generation ?? '') !== ctx.kairodGen) return e;
+			return lostCall(runId, ctx.id, 'the run of it made or checked finished, and another run of its id was made since', e);
+		}
 		const w = await this.rt.row(ctx.id).catch(() => undefined);
 		if (!w || (w.generation ?? '') !== ctx.gen) return e; // the workflow's drive is the stale one
 		return lostCall(runId, ctx.id, 'the run of it made or checked was removed, and another run of its id may be there now', e);

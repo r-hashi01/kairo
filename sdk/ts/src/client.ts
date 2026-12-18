@@ -175,9 +175,10 @@ export class Client {
 	/**
 	 * Starts a run of plan and answers once its start is durable. With a run
 	 * id already running or recently finished, nothing new starts
-	 * (`existing`).
+	 * (`existing`). generation: of the run made, or found and checked (ADR
+	 * 0103).
 	 */
-	async run(plan: string, input: unknown, opts: RunOptions = {}): Promise<{ run_id: string; existing: boolean }> {
+	async run(plan: string, input: unknown, opts: RunOptions = {}): Promise<{ run_id: string; existing: boolean; generation?: string }> {
 		const body: Record<string, unknown> = { plan, input, tenant: opts.tenant ?? 'default' };
 		if (opts.runId) body.run_id = opts.runId;
 		if (opts.tier) body.tier = opts.tier;

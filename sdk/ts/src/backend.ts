@@ -17,7 +17,7 @@ export interface Backend {
 	/** Starts a run, or finds it: the run id is an idempotency key. Runs are durable. */
 	/** parent: the unfinished workflow that owns this run (ADR 0054, 0067). */
 	/** workflow and meta identify root code workflows; drive and then are embedded-only; parentGen is the runtime's generation of the parent run (ADR 0097, 0103). */
-	/** generation: the embedded runtime's, of the run made or found (ADR 0097; "" for one made before generations). */
+	/** generation: of the run made or found: the embedded runtime's (ADR 0097; "" for one made before generations), or kairod's (ADR 0103). */
 	run(plan: string, input: unknown, opts: RunStart): Promise<{ run_id: string; existing: boolean; generation?: string }>;
 	/** Keeps a workflow's calls while it runs, however long (the embedded runtime, ADR 0054). */
 	readonly keepsCalls?: boolean;
