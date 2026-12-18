@@ -36,7 +36,12 @@ import (
 // none (ADR 0102, decision 3). Every such run's marker is written as
 // version 8, and only theirs: binaries that would answer it without its
 // digest reject it, and the markers of graph runs keep their version.
-const markerVersion = 8
+const markerVersion = 9
+
+// markerVersionDigest is the version that first records the input digest
+// of a run of an SDK's plan (ADR 0102); version 9 also records the
+// generation of its parent run (ADR 0103).
+const markerVersionDigest = 8
 
 const markerVersionAbandoned = 7
 
@@ -65,8 +70,16 @@ type marker struct {
 	// restored (ADR 0094). Its status is failed.
 	abandoned bool
 	// digest is the input digest of a run of an SDK's plan (ADR 0102),
-	// derived from its input when it finished: the marker is version 8.
+	// derived from its input when it finished: the marker is version 8 or
+	// later.
 	digest runDigest
+	// parentGen: the generation of the parent run it was attached to (ADR
+	// 0103), of a run of an SDK's plan (version 9); zero: none recorded.
+	parentGen runGen
+	// graph: a graph run with a parent, recorded as one (version 9, ADR
+	// 0104), so that it is not taken for an SDK run's marker before the
+	// digest. A graph run without a parent keeps the earlier versions.
+	graph bool
 }
 
 // runDigest is what a finished run keeps of its input digest (ADR 0102,
@@ -164,8 +177,8 @@ var errBadMarker = errors.New("engine: malformed done-log record")
 
 func encodeMarker(b []byte, m marker) []byte {
 	switch {
-	case m.digest.form != 0:
-		return encodeMarkerVersion(b, m, markerVersion)
+	case m.digest.form != 0 || m.graph:
+		return encodeMarkerVersion(b, m, markerVersion) // an SDK plan's run, or a graph run with a parent (ADR 0102-0104)
 	case m.abandoned:
 		return encodeMarkerVersion(b, m, markerVersionAbandoned)
 	}
@@ -213,12 +226,18 @@ func encodeMarkerVersion(b []byte, m marker, version byte) []byte {
 		b = append(b, flags)
 	}
 	if version >= 8 {
-		if !m.digest.ok {
+		switch {
+		case m.graph && version >= 9:
+			b = append(b, 2) // a graph run, keeping no digest (ADR 0104)
+		case !m.digest.ok:
 			b = append(b, 0)
-		} else {
+		default:
 			b = append(b, 1)
 			b = append(b, m.digest.sum[:]...)
 		}
+	}
+	if version >= 9 {
+		b = appendGen(b, m.parentGen)
 	}
 	return b
 }
@@ -313,12 +332,34 @@ func decodeMarker(rec []byte) (marker, error) {
 	if version >= 8 && ok1 && ok2 {
 		m.digest.form = inputDigestForm
 		switch {
+		case version >= 9 && len(rec) > 0 && rec[0] == 2:
+			// A graph run with a parent (ADR 0104): no digest, and not an
+			// SDK run's.
+			if m.parent == "" {
+				return m, errBadMarker
+			}
+			m.digest.form, m.graph = 0, true
+			rec = rec[1:]
 		case len(rec) > 0 && rec[0] == 0:
 			rec = rec[1:]
 		case len(rec) > len(m.digest.sum) && rec[0] == 1:
 			m.digest.ok = true
 			copy(m.digest.sum[:], rec[1:])
 			rec = rec[1+len(m.digest.sum):]
+		default:
+			return m, errBadMarker
+		}
+	}
+	if version >= 9 && ok1 && ok2 {
+		switch {
+		case len(rec) > 0 && rec[0] == 0:
+			rec = rec[1:]
+		case len(rec) > len(m.parentGen) && rec[0] == 1:
+			copy(m.parentGen[:], rec[1:])
+			rec = rec[1+len(m.parentGen):]
+			if m.parentGen.legacy() || m.parent == "" {
+				return m, errBadMarker
+			}
 		default:
 			return m, errBadMarker
 		}
@@ -347,6 +388,9 @@ type doneEntry struct {
 	// digest: see marker; nil when it records none (a graph run's, or a
 	// marker before version 8), so that those pay no more than a pointer.
 	digest *runDigest
+	// parentGen, graph: see marker.
+	parentGen runGen
+	graph     bool
 }
 
 // doneIndex is written by the shard loop and read by Submit, Get and Wait.
@@ -440,7 +484,7 @@ func (e *Engine) marker(id string) (doneEntry, bool) {
 func doneFromMarker(m marker, lsn uint64) doneEntry {
 	return doneEntry{at: m.at, lsn: lsn, status: m.status, parent: m.parent, workflow: m.workflow, meta: m.meta,
 		creationOrder: m.creationOrder, created: m.created, updated: m.updated, kept: m.kept, gen: m.gen, run: m.run, known: m.known,
-		abandoned: m.abandoned, digest: m.digest.entry()}
+		abandoned: m.abandoned, digest: m.digest.entry(), parentGen: m.parentGen, graph: m.graph}
 }
 
 // answering is the generation of the run en answers for: zero when it is
@@ -459,6 +503,12 @@ func (s *shard) addMarker(r *run, status string, kept bool, gen uint64, digest r
 	d := s.doneLog
 	m := marker{runID: r.id, parent: r.parent, workflow: r.workflow, meta: r.meta, creationOrder: r.creationOrder, created: r.created, updated: r.updated,
 		at: s.now, status: status, kept: kept, gen: gen, run: r.gen, known: true, digest: digest}
+	if digest.form == 0 && r.parent != "" {
+		m.graph = true // a graph run with a parent (ADR 0104)
+	}
+	if digest.form != 0 || m.graph {
+		m.parentGen = r.parentGen // the parent run it was attached to (ADR 0103)
+	}
 	d.buf = wal.Frame(d.buf, encodeMarker(nil, m))
 	d.lsn++
 	d.idx.mu.Lock()
@@ -471,9 +521,17 @@ func (s *shard) addMarker(r *run, status string, kept bool, gen uint64, digest r
 	s.expireMarkers()
 }
 
-// forgetMarker drops id from the index: a new run with this id started,
-// so Get and Wait must not report the old one.
-func (s *shard) forgetMarker(id string) {
+// forgetMarker drops id from the index: r, a new run with this id, started
+// (or was recovered), so Get and Wait must not report the old one. It
+// leaves id's children: a run recovered with this id keeps the children
+// recovered for it, in whatever order the shards recover them (issue 246);
+// a new run of the id forgets the earlier run's tree itself (startRun).
+//
+// The old run's place among its parent's children goes, but not r's: in
+// another run of the parent's id it is the old one's (ADR 0103); in the
+// same run (or one the old run kept no generation of) it is r's now, taken
+// by its attach (or recovered for it).
+func (s *shard) forgetMarker(id string, r *run) {
 	d := s.doneLog
 	if d == nil {
 		return
@@ -488,9 +546,10 @@ func (s *shard) forgetMarker(id string) {
 		s.deleteKept([]keptRef{{id: id, gen: en.gen, lsn: en.lsn, run: en.run, known: en.known}})
 	}
 	if ok && en.parent != "" {
-		s.e.detach(en.parent, id)
+		if en.parent != r.parent || !(childRef{parentGen: en.parentGen}).of(r.parentGen) {
+			s.e.detach(en.parent, id, en.parentGen)
+		}
 	}
-	s.forgetTree(id)
 }
 
 // deleteKept deletes kept outputs off the loop. Their markers are kept in
@@ -570,7 +629,7 @@ func (s *shard) expireMarkers() {
 				delete(d.idx.m, ref.id)
 				s.forgetTree(ref.id)
 				if en.parent != "" {
-					s.e.detach(en.parent, ref.id)
+					s.e.detach(en.parent, ref.id, en.parentGen)
 				}
 				if en.kept {
 					kept = append(kept, keptRef{id: ref.id, gen: en.gen, lsn: ref.lsn, run: en.run, known: en.known})
@@ -644,7 +703,7 @@ func (s *shard) recoverMarkers() error {
 		}
 		d.idx.m[m.runID] = doneFromMarker(m, lsn)
 		if m.parent != "" {
-			s.e.addRecoveredChild(m.parent, m.runID, true)
+			s.e.addRecoveredChild(m.parent, m.runID, m.parentGen, true)
 		}
 		d.order = append(d.order, doneRef{id: m.runID, at: m.at, lsn: lsn})
 		return nil

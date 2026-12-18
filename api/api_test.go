@@ -301,3 +301,55 @@ func TestSubmissionGenerationAndFinishedInputDigest(t *testing.T) {
 		t.Fatalf("submitted once finished: %v", again)
 	}
 }
+
+// ADR 0103: a resubmission refused by the check of its request is 422,
+// with a code the SDKs map and what differs; one naming a parent's
+// generation is taken; kairod says it checks.
+func TestResubmissionCheckOverHTTP(t *testing.T) {
+	e, err := engine.New(engine.Config{Shards: 2, NoSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	for _, js := range []string{
+		`{"name":"kairo.workflow","root":{"kind":"wait","id":"done","signal":"done"}}`,
+		`{"name":"kairo.call/act","root":{"kind":"wait","id":"hold","signal":"go"}}`,
+	} {
+		var def ir.Definition
+		if err := json.Unmarshal([]byte(js), &def); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.RegisterPlan(&def); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	h := (&API{E: e}).Handler()
+	call := func(method, path, body string) (int, map[string]any) {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+		var out map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out
+	}
+	code, out := call(http.MethodPost, "/v1/runs", `{"plan":"kairo.workflow","tenant":"t","run_id":"p","input":{"workflow":"p","input":null}}`)
+	if code != http.StatusCreated {
+		t.Fatalf("parent: %d %v", code, out)
+	}
+	gen, _ := out["generation"].(string)
+	if code, out := call(http.MethodPost, "/v1/runs", `{"plan":"kairo.call/act","tenant":"t","run_id":"c","parent":"p","parent_gen":"`+gen+`","input":{"in":1}}`); code != http.StatusCreated {
+		t.Fatalf("child: %d %v", code, out)
+	}
+	code, out = call(http.MethodPost, "/v1/runs", `{"plan":"kairo.call/act","tenant":"t","run_id":"c","parent":"p","parent_gen":"`+gen+`","input":{"in":2}}`)
+	if differs, _ := out["differs"].([]any); code != http.StatusUnprocessableEntity || out["code"] != "request_mismatch" || out["run_id"] != "c" || len(differs) != 1 || differs[0] != "input" {
+		t.Fatalf("another input: %d %v", code, out)
+	}
+	if code, out := call(http.MethodPost, "/v1/runs", `{"plan":"kairo.call/act","tenant":"t","run_id":"c","parent":"p","parent_gen":"00","input":{"in":1}}`); code != http.StatusBadRequest {
+		t.Fatalf("a malformed parent generation: %d %v", code, out)
+	}
+	if code, out := call(http.MethodGet, "/v1/features", ""); code != http.StatusOK || out["resubmission_check"] != float64(1) {
+		t.Fatalf("features: %d %v", code, out)
+	}
+}

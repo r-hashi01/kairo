@@ -356,7 +356,7 @@ func (s *shard) recover(rc *recovery) error {
 		}
 		if st.Status.Done() {
 			if x.meta.Parent != "" {
-				s.e.addRecoveredChild(x.meta.Parent, id, true)
+				s.e.addRecoveredChild(x.meta.Parent, id, x.meta.ParentGen, true)
 			}
 			if x.tier < TierFile {
 				if err := s.e.deleteBlobs(id, x.meta.Gen); err != nil {
@@ -376,6 +376,12 @@ func (s *shard) recover(rc *recovery) error {
 						m := marker{runID: id, parent: x.meta.Parent, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder,
 							created: startAt, updated: lastAt, at: at, status: st.Status.String(), run: x.meta.Gen, known: true,
 							digest: digestOfRun(p.Name, st.Input)} // as when it finished (ADR 0102)
+						if m.digest.form == 0 && x.meta.Parent != "" {
+							m.graph = true // ADR 0104
+						}
+						if m.digest.form != 0 || m.graph {
+							m.parentGen = x.meta.ParentGen
+						}
 						write := true
 						if x.meta.Keep {
 							// Its output before its marker, as when it
@@ -433,11 +439,11 @@ func (s *shard) recover(rc *recovery) error {
 			start()
 			return nil
 		}
-		r := &run{id: id, gen: x.meta.Gen, parent: x.meta.Parent, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder, created: startAt, updated: lastAt,
+		r := &run{id: id, gen: x.meta.Gen, parent: x.meta.Parent, parentGen: x.meta.ParentGen, workflow: x.meta.Workflow, meta: x.meta.Meta, creationOrder: x.meta.CreationOrder, created: startAt, updated: lastAt,
 			plan: p, tenant: x.meta.Tenant, tier: x.tier, keep: x.meta.Keep, st: st, timers: map[uint32]timerwheel.Handle{},
 			lastLSN: last, startLSN: x.startLSN, status: st.Status, started: true, feedLSN: feedLast}
 		if r.parent != "" {
-			s.e.addRecoveredChild(r.parent, r.id, false)
+			s.e.addRecoveredChild(r.parent, r.id, r.parentGen, false)
 			r.unreached = true
 		}
 		if x.ownLog {
@@ -454,7 +460,7 @@ func (s *shard) recover(rc *recovery) error {
 				}
 			}
 		}
-		s.forgetMarker(id) // reused after an earlier run's marker
+		s.forgetMarker(id, r) // reused after an earlier run's marker
 		s.runs[id] = r
 		if r.plan.Name == "kairo.workflow" {
 			d := &driveState{}

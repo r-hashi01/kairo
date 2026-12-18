@@ -66,9 +66,10 @@ type shard struct {
 	// inputWaits: GetInput's replies for evicted runs being loaded for
 	// them (made on first use: no cost to runs nobody asks about).
 	inputWaits map[*run][]chan queryReply
-	// children is owned by the parent shard. The bool says the child is
-	// finished; closed rejects new children once terminal settlement starts.
-	children map[string]map[string]bool
+	// children is owned by the parent shard: the children of a parent's
+	// id, each of the parent run it was attached to; closed rejects new
+	// children once terminal settlement starts.
+	children map[string]map[string]childRef
 	closed   map[string]bool
 	// drives exists only for code workflows (ADR 0069).
 	drives map[string]*driveState
@@ -128,6 +129,7 @@ type run struct {
 	id            string
 	gen           runGen // ADR 0092; zero for a legacy run
 	parent        string
+	parentGen     runGen // of the parent run it was attached to (ADR 0103); zero: none recorded
 	workflow      string
 	meta          json.RawMessage
 	creationOrder int64
@@ -203,6 +205,8 @@ type startReq struct {
 	gen           runGen // drawn by Submit: a new run's generation (ADR 0092)
 	generated     bool
 	parent        string
+	parentGen     runGen // of the parent run it is attached to (attach)
+	parentGenSent bool   // the submission named that generation (ADR 0103)
 	workflow      string
 	meta          json.RawMessage
 	creationOrder int64
@@ -225,6 +229,8 @@ type startReq struct {
 type startReply struct {
 	gen       runGen // the run answering: a new one's, or the existing one's
 	existing  bool
+	check     bool       // existing, an SDK plan's run: Submit checks the request before it changes it (ADR 0103)
+	marker    *doneEntry // existing, found by its marker: Submit answers it as a finished run by it (ADR 0103)
 	collision bool
 	err       error
 	proceed   bool // mLaneStart: not the stopped lane's to answer; start as usual
@@ -232,6 +238,7 @@ type startReply struct {
 
 type attachReply struct {
 	added bool
+	gen   runGen // the parent run's
 	err   error
 }
 
@@ -252,9 +259,11 @@ const (
 	mKeptDeleted
 	mStop
 	mQueryInput // GetInput (ADR 0060)
+	mResume     // a matched resubmission wakes or reaches its run (ADR 0103)
 	mAttach
 	mDetach
 	mChildDone
+	mChildPlaceDone // a place an attach took is a finished child's: marked so, the parent not woken
 	mQueryChildren
 	mQueryGen     // a run's generation (ADR 0092)
 	mStored       // a result's large parts are stored (storeResult)
@@ -299,6 +308,7 @@ type msg struct {
 	reply         chan queryReply
 	child         string
 	attachReply   chan attachReply
+	reach, drive  bool // mResume (ADR 0103)
 	childrenReply chan []string
 	genReply      chan runGen
 	intReply      chan int
@@ -334,7 +344,7 @@ func newShard(e *Engine, id int, sinks [tierCount]wal.Sink, done wal.Sink) *shar
 		inbox:    mpsc.New[msg](),
 		runs:     map[string]*run{},
 		pins:     map[string]*run{},
-		children: map[string]map[string]bool{},
+		children: map[string]map[string]childRef{},
 		closed:   map[string]bool{},
 		drives:   map[string]*driveState{},
 		wheel:    timerwheel.New[timerRef](e.cfg.Now().UnixMilli()),
@@ -453,30 +463,56 @@ func (s *shard) handle(m *msg) {
 			m.attachReply <- attachReply{err: errLaneRefused}
 			return
 		}
+		if !m.gen.legacy() && m.gen != r.gen {
+			// Named for another run of the parent's id: a drive of an
+			// earlier run does not make or reach a child of this one (ADR
+			// 0103, decision 3).
+			m.attachReply <- attachReply{err: ErrParentUnavailable}
+			return
+		}
 		cs := s.children[m.runID]
 		if cs == nil {
-			cs = map[string]bool{}
+			cs = map[string]childRef{}
 			s.children[m.runID] = cs
 		}
-		_, existed := cs[m.child]
-		if !existed {
-			cs[m.child] = false
+		c, existed := cs[m.child]
+		if existed && c.done {
+			// The place an earlier run of the child's id left, finished (of
+			// this run of the parent's id, or another): this submission's
+			// now. One not finished is of the run of the id there, which
+			// answers for it.
+			existed = false
 		}
-		m.attachReply <- attachReply{added: !existed}
+		if !existed {
+			cs[m.child] = childRef{parentGen: r.gen}
+		}
+		m.attachReply <- attachReply{added: !existed, gen: r.gen}
 	case mDetach:
 		if cs := s.children[m.runID]; cs != nil {
-			delete(cs, m.child)
-			if len(cs) == 0 {
-				delete(s.children, m.runID)
+			if c, ok := cs[m.child]; ok && c.parentGen == m.gen {
+				delete(cs, m.child)
+				if len(cs) == 0 {
+					delete(s.children, m.runID)
+				}
 			}
 		}
 	case mChildDone:
 		if cs := s.children[m.runID]; cs != nil {
-			if _, ok := cs[m.child]; ok {
-				cs[m.child] = true
+			if c, ok := cs[m.child]; ok {
+				c.done = true
+				cs[m.child] = c
 			}
 		}
-		s.driveReady(m.runID)
+		if r := s.runs[m.runID]; r != nil && (childRef{parentGen: m.gen}).of(r.gen) {
+			s.driveReady(m.runID) // its own child: not one of an earlier run of its id
+		}
+	case mChildPlaceDone:
+		if cs := s.children[m.runID]; cs != nil {
+			if c, ok := cs[m.child]; ok {
+				c.done = true
+				cs[m.child] = c
+			}
+		}
 	case mLaneStart:
 		s.laneStart(m)
 	case mQueryStoring:
@@ -493,8 +529,11 @@ func (s *shard) handle(m *msg) {
 		m.genReply <- g
 	case mQueryChildren:
 		var ids []string
-		for id := range s.children[m.runID] {
-			ids = append(ids, id)
+		g, known := s.treeGen(m.runID)
+		for id, c := range s.children[m.runID] {
+			if !known || c.of(g) {
+				ids = append(ids, id)
+			}
 		}
 		sort.Strings(ids)
 		m.childrenReply <- ids
@@ -508,8 +547,8 @@ func (s *shard) handle(m *msg) {
 			m.errReply <- errLaneRefused
 			return
 		}
-		for _, done := range s.children[m.runID] {
-			if !done {
+		for _, c := range s.children[m.runID] {
+			if !c.done && c.of(r.gen) {
 				m.errReply <- ErrChildrenUnsettled
 				return
 			}
@@ -794,6 +833,8 @@ func (s *shard) handle(m *msg) {
 			return
 		}
 		m.reply <- queryReply{info: s.info(r), found: true}
+	case mResume:
+		s.resume(m)
 	case mQueryInput:
 		r := s.runs[m.runID]
 		if r == nil {
@@ -834,7 +875,7 @@ func (s *shard) answerInputs(r *run) {
 
 func (s *shard) info(r *run) RunInfo {
 	ri := RunInfo{RunID: r.id, Parent: r.parent, Workflow: r.workflow, Meta: r.meta, Plan: r.plan.Name, Tenant: r.tenant, Tier: r.tier,
-		Status: r.status.String(), Evicted: r.st == nil, Reviews: r.reviews, Waits: r.waits, creationOrder: r.creationOrder, gen: r.gen, Generation: r.genString()}
+		Status: r.status.String(), Evicted: r.st == nil, Reviews: r.reviews, Waits: r.waits, creationOrder: r.creationOrder, gen: r.gen, unreached: r.unreached, parentGen: r.parentGen, Generation: r.genString()}
 	ri.CreatedAt, ri.UpdatedAt = r.created, r.updated
 	if st := r.st; st != nil {
 		ri.Output, ri.Error, ri.Exceptions = st.Output, st.Error, int(st.Exceptions)
@@ -947,7 +988,7 @@ func (s *shard) startRun(sr *startReq) {
 		}
 		if sr.parent != "" && sr.parent != r.parent {
 			s.e.adm.Release(sr.tenant)
-			s.e.detach(sr.parent, sr.runID)
+			s.e.detach(sr.parent, sr.runID, sr.parentGen)
 			sr.reply <- startReply{err: ErrParentUnavailable}
 			return
 		}
@@ -959,15 +1000,24 @@ func (s *shard) startRun(sr *startReq) {
 			sr.reply <- startReply{err: errLaneUnknown}
 			return
 		}
-		if r.unreached {
-			r.unreached = false
-			s.event(r, core.Event{Kind: core.EvRecover})
-		}
-		if sr.drive {
-			s.driveReady(r.id)
+		if sdkPlan(r.plan) || sdkPlan(sr.plan) {
+			// Checked by Submit before it changes the run (ADR 0103): of
+			// the parent run it was attached to, if recorded.
+			if sr.parentGenSent && parentGenRefused(r, sr.parentGen) {
+				sr.reply <- startReply{err: ErrParentUnavailable}
+				return
+			}
+		} else {
+			if r.unreached {
+				r.unreached = false
+				s.event(r, core.Event{Kind: core.EvRecover})
+			}
+			if sr.drive {
+				s.driveReady(r.id)
+			}
 		}
 		if r.started {
-			sr.reply <- startReply{existing: true, gen: r.gen}
+			sr.reply <- startReply{existing: true, gen: r.gen, check: sdkPlan(r.plan)}
 		} else {
 			r.startWait = append(r.startWait, sr.reply)
 		}
@@ -978,7 +1028,7 @@ func (s *shard) startRun(sr *startReq) {
 			s.e.starts.Drop(sr.startTicket)
 			// Finished within IdempotencyTTL (ADR 0027).
 			s.e.adm.Release(sr.tenant)
-			sr.reply <- startReply{existing: !sr.generated, collision: sr.generated, gen: en.answering()}
+			sr.reply <- startReply{existing: !sr.generated, collision: sr.generated, gen: en.answering(), marker: &en}
 			return
 		}
 	}
@@ -1000,9 +1050,9 @@ func (s *shard) startRun(sr *startReq) {
 		old.starts = append(old.starts, sr)
 		return
 	}
-	r := &run{id: sr.runID, gen: sr.gen, parent: sr.parent, workflow: sr.workflow, meta: sr.meta, creationOrder: sr.creationOrder, plan: sr.plan, tenant: sr.tenant, tier: sr.tier, keep: sr.keep, startTicket: sr.startTicket,
+	r := &run{id: sr.runID, gen: sr.gen, parent: sr.parent, parentGen: sr.parentGen, workflow: sr.workflow, meta: sr.meta, creationOrder: sr.creationOrder, plan: sr.plan, tenant: sr.tenant, tier: sr.tier, keep: sr.keep, startTicket: sr.startTicket,
 		st: core.NewState(sr.runID), timers: map[uint32]timerwheel.Handle{}}
-	s.forgetMarker(r.id) // an expired marker of an earlier run with this id
+	s.forgetMarker(r.id, r) // an expired marker of an earlier run with this id
 	s.forgetTree(r.id)
 	s.runs[r.id] = r
 	if r.plan.Name == "kairo.workflow" {
@@ -1047,7 +1097,7 @@ func (s *shard) startRun(sr *startReq) {
 }
 
 func (s *shard) meta(r *run) *startMeta {
-	return &startMeta{RunID: r.id, Gen: r.gen, Parent: r.parent, Plan: r.plan.Name, PlanHash: r.plan.Hash, Tenant: r.tenant, Workflow: r.workflow,
+	return &startMeta{RunID: r.id, Gen: r.gen, Parent: r.parent, ParentGen: r.parentGen, Plan: r.plan.Name, PlanHash: r.plan.Hash, Tenant: r.tenant, Workflow: r.workflow,
 		Meta: r.meta, CreationOrder: r.creationOrder, Created: r.created, Updated: r.updated, Tier: r.tier, Keep: r.keep}
 }
 
@@ -1373,7 +1423,7 @@ func (s *shard) release(h held) {
 		r := h.run
 		r.started = true
 		for i, w := range r.startWait {
-			w <- startReply{existing: i > 0, gen: r.gen} // the first waiter submitted it
+			w <- startReply{existing: i > 0, gen: r.gen, check: i > 0 && sdkPlan(r.plan)} // the first waiter submitted it
 		}
 		r.startWait = nil
 	case hCallback:
@@ -1553,7 +1603,7 @@ func (s *shard) finish(r *run) {
 	// Its input digest, as info gave it: the same in what Get answers now
 	// and in its marker (ADR 0102, decision 2).
 	digest := digestOfInfo(ri)
-	s.e.childDone(r.parent, r.id)
+	s.e.childDone(r.parent, r.id, r.parentGen)
 	if r.tier < TierFile || s.doneLog == nil {
 		s.forgetTree(r.id)
 	}

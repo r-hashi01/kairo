@@ -732,9 +732,12 @@ class WorkflowTest(unittest.TestCase):
             with self.assertRaises((StoppedError, asyncio.CancelledError)):
                 await first
             # Submitted again by another process, approved and under another
-            # workflow's name: the run still waits for its approval.
+            # workflow's name: kairod refuses it, changing nothing (ADR 0103),
+            # and the run still waits for its approval.
             k2 = await approving()
-            out = asyncio.ensure_future(k2.run("refund", {"approved": True}, id=id))
+            with self.assertRaisesRegex(Exception, "started for another request"):
+                await k2.run("refund", {"approved": True}, id=id)
+            out = asyncio.ensure_future(k2.run("pay", {"approved": False}, id=id))
             for _ in range(400):
                 try:
                     await k2.signal(id, "approve", "alice")

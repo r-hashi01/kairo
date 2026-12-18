@@ -568,10 +568,12 @@ function suite(name: string, backend: () => Promise<Backend>) {
 			await waitUntil(() => seen.length > 0);
 			await k1.close();
 			// Submitted again by another process, approved and under another
-			// workflow's name: the run still waits for its approval.
+			// workflow's name: kairod refuses it, changing nothing (ADR 0103),
+			// and the run still waits for its approval.
 			const k2 = await approving();
 			try {
-				const out = k2.run('refund', { approved: true }, { id });
+				await assert.rejects(k2.run('refund', { approved: true }, { id }), /started for another request/);
+				const out = k2.run('pay', { approved: false }, { id });
 				await waitUntil(() => k2.signal(id, 'approve', 'alice').then(() => true, () => false));
 				assert.equal(await out, 'pay approved by alice');
 				assert.ok(seen.every((s) => s === 'pay:unapproved'), seen.join(' '));
