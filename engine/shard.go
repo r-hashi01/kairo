@@ -263,6 +263,7 @@ const (
 	mAttach
 	mDetach
 	mChildDone
+	mChildPlaceDone // a place an attach took is a finished child's: marked so, the parent not woken
 	mQueryChildren
 	mQueryGen     // a run's generation (ADR 0092)
 	mStored       // a result's large parts are stored (storeResult)
@@ -504,6 +505,13 @@ func (s *shard) handle(m *msg) {
 		}
 		if r := s.runs[m.runID]; r != nil && (childRef{parentGen: m.gen}).of(r.gen) {
 			s.driveReady(m.runID) // its own child: not one of an earlier run of its id
+		}
+	case mChildPlaceDone:
+		if cs := s.children[m.runID]; cs != nil {
+			if c, ok := cs[m.child]; ok {
+				c.done = true
+				cs[m.child] = c
+			}
 		}
 	case mLaneStart:
 		s.laneStart(m)
