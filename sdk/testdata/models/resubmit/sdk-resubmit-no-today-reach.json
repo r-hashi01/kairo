@@ -1,0 +1,5 @@
+[
+  ["init", "ready", "running"],
+  ["restart"],
+  ["submit-e", 2, "omitted", "a"]
+]
