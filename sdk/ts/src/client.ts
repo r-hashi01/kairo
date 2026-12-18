@@ -41,6 +41,8 @@ export interface RunInfo {
 	workflow?: string;
 	/** A workflow run's version (ADR 0060). */
 	version?: string;
+	/** kairod: the run's generation (ADR 0092), the parent generation its children are made and reached under (ADR 0103). */
+	generation?: string;
 	meta?: Record<string, unknown>;
 	createdAt?: number;
 	updatedAt?: number;
@@ -59,6 +61,8 @@ export interface RunOptions {
 	/** Keep the output after the run finishes, across restarts, for the idempotency period (ADR 0050). */
 	keepOutput?: boolean;
 	parent?: string;
+	/** The generation of the parent run: made or reached only under that run of parent (ADR 0103). */
+	parentGen?: string;
 	workflow?: string;
 	meta?: Record<string, unknown>;
 	drive?: boolean;
@@ -70,11 +74,24 @@ export interface RunOptions {
 export class KairoError extends Error {
 	readonly status: number;
 	readonly retryAfterMs?: number;
-	constructor(status: number, message: string, retryAfterMs?: number) {
+	/**
+	 * A submission kairod checked against the run of its id and refused
+	 * (ADR 0103): "request_mismatch" or "request_unverifiable", the run,
+	 * and what differs or why.
+	 */
+	readonly code?: string;
+	readonly runId?: string;
+	readonly differs?: string[];
+	readonly reason?: string;
+	constructor(status: number, message: string, retryAfterMs?: number, refusal?: { code?: string; runId?: string; differs?: string[]; reason?: string }) {
 		super(message);
 		this.name = 'KairoError';
 		this.status = status;
 		this.retryAfterMs = retryAfterMs;
+		this.code = refusal?.code;
+		this.runId = refusal?.runId;
+		this.differs = refusal?.differs;
+		this.reason = refusal?.reason;
 	}
 }
 
@@ -114,15 +131,35 @@ export class Client {
 			if (signal?.aborted) throw e;
 			throw new KairoTransportError(`${method} ${path}: response not received`, { cause: e });
 		}
-		const data = text ? JSON.parse(text) : null;
+		let data: any = null;
+		if (text) {
+			try {
+				data = JSON.parse(text);
+			} catch (e) {
+				// An error answered as text (a path an older kairod does not
+				// have): its status tells what it is.
+				if (res.status < 400) throw e;
+			}
+		}
 		if (res.status >= 400 && res.status !== 504) {
 			throw new KairoError(
 				res.status,
 				(data && data.error) || `${method} ${path}: ${res.status}`,
 				parseRetryAfter(res.headers.get('retry-after')),
+				{
+					code: typeof data?.code === 'string' ? data.code : undefined,
+					runId: typeof data?.run_id === 'string' ? data.run_id : undefined,
+					differs: Array.isArray(data?.differs) ? data.differs.map(String) : undefined,
+					reason: typeof data?.reason === 'string' ? data.reason : undefined,
+				},
 			);
 		}
 		return [res.status, data];
+	}
+
+	/** What this kairod does: {"resubmission_check": 1} once it checks a resubmission's request (ADR 0103). */
+	async features(): Promise<{ resubmission_check?: number; [k: string]: unknown }> {
+		return (await this.call('GET', '/v1/features'))[1] ?? {};
 	}
 
 	/** Registers node specs (kairod keeps them in its data directory). */
@@ -138,15 +175,20 @@ export class Client {
 	/**
 	 * Starts a run of plan and answers once its start is durable. With a run
 	 * id already running or recently finished, nothing new starts
-	 * (`existing`).
+	 * (`existing`). generation: of the run made, or found and checked (ADR
+	 * 0103).
 	 */
-	async run(plan: string, input: unknown, opts: RunOptions = {}): Promise<{ run_id: string; existing: boolean }> {
+	async run(plan: string, input: unknown, opts: RunOptions = {}): Promise<{ run_id: string; existing: boolean; generation?: string }> {
 		const body: Record<string, unknown> = { plan, input, tenant: opts.tenant ?? 'default' };
 		if (opts.runId) body.run_id = opts.runId;
 		if (opts.tier) body.tier = opts.tier;
 		if (opts.vars) body.vars = opts.vars;
 		if (opts.keepOutput) body.keep_output = true;
-		if (opts.parent) body.parent = opts.parent;
+		if (opts.parent) {
+			body.parent = opts.parent;
+			// Made or reached only under that run of the parent (ADR 0103).
+			if (opts.parentGen) body.parent_gen = opts.parentGen;
+		}
 		if (opts.workflow) body.workflow = opts.workflow;
 		if (opts.meta) body.meta = opts.meta;
 		if (opts.drive) body.drive = true;
