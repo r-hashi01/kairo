@@ -755,3 +755,51 @@ func TestOutlivingCallFinishingAsTheNextRunSubmitsItIsNotItsChild(t *testing.T) 
 		t.Fatalf("the next run waited for the earlier run's call: %v", err)
 	}
 }
+
+// A run without a parent, submitted again naming one, that finishes
+// meanwhile (after the submission looked for a finished run of its id,
+// before its attach): the submission is refused (another parent), and the
+// place its attach took is given back. The parent does not list the run.
+func TestRunFinishingAsItIsSubmittedUnderAParentIsNotItsChild(t *testing.T) {
+	cfg := newSharedStorage().config()
+	cfg.Shards = 2
+	e := newEngine(t, cfg)
+	mustPlan(t, e, workflowPlan)
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	n := 0
+	p, c := idOn(e, 0, &n), idOn(e, 1, &n)
+	g := mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: p, Input: startRecord("parent", false)}).Generation
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: c, Input: startRecord("echo", false)})
+	looked, resume := make(chan struct{}), make(chan struct{})
+	testBeforeAttach = func(id string) {
+		if id == c {
+			testBeforeAttach = nil
+			close(looked)
+			<-resume
+		}
+	}
+	defer func() { testBeforeAttach = nil }()
+	again := make(chan error, 1)
+	go func() {
+		_, err := trySubmit(e, SubmitRequest{Plan: "kairo.workflow", RunID: c, Input: startRecord("echo", true), Parent: p, ParentGen: g})
+		again <- err
+	}()
+	<-looked // it found no finished run of c
+	ctx := context.Background()
+	if err := e.FinishWorkflow(ctx, c, json.RawMessage("1")); err != nil {
+		close(resume)
+		t.Fatal(err)
+	}
+	wait(t, e, c)
+	waitFor(t, func() bool { _, ok := e.marker(c); return ok })
+	close(resume)
+	if err := <-again; !errors.Is(err, ErrParentUnavailable) {
+		t.Fatalf("under another parent: %v", err)
+	}
+	if kids, err := e.Children(ctx, p); err != nil || len(kids) != 0 {
+		t.Fatalf("the parent's children: %+v %v", kids, err)
+	}
+}
