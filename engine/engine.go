@@ -1211,10 +1211,11 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			res, _, err := e.answerFinished(id, req, p, foundOfMarker(*r.marker))
 			if attached {
 				// The place attach took is the finished run's if it is of
-				// the parent run attached to (ADR 0103); not, given back.
-				// Its finish woke the parent already: answered or refused,
-				// this submission does not wake it again.
-				if (childRef{parentGen: r.marker.parentGen}).of(parentGen) {
+				// the parent run attached to (ADR 0103): its parent, and that
+				// run of it; not, given back. Its finish woke the parent
+				// already: answered or refused, this submission does not
+				// wake it again.
+				if r.marker.parent == req.Parent && (childRef{parentGen: r.marker.parentGen}).of(parentGen) {
 					e.childPlaceDone(req.Parent, id)
 				} else {
 					e.detach(req.Parent, id, parentGen)
