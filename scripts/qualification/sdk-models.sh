@@ -171,6 +171,11 @@ for sdk in "${sdks[@]}"; do
 done
 
 echo "== TLC"
+# The domain's common definitions, checked on example histories before any
+# model relies on them (docs/verification-model.ja.md).
+"$root/scripts/qualification/tlc-trace.sh" holds KairoDomainCheck KairoDomainCheck >"$work/tlc-domain.log" 2>&1 ||
+	{ cat "$work/tlc-domain.log" >&2; fail "TLC: the domain's common definitions (KairoDomainCheck)"; }
+cat "$work/tlc-domain.log"
 for m in recovery generation identity resubmit; do
 	script=tlc-sdk-$m.sh
 	[ "$m" = resubmit ] && script=tlc-sdk-resubmit-reach.sh

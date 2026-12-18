@@ -493,6 +493,28 @@ go test -race -tags qualification ./engine -run '^TestResubmitReachQualification
 - **モデルとの違い：** エンジンは、依頼より先に親を確かめます。モデルでは依頼が先です。どちらでも拒み、何も変えず、判定はどちらも正しいので、参照はエンジンの順に合わせます。
 - **当てない操作：** `nogen`（Genless "refuse"）は採っていないので当てません。親の実行だけが終わって子が残る状態は、モデルにありません（取り消しは木全体を終わらせます）。このため、startRun と laneStart の `parentGenRefused` を外しても、この再生では見つかりません。外すと `TestChildOutlivingItsParentRunIsNotTakenByTheNextRun` が落ちます。
 
+## ドメインの共通定義（`KairoDomain.tla`）
+
+`tla/KairoDomain.tla` は、ドメインの共通定義です（`docs/verification-model.ja.md` の 2・3 節）。状態も規則も持たず、事実の語彙と、事実の上で判定する性質だけを定義します。検証のモデル（段階 1 の `RunTree`、段階 2 の `SdkResult`）は、自分の状態から事実を作り、この定義で判定します。
+
+| 定義 | 内容 |
+|---|---|
+| `Run`、`ChildOf`、`Children` | 実行（ID と世代）と、親子の所属。子の記録にある親と親の世代で決める。親の世代を記録していない子は、親の ID の今の実行の子とする（推測しない、ADR 0103） |
+| `Identity` | 実行の同一性：操作が変えた実行は、その操作が対象とした実行だけ |
+| `Consistent` | 親子関係の整合性：生きている親の実行が見る子と、完了が待つ未完了の子が、子の記録から求めた集合と一致する |
+| `NoEffect` | 拒否の無作用性：拒否された操作を履歴から除いた影の状態と、観測できる状態が一致する |
+| `Justified` | 拒否・誤りの正当性：拒否や誤りの理由が、そのとき真である |
+| `Reused` | 確定結果の再利用：自分の実行の終わった呼び出しに同じ依頼で到達したら、結果を使い、作用を再び起こさない |
+| `Local` | 後片付けの局所性：失効した実行の後片付けは、ほかの実行を変えない |
+| `Stable` | 記録に対する判定は、再起動の前後で変わらない |
+| `Settled` | 進行性の判定：終わったか、正当な待ち（シグナル・承認・要確認・止まった）にある |
+
+`tla/KairoDomainCheck.tla` は、この定義そのものの検査です。各性質が、守る履歴では成り立ち、`docs/verification-model.ja.md` の 10 節の故障の形で破る履歴では成り立たないことを、`ASSUME` で確かめます。緩すぎて破れない定義や、厳しすぎて成り立たない定義を、モデルが使う前に見つけます。`sdk-models.sh` が、ほかのモデルの前に検査します。
+
+```sh
+scripts/qualification/tlc-trace.sh holds KairoDomainCheck KairoDomainCheck
+```
+
 ## 3 つの SDK に共通の検証（`sdk-models.sh`）
 
 ```sh
