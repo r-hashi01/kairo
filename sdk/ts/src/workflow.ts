@@ -2658,7 +2658,7 @@ export class Kairo {
 			// The child's result lost is a call's result lost (ADR 0099).
 			const err =
 				e instanceof ResultLostError && e.lost === 'workflow' && e.runId === id
-					? lostCall(id, ctx.id, 'the child workflow finished, but its result is no longer kept', e)
+					? lostCall(id, ctx.id, e.reason || 'the child workflow finished, but its result is no longer kept', e)
 					: await this.lostCallRun(id, ctx, e);
 			// The child reached was started for another request (ADR 0099), is
 			// of a call-id rule unknown here (ADR 0101), or its result is lost:
@@ -2676,7 +2676,7 @@ export class Kairo {
 			const version = this.currentVersion(name);
 			if (version === undefined) throw new Error(`no workflow ${name}`);
 			await this.plan(WORKFLOW_PLAN.name, WORKFLOW_PLAN.root, WORKFLOW_PLAN.vars);
-			await this.backend.run(PLAN_WORKFLOW, workflowInput(name, version, exactValue(text)), {
+			const made = await this.backend.run(PLAN_WORKFLOW, workflowInput(name, version, exactValue(text)), {
 				runId: id,
 				parent: ctx.id,
 				...(ctx.kairodGen ? { parentGen: ctx.kairodGen } : {}),
@@ -2684,7 +2684,9 @@ export class Kairo {
 				vars: { started_at: this.clock() },
 				drive: newToken(),
 			});
-			return this.drive(id, '', name, JSON.parse(text), ctx.id, 0);
+			// Of the child run kairod made or checked: not a later run of its
+			// id (ADR 0103).
+			return this.drive(id, made.generation ?? '', name, JSON.parse(text), ctx.id, 0);
 		}
 		return this.runAs(name, JSON.parse(text), id, { id: ctx.id, gen: ctx.gen, signal: ctx.signal, cancelled: ctx.cancelled, text });
 	}

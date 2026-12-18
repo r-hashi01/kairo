@@ -1025,6 +1025,40 @@ describe('kairod results of the run checked', { skip: !hasGo }, () => {
 		}
 	});
 
+	test("another run of a child workflow's id is the child's result lost", async () => {
+		const id = 'ts-gen-child';
+		let armed = false;
+		const proxy = await rewriting((m, p, j) =>
+			armed && m === 'POST' && p === '/v1/runs' && typeof j?.run_id === 'string' && j.run_id.startsWith(`${id}/`) && j.generation
+				? ((armed = false), { ...j, generation: 'another-run' })
+				: undefined,
+		);
+		const lost: unknown[] = [];
+		const ran: string[] = [];
+		const k = new Kairo({ backend: new HttpBackend({ url: proxy.url, worker: sock, concurrency: 8 }), mode: 'suspend', wake: async () => {} });
+		try {
+			k.workflow(`${id}-echo`, async (_ctx, x: string) => (ran.push(x), x));
+			k.workflow(id, async (ctx) => {
+				armed = true;
+				try {
+					return await ctx.workflow<string>(`${id}-echo`, 'first');
+				} catch (e) {
+					lost.push(e);
+					throw e;
+				}
+			});
+			await k.start();
+			await assert.rejects(k.run(id, null, { id }));
+			assert.deepEqual(ran, [], 'driven for another run of its id');
+			assert.equal(lost.length, 1);
+			const e = lost[0];
+			assert.ok(e instanceof ResultLostError && e.lost === 'call' && e.workflowId === id && e.runId.startsWith(`${id}/`), `the child gave ${e}`);
+		} finally {
+			await k.close();
+			proxy.server.close();
+		}
+	});
+
 	for (const mode of ['suspend', 'wait'] as const) {
 		test(`another run of a call's id is the call's result lost (${mode})`, async () => {
 			const id = `ts-gen-call-${mode}`;
