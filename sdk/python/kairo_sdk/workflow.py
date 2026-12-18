@@ -238,6 +238,15 @@ def _suspended_for(cause: Exception) -> Suspended:
     return _SuspendedUnverifiable(cause)
 
 
+def _of_kairod_gen(id: str, info: dict[str, Any], gen: str) -> None:
+    """On kairod: ResultLostError unless info is of the run of id of
+    generation gen ("": any), the run kairod made or checked the request
+    with (ADR 0103, decision 2): another run of the id, made once that one
+    finished and its id was free again, is not it."""
+    if gen and (info.get("generation") or "") != gen:
+        raise _lost_workflow_result(id, "the run the request was made or checked with finished, and another run of its id was made since")
+
+
 def _lost_run(id: str, e: StaleRunError) -> ResultLostError:
     """The run a request made or was checked with (the run run() went on
     with) is no longer the run of its id: it finished, and its tree was
@@ -1780,7 +1789,7 @@ class Kairo:
                     raise _lost_run(id, e) from None
             # kairod: driven here, as the caller waits.
             if self._rt is None:
-                return await self._drive(id, name, value, actual_parent, 0)
+                return await self._drive(id, name, value, actual_parent, 0, gen)
             self._drive_background(id, name, value, actual_parent, token, gen)
             return await self._run_result(id, gen)
         except asyncio.CancelledError:
@@ -2010,10 +2019,10 @@ class Kairo:
                     raise
                 # The parent's id is another run's now.
                 raise ParentUnavailableError(f"parent {requested_parent}: it is another run of its id now") from None
-            # The embedded runtime's, of the run made or found (ADR 0097).
-            # kairod tells runs apart itself (ADR 0092): the generation it
-            # answers with is not given back to it.
-            gen = (started.get("generation") or "") if rt is not None else ""
+            # Of the run made or found: the embedded runtime's (ADR 0097), or
+            # kairod's (ADR 0103). Its result is that run's, not a later
+            # run's of the id.
+            gen = started.get("generation") or ""
             if generated and started.get("existing"):
                 continue
             if not started.get("existing"):
@@ -2025,6 +2034,7 @@ class Kairo:
                     raise _lost_run(id, e) from None
             else:
                 info = await self.backend.get(id, input=True)
+                _of_kairod_gen(id, info, gen)
             if not finished(info):
                 # Joined to drive it: a run of a call-id rule version unknown
                 # here is refused at once, and nothing of it changes (ADR
@@ -2099,17 +2109,27 @@ class Kairo:
 
         Embedded, gen is the generation of the run of id to drive ("": the run
         of id now; ADR 0097): what the drive changes, it changes of that run
-        only."""
+        only. On kairod, gen is the generation kairod gave ("": any): neither
+        the result nor the drive of a later run of the id is this one's (ADR
+        0103)."""
         rt = self._rt
         remote = self.backend if isinstance(self.backend, HttpBackend) else None
         claim: dict[str, Any] | None = None
         if remote is not None:
             info = await self.backend.get(id, input=True)
+            _of_kairod_gen(id, info, gen)
             if finished(info):
                 return _done(id, info)
             claim = await remote.claim(self._supported_workflows(), id, 0 if self.suspend else 60_000)
             if claim is None:
                 raise _DrivenElsewhere(f"workflow {id} is driven by another process")
+            if gen and (claim["run"].get("generation") or "") != gen:
+                # Not the run kairod made or checked the request with: handed
+                # back. That run gone, its result is lost; there still, the
+                # claim is the stale one.
+                await remote.release(claim, True)
+                _of_kairod_gen(id, await self.backend.get(id), gen)
+                raise StaleRunError(f"workflow {id}: the work is for an earlier run of the same id")
         if rt is not None and not gen:
             gen = await self._current_gen(id)
         if rt is not None and token == 0:
@@ -2125,7 +2145,9 @@ class Kairo:
         if rt is not None:
             rt.driving(True)
         try:
-            return await self._run_as(name, input, id, parent, gen=gen, driven=(claim["run"].get("generation") or "") if claim is not None else "")
+            # The embedded generation of the run driven; on kairod, the run
+            # claimed (driven) is checked with what it reads.
+            return await self._run_as(name, input, id, parent, gen=gen if rt is not None else "", driven=(claim["run"].get("generation") or "") if claim is not None else "")
         except BaseException as e:
             if (self._draining or self._closing) and remote is not None and claim is not None:
                 await remote.release(claim, True)
@@ -2878,6 +2900,7 @@ class Kairo:
             # idle; a call still going then waits for a timer or a signal.
             if isinstance(self.backend, HttpBackend):
                 r = await self.backend.wait_quiescent(run_id)
+                await self._of_kairod_call(plan, run_id, parent, parent_gen, r, made)
             else:
                 await self.backend.idle()
                 r = await (rt.get_gen(run_id, made) if rt is not None and made else self.backend.get(run_id))
@@ -2890,7 +2913,27 @@ class Kairo:
         else:
             wait_done = getattr(self.backend, "wait_done", None)
             r = await (wait_done or self.backend.wait)(run_id)
+            if rt is None:
+                await self._of_kairod_call(plan, run_id, parent, parent_gen, r, made)
         return _call_result(run_id, plan, r, parent or "")
+
+    async def _of_kairod_call(self, plan: str, run_id: str, parent: str | None, parent_gen: str, r: dict[str, Any], gen: str) -> None:
+        """On kairod: the call's result is lost unless r is of its run of
+        generation gen ("": any), the one kairod made or checked (ADR 0103),
+        or StaleRunError if the run of the workflow driven is gone too."""
+        if not gen or (r.get("generation") or "") == gen:
+            return
+        stale = StaleRunError(f"call {run_id}: the work is for an earlier run of the same id")
+        if not parent or not parent_gen:
+            raise stale
+        try:
+            w = await self.backend.get(parent)
+        except KairoError:
+            raise stale from None
+        if (w.get("generation") or "") != parent_gen:
+            raise stale
+        what = "wait" if plan.startswith(PLAN_WAIT) else "call"
+        raise _lost_call_result(run_id, parent, what, "the run of it made or checked finished, and another run of its id was made since") from stale
 
 
 def tick_handler(make: Callable[[], Awaitable[Kairo]]) -> Callable[..., Awaitable[dict[str, Any]]]:

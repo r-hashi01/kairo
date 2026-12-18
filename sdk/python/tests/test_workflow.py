@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -25,7 +26,7 @@ from kairo_sdk.observe import STEP_FINISHED, STEP_UNKNOWN
 from kairo_sdk.store import ParentUnavailableError, SQLiteStore, StaleRunError
 from kairo_sdk.client import KairoError
 from kairo_sdk.metrics import Metric, MetricEmitter
-from kairo_sdk.workflow import CallError, Cancelled, Kairo, RunSettledError, StoppedError, Suspended, UnknownOutcomeError
+from kairo_sdk.workflow import CallError, Cancelled, Kairo, ResultLostError, RunSettledError, StoppedError, Suspended, UnknownOutcomeError
 
 try:
     import wasmtime  # noqa: F401
@@ -949,6 +950,200 @@ class WorkflowTest(unittest.TestCase):
             self.assertTrue(bodies, f"no {what} submitted")
             for b in bodies:
                 self.assertEqual((b.get("parent"), b.get("parent_gen")), (id, generation), f"{what} submitted as {b}")
+
+    def _rewriting(self, rewrite) -> FakeKairod:
+        """A proxy to kairod giving back what kairod answered, through
+        rewrite(method, path, json): what it returns is answered instead,
+        None keeps kairod's."""
+        target = self.url
+
+        def forward(method: str, path: str, body: bytes) -> tuple[int, bytes]:
+            req = urllib.request.Request(target + path, data=body or None, method=method)
+            if body:
+                req.add_header("Content-Type", "application/json")
+            try:
+                with urllib.request.urlopen(req, timeout=90) as res:
+                    status, out = res.status, res.read()
+            except urllib.error.HTTPError as e:
+                with e:
+                    status, out = e.code, e.read()
+            try:
+                changed = rewrite(method, path, json.loads(out))
+            except ValueError:
+                changed = None
+            return status, out if changed is None else json.dumps(changed).encode()
+
+        return FakeKairod(forward)
+
+    def test_another_run_of_the_id_where_the_result_is_read_is_the_result_lost(self) -> None:
+        """ADR 0103, decision 2: on kairod, run returns the result of the run
+        kairod made or checked its request with, not another's. Another run
+        of the id read where the result is read (one made once that run
+        finished and its id was free again; here, an answer naming another
+        generation) is the result lost: ResultLostError. So too for submit,
+        which gives no result."""
+        if type(self) is not WorkflowTest:
+            self.skipTest("kairod only")
+        cases = [
+            ("answered", "suspend", "run", lambda m, p, n: m == "POST" and p == "/v1/runs"),
+            ("answered to submit", "suspend", "submit", lambda m, p, n: m == "POST" and p == "/v1/runs"),
+            # The second read of its input: the drive's, after run's own.
+            ("read for its drive", "suspend", "run", lambda m, p, n: m == "GET" and p.endswith("?input=true") and n == 2),
+            ("read for its drive, waiting", "wait", "run", lambda m, p, n: m == "GET" and p.endswith("?input=true") and n == 2),
+        ]
+        for where, mode, how, at in cases:
+            with self.subTest(where):
+                id = "py-gen-" + where.replace(" ", "-").replace(",", "")
+                state = {"armed": False, "reads": 0}
+
+                def rewrite(m: str, p: str, j: object, id=id, at=at, state=state) -> object:
+                    if not state["armed"] or not isinstance(j, dict) or j.get("run_id") != id or not j.get("generation"):
+                        return None
+                    if m == "GET" and p.endswith("?input=true"):
+                        state["reads"] += 1
+                    if not at(m, p, state["reads"]):
+                        return None
+                    state["armed"] = False
+                    return dict(j, generation="another-run")
+
+                proxy = self._rewriting(rewrite)
+
+                async def main(id=id, mode=mode, how=how, state=state) -> None:
+                    k = Kairo(backend=HttpBackend(proxy.url, worker=self.sock, concurrency=8), mode=mode, wake=self._no_wake if mode == "suspend" else None)
+
+                    @k.workflow(id)
+                    async def wf(ctx, input):
+                        return input
+
+                    try:
+                        await k.start()
+                        self.assertEqual(await k.run(id, "first", id=id), "first")
+                        state["armed"] = True
+                        with self.assertRaises(ResultLostError) as cm:
+                            if how == "submit":
+                                await k.submit(id, "first", id=id)
+                            else:
+                                await k.run(id, "first", id=id)
+                        self.assertFalse(cm.exception.of_call)
+                        self.assertEqual(cm.exception.run_id, id)
+                        self.assertFalse(state["armed"], "not read")
+                    finally:
+                        await k.close()
+
+                try:
+                    asyncio.run(main())
+                finally:
+                    proxy.close()
+
+    def test_a_later_run_of_the_id_given_to_drive_is_not_driven_for_it(self) -> None:
+        """ADR 0103, decision 2: once the drive of the run checked claims it,
+        kairod gives another run of the id, and says it is the run of the id
+        now: it is not driven for this request, whose result is lost."""
+        if type(self) is not WorkflowTest:
+            self.skipTest("kairod only")
+        id = "py-gen-claimed"
+        state = {"armed": False, "later": False}
+
+        def rewrite(m: str, p: str, j: object) -> object:
+            if not isinstance(j, dict):
+                return None
+            run = (j.get("claim") or {}).get("run") if isinstance(j.get("claim"), dict) else None
+            if state["armed"] and m == "POST" and p == "/v1/workflow-drives/claim" and isinstance(run, dict) and run.get("run_id") == id:
+                state["armed"], state["later"] = False, True
+                return dict(j, claim=dict(j["claim"], run=dict(run, generation="a-later-run")))
+            if state["later"] and m == "GET" and j.get("run_id") == id:
+                return dict(j, generation="a-later-run")
+            return None
+
+        proxy = self._rewriting(rewrite)
+        went: list[str] = []
+
+        async def main() -> None:
+            k = Kairo(backend=HttpBackend(proxy.url, worker=self.sock, concurrency=8), mode="suspend", wake=self._no_wake)
+
+            @k.workflow(id)
+            async def wf(ctx, input):
+                went.append(input)
+                if len(went) > 1:
+                    return "driven again"
+                return f"{input} {await ctx.wait_for('go')}"
+
+            try:
+                await k.start()
+                with self.assertRaises(Suspended):
+                    await k.run(id, "first", id=id)
+                state["armed"] = True
+                with self.assertRaises(ResultLostError):
+                    await k.run(id, "first", id=id)
+                self.assertTrue(state["later"], "not claimed")
+            finally:
+                state["later"] = False
+                await k.close()
+
+        try:
+            asyncio.run(main())
+        finally:
+            proxy.close()
+        self.assertEqual(went, ["first"], "driven for another run of its id")
+
+    def test_another_run_of_a_calls_id_is_the_calls_result_lost(self) -> None:
+        """ADR 0103, decision 2: so too for a call a workflow's drive reaches:
+        its result is the call's run kairod made or checked, not another run
+        of its id; the call's result is lost, in both modes."""
+        if type(self) is not WorkflowTest:
+            self.skipTest("kairod only")
+        for mode in ("suspend", "wait"):
+            with self.subTest(mode):
+                id = f"py-gen-call-{mode}"
+                state = {"armed": False}
+                prefix = f"/v1/runs/{urllib.parse.quote(id + '/', safe='')}"
+
+                def rewrite(m: str, p: str, j: object, prefix=prefix, state=state) -> object:
+                    if state["armed"] and m == "GET" and p.startswith(prefix) and ("/quiescent" in p or "/wait" in p) and isinstance(j, dict) and j.get("generation"):
+                        state["armed"] = False
+                        return dict(j, generation="another-run")
+                    return None
+
+                proxy = self._rewriting(rewrite)
+                lost: list[BaseException] = []
+                saw: list[str] = []
+
+                async def main(id=id, mode=mode, state=state) -> None:
+                    k = Kairo(backend=HttpBackend(proxy.url, worker=self.sock, concurrency=8), mode=mode, wake=self._no_wake if mode == "suspend" else None)
+
+                    @k.action(f"{id}-act", effect="unprotected")
+                    def act(input, ctx):
+                        return f"did {input}"
+
+                    @k.workflow(id)
+                    async def wf(ctx, input):
+                        state["armed"] = True
+                        try:
+                            saw.append(await ctx.call(f"{id}-act", "x"))
+                        except BaseException as e:
+                            lost.append(e)
+                            raise
+                        return saw[0]
+
+                    try:
+                        await k.start()
+                        with self.assertRaises(BaseException):
+                            await asyncio.wait_for(k.run(id, None, id=id), 30)
+                    finally:
+                        await k.close()
+
+                try:
+                    asyncio.run(main())
+                finally:
+                    proxy.close()
+                self.assertEqual(saw, [], "went on with another run's result")
+                self.assertEqual(len(lost), 1, lost)
+                e = lost[0]
+                self.assertIsInstance(e, ResultLostError)
+                assert isinstance(e, ResultLostError)
+                self.assertTrue(e.of_call)
+                self.assertEqual(e.workflow, id)
+                self.assertTrue(e.run_id.startswith(id + "/"), e.run_id)
 
     def test_a_drive_given_for_another_run_of_the_id_is_stopped(self) -> None:
         """ADR 0103: a run kairod gave a process to drive is driven only as
