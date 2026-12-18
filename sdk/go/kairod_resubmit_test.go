@@ -592,6 +592,16 @@ func TestKairodRunDrivesOnlyTheRunChecked(t *testing.T) {
 // run of its id given to drive once that one finished and its id was free
 // again. The child's result is lost; the later run is not driven for it.
 func TestKairodChildResultIsOfTheRunChecked(t *testing.T) {
+	for _, finished := range []bool{false, true} {
+		t.Run(map[bool]string{false: "later run waiting", true: "later run finished"}[finished], func(t *testing.T) {
+			testKairodChildResultIsOfTheRunChecked(t, finished)
+		})
+	}
+}
+
+// testKairodChildResultIsOfTheRunChecked: the later run of the child's id
+// waits to be driven (claimed by the parent's drive), or finished (read).
+func testKairodChildResultIsOfTheRunChecked(t *testing.T, finished bool) {
 	var skew atomic.Int64
 	target, sock := kairodWithClock(t, &skew)
 	hp := newHoldProxy(t, target)
@@ -670,7 +680,13 @@ func TestKairodChildResultIsOfTheRunChecked(t *testing.T) {
 	_ = json.Unmarshal(in, &wi)
 	wi["input"] = "second"
 	later["input"] = wi
-	submitRaw(t, target, later) // a later run of the child's id, not driven yet
+	if finished {
+		if out, err := kairo.Run[string](ctx, k, "echo", "second", kairo.WithID(id)); err != nil || out != "second" {
+			t.Fatalf("the later run: %q %v", out, err)
+		}
+	} else {
+		submitRaw(t, target, later) // a later run of the child's id, not driven yet
+	}
 	release()
 	r := <-done
 	if r.out == "second" || r.err == nil {
@@ -683,8 +699,42 @@ func TestKairodChildResultIsOfTheRunChecked(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	for _, in := range ran {
-		if in != "first" && in != "evict" {
+		if in != "first" && in != "evict" && !(finished && in == "second") {
 			t.Fatalf("echo ran with %v", ran)
 		}
+	}
+}
+
+// ADR 0099: a child workflow that finished is not driven again, by the
+// parent's replay: its result is taken, the run kairod checked (ADR 0103).
+func TestKairodFinishedChildIsTakenByTheReplay(t *testing.T) {
+	target, sock := startKairod(t)
+	ctx := context.Background()
+	k, err := kairo.Connect(ctx, target, sock, kairo.Options{Mode: kairo.Suspend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	var calls atomic.Int32
+	kairo.Workflow(k, "child", func(_ *kairo.Context, in string) (string, error) { calls.Add(1); return in, nil })
+	kairo.Workflow(k, "parent", func(c *kairo.Context, _ any) (string, error) {
+		s, err := kairo.Child[string](c, "child", "receipt")
+		if err != nil {
+			return "", err
+		}
+		who, err := kairo.WaitFor[string](c, "approve")
+		return s + ":" + who, err
+	})
+	if err := k.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kairo.Run[string](ctx, k, "parent", nil, kairo.WithID("p")); !errors.Is(err, kairo.ErrSuspended) {
+		t.Fatalf("the first drive: %v", err)
+	}
+	if err := k.Signal(ctx, "p", "approve", "alice"); err != nil { // its replay reaches the finished child
+		t.Fatal(err)
+	}
+	if out, err := kairo.Await[string](ctx, k, "p"); err != nil || out != "receipt:alice" || calls.Load() != 1 {
+		t.Fatalf("after the approval: %q %v, the child ran %d times", out, err, calls.Load())
 	}
 }

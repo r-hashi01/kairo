@@ -1436,6 +1436,15 @@ func (k *Kairo) runChildAs(ctx context.Context, name string, in json.RawMessage,
 		return nil, err
 	}
 	if claim == nil {
+		// Not to drive: finished (its result is taken, of the run kairod
+		// checked, ADR 0099, 0103), or driven by another process.
+		info, readErr := k.remote.ofGen(k.runs.get, made)(ctx, id)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if info.Finished() {
+			return done(id, info)
+		}
 		return nil, errDrivenElsewhere
 	}
 	if made != "" && claim.Run.Generation != made {
