@@ -446,3 +446,239 @@ func TestChildOutlivingItsParentRunIsNotTheNextRunsAfterARestart(t *testing.T) {
 		})
 	}
 }
+
+// A parent and its call, both finished, made again with the same ids once
+// their markers expired: the earlier child's cleanup (its marker forgotten
+// as the new child starts) leaves the new tree as it is, in whatever
+// shards the two are, then and after a restart. The new child, still
+// running, is listed and holds the parent's finish.
+func TestRecreatedTreeKeepsItsNewChild(t *testing.T) {
+	for _, place := range [][2]int{{0, 0}, {0, 1}, {1, 0}} {
+		t.Run(fmt.Sprintf("parent%d-child%d", place[0], place[1]), func(t *testing.T) {
+			st := newSharedStorage()
+			start := func() *Engine {
+				cfg := st.config()
+				cfg.Shards = 2
+				cfg.RecentRuns = 1
+				e := newEngine(t, cfg)
+				mustPlan(t, e, workflowPlan)
+				mustPlan(t, e, sdkCallPlan)
+				mustPlan(t, e, `{"name":"gate","root":{"kind":"wait","id":"w","signal":"go"}}`)
+				if err := e.Start(); err != nil {
+					t.Fatal(err)
+				}
+				return e
+			}
+			e := start()
+			n := 0
+			p, c := idOn(e, place[0], &n), idOn(e, place[1], &n)
+			ctx := context.Background()
+			tree := func() {
+				g := mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: p, Input: startRecord("parent", false)}).Generation
+				if res := mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: p, ParentGen: g, Input: json.RawMessage(`{"in":1}`)}); res.Existing {
+					t.Fatal("the call was not made again")
+				}
+			}
+			tree()
+			e.Signal(c, "go", json.RawMessage("1"))
+			wait(t, e, c)
+			if err := e.FinishWorkflow(ctx, p, json.RawMessage("1")); err != nil {
+				t.Fatal(err)
+			}
+			wait(t, e, p)
+			for i := range 2 { // p and c are no longer among the recent runs of their shards
+				x := idOn(e, i, &n)
+				mustSubmit(t, e, SubmitRequest{Plan: "gate", RunID: x})
+				e.Signal(x, "go", json.RawMessage("1"))
+				wait(t, e, x)
+			}
+			waitFor(t, func() bool { _, ok := e.marker(p); _, ok2 := e.marker(c); return ok && ok2 })
+			st.skew.Store(int64(25 * time.Hour)) // both markers expire
+			tree()
+			check := func(e *Engine, when string) {
+				t.Helper()
+				if kids, err := e.Children(ctx, p); err != nil || len(kids) != 1 || kids[0].RunID != c {
+					t.Fatalf("%s: the new run's children: %+v %v", when, kids, err)
+				}
+				if err := e.FinishWorkflow(ctx, p, json.RawMessage("1")); !errors.Is(err, ErrChildrenUnsettled) {
+					t.Fatalf("%s: finished with its child running: %v", when, err)
+				}
+			}
+			check(e, "made again")
+			e.Close()
+			e = start()
+			defer e.Close()
+			check(e, "after a restart")
+		})
+	}
+}
+
+// A child that outlived the run of its parent it was attached to does not,
+// when it finishes, wake the parent's next run; a child of that run does.
+func TestChildOutlivingItsParentRunDoesNotWakeTheNextRun(t *testing.T) {
+	var skew atomic.Int64
+	e, _, g2 := outlivedTree(t, Config{Shards: 2, DataDir: t.TempDir(), NoSync: true}, &skew)
+	defer e.Close()
+	ctx := context.Background()
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("parent", false), Drive: true})
+	// claim takes the parent's drive if it is ready, and parks it again.
+	claim := func() bool {
+		t.Helper()
+		cl, ok, err := e.ClaimWorkflow(ctx, "p", "driver", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			if _, err := e.ReleaseWorkflow(ctx, "p", "driver", cl.Token, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return ok
+	}
+	if !claim() || claim() {
+		t.Fatal("the parent's next run was not parked")
+	}
+	e.Signal("c", "go", json.RawMessage("1"))
+	wait(t, e, "c")
+	if _, err := e.Children(ctx, "p"); err != nil { // after the child's notice, on the parent's shard
+		t.Fatal(err)
+	}
+	if claim() {
+		t.Fatal("the earlier run's child woke the parent's next run")
+	}
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: "c2", Parent: "p", ParentGen: g2, Input: json.RawMessage(`{"in":2}`)})
+	e.Signal("c2", "go", json.RawMessage("1"))
+	wait(t, e, "c2")
+	waitFor(t, claim) // its own child does
+}
+
+// A run of the parent's id that goes on past its call's marker makes the
+// call again with the same id: the earlier call's cleanup leaves the new
+// one its child, listed and holding the parent's finish.
+func TestCallMadeAgainUnderTheSameParentRunIsItsChild(t *testing.T) {
+	for _, place := range [][2]int{{0, 0}, {0, 1}, {1, 0}} {
+		t.Run(fmt.Sprintf("parent%d-child%d", place[0], place[1]), func(t *testing.T) {
+			st := newSharedStorage()
+			cfg := st.config()
+			cfg.Shards = 2
+			cfg.RecentRuns = 1
+			e := newEngine(t, cfg)
+			mustPlan(t, e, workflowPlan)
+			mustPlan(t, e, sdkCallPlan)
+			if err := e.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			n := 0
+			p, c := idOn(e, place[0], &n), idOn(e, place[1], &n)
+			ctx := context.Background()
+			g := mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: p, Input: startRecord("parent", false)}).Generation
+			call := func() {
+				t.Helper()
+				if res := mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: p, ParentGen: g, Input: json.RawMessage(`{"in":1}`)}); res.Existing {
+					t.Fatal("the call was not made again")
+				}
+			}
+			call()
+			e.Signal(c, "go", json.RawMessage("1"))
+			wait(t, e, c)
+			x := idOn(e, place[1], &n) // c is no longer among the recent runs
+			mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: x, Input: json.RawMessage(`{"in":1}`)})
+			e.Signal(x, "go", json.RawMessage("1"))
+			wait(t, e, x)
+			st.skew.Store(int64(25 * time.Hour)) // c's marker expires
+			call()
+			if kids, err := e.Children(ctx, p); err != nil || len(kids) != 1 || kids[0].RunID != c {
+				t.Fatalf("the parent's children: %+v %v", kids, err)
+			}
+			if err := e.FinishWorkflow(ctx, p, json.RawMessage("1")); !errors.Is(err, ErrChildrenUnsettled) {
+				t.Fatalf("finished with its call running: %v", err)
+			}
+		})
+	}
+}
+
+// After a restart, a child that outlived the parent's earlier run is
+// recovered into the parent's index under that run; the parent's next run
+// makes a child of the same id once its marker expired: the new child is
+// the next run's, listed and holding its finish, and the earlier one's
+// cleanup does not take it away.
+func TestChildMadeAgainAfterARestartIsTheNextRuns(t *testing.T) {
+	st := newSharedStorage()
+	cfg := st.config()
+	var skew atomic.Int64
+	e, _, g2 := outlivedTree(t, cfg, &skew)
+	e.Signal("c", "go", json.RawMessage("1"))
+	wait(t, e, "c")
+	waitFor(t, func() bool { _, ok := e.marker("c"); return ok })
+	e.Close()
+	cfg.Now = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	e = newEngine(t, cfg)
+	mustPlan(t, e, workflowPlan)
+	mustPlan(t, e, sdkCallPlan)
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	skew.Add(int64(25 * time.Hour)) // c's marker expires, not yet dropped: nothing finished since
+	if res := mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Parent: "p", ParentGen: g2, Input: json.RawMessage(`{"in":1}`)}); res.Existing {
+		t.Fatal("the call was not made again")
+	}
+	ctx := context.Background()
+	if kids, err := e.Children(ctx, "p"); err != nil || len(kids) != 1 || kids[0].RunID != "c" {
+		t.Fatalf("the next run's children: %+v %v", kids, err)
+	}
+	if err := e.FinishWorkflow(ctx, "p", json.RawMessage("1")); !errors.Is(err, ErrChildrenUnsettled) {
+		t.Fatalf("finished with its call running: %v", err)
+	}
+}
+
+// A call that finishes while it is submitted again, after the submission
+// looked for a finished run of its id and before its attach: the place the
+// attach takes is the finished run's, finished, not a run's still to come.
+// The parent is not held by it.
+func TestCallFinishingWhileSubmittedAgainDoesNotHoldItsParent(t *testing.T) {
+	cfg := newSharedStorage().config()
+	cfg.Shards = 2
+	e := newEngine(t, cfg)
+	mustPlan(t, e, workflowPlan)
+	mustPlan(t, e, sdkCallPlan)
+	if err := e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	n := 0
+	p, c := idOn(e, 0, &n), idOn(e, 1, &n)
+	g := mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: p, Input: startRecord("parent", false)}).Generation
+	req := SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: p, ParentGen: g, Input: json.RawMessage(`{"in":1}`)}
+	mustSubmit(t, e, req)
+	looked, resume := make(chan struct{}), make(chan struct{})
+	testBeforeAttach = func(id string) {
+		if id == c {
+			testBeforeAttach = nil
+			close(looked)
+			<-resume
+		}
+	}
+	defer func() { testBeforeAttach = nil }()
+	again := make(chan error, 1)
+	go func() { _, err := trySubmit(e, req); again <- err }()
+	<-looked // it found no finished run of c
+	e.Signal(c, "go", json.RawMessage("1"))
+	wait(t, e, c)
+	waitFor(t, func() bool { _, ok := e.marker(c); return ok })
+	ctx := context.Background()
+	if _, err := e.Children(ctx, p); err != nil { // after c's notice, on the parent's shard
+		t.Fatal(err)
+	}
+	close(resume)
+	if err := <-again; err != nil {
+		t.Fatalf("submitted again: %v", err)
+	}
+	if kids, err := e.Children(ctx, p); err != nil || len(kids) != 1 || kids[0].RunID != c {
+		t.Fatalf("the parent's children: %+v %v", kids, err)
+	}
+	if err := e.FinishWorkflow(ctx, p, json.RawMessage("1")); err != nil {
+		t.Fatalf("held by its finished call: %v", err)
+	}
+}

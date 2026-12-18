@@ -460,7 +460,7 @@ func (s *shard) recover(rc *recovery) error {
 				}
 			}
 		}
-		s.forgetMarker(id) // reused after an earlier run's marker
+		s.forgetMarker(id, r) // reused after an earlier run's marker
 		s.runs[id] = r
 		if r.plan.Name == "kairo.workflow" {
 			d := &driveState{}
