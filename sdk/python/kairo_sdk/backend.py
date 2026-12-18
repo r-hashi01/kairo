@@ -13,6 +13,7 @@ from typing import Any, Protocol
 
 from .client import Client, KairoError, KairoTransportError, finished
 from .embedded import ActionHandler, Embedded
+from .identity import RequestMismatchError, RequestUnverifiableError
 from .metrics import Metric, MetricEmitter, MetricSink, RUN_START_CONFIRMATION, RUN_START_RETRIES, RUN_START_UNCONFIRMED
 from .protocol import Result
 from .store import Store
@@ -76,6 +77,14 @@ class Backend(Protocol):
     async def close(self) -> None: ...
 
 
+class KairodOutdatedError(Exception):
+    """The kairod given does not check a resubmission's request in the
+    submit (ADR 0103): nothing is sent to it. Update kairod before this SDK."""
+
+    def __init__(self) -> None:
+        super().__init__("kairo: kairod does not check resubmitted requests (ADR 0103): update kairod before this SDK")
+
+
 class HttpBackend:
     """kairod: its HTTP API, and a worker that pulls this process's actions."""
 
@@ -110,11 +119,33 @@ class HttpBackend:
         self._starts: set[asyncio.Task[Any]] = set()
         self._starts_idle = asyncio.Event()
         self._starts_idle.set()
+        # Once kairod is found to check a resubmission's request (ADR 0103).
+        self._connected = False
         self.metrics = (
             metrics if isinstance(metrics, MetricEmitter) else MetricEmitter(metrics) if metrics is not None else None
         )
 
+    async def _connect(self) -> None:
+        """Connects: a kairod that does not check a resubmission's request is
+        found before anything that can change a run is sent to it (ADR 0103,
+        decision 4). Asked until it is found to check."""
+        if self._connected:
+            return
+        try:
+            features = await asyncio.to_thread(self.client.features)
+        except KairoError as e:
+            if e.status == 404:
+                raise KairodOutdatedError() from None
+            raise RuntimeError(f"kairo: asking kairod what it does: {e}") from e
+        except KairoTransportError as e:
+            raise RuntimeError(f"kairo: asking kairod what it does: {e}") from e
+        check = features.get("resubmission_check")
+        if not isinstance(check, (int, float)) or isinstance(check, bool) or check < 1:
+            raise KairodOutdatedError()
+        self._connected = True
+
     async def start(self, specs: list[dict[str, Any]], serve: ActionHandler) -> None:
+        await self._connect()
         await asyncio.to_thread(self.client.register_nodes, specs)
         self._renew_task = asyncio.create_task(self._renew())
         if self._addr is None:
@@ -139,6 +170,7 @@ class HttpBackend:
                 time.sleep(0.5)
 
     async def register_plan(self, definition: dict[str, Any]) -> None:
+        await self._connect()
         await asyncio.to_thread(self.client.register_plan, definition)
 
     async def run(
@@ -149,12 +181,14 @@ class HttpBackend:
         run_id: str,
         vars: dict[str, Any] | None = None,
         parent: str | None = None,
+        parent_gen: str = "",
         workflow: str | None = None,
         meta: dict[str, Any] | None = None,
         drive: int = 0,
         initial_signal: dict[str, Any] | None = None,
         **_: Any,
     ) -> dict[str, Any]:
+        await self._connect()
         # Kept after they finish (ADR 0050): a workflow resumed after kairod
         # restarts still finds its finished calls' results.
         task = asyncio.current_task()
@@ -181,6 +215,8 @@ class HttpBackend:
                             vars=vars,
                             keep_output=True,
                             parent=parent,
+                            # kairod's generation of the parent run (ADR 0103).
+                            parent_gen=parent_gen,
                             workflow=workflow if not parent else None,
                             meta=meta if not parent else None,
                             drive=drive != 0,
@@ -192,6 +228,12 @@ class HttpBackend:
                 except KairoError as e:
                     if e.status == 409:
                         raise ParentUnavailableError(str(e)) from None
+                    # kairod checked the request against the run of the id
+                    # and refused it, changing nothing (ADR 0103).
+                    if e.status == 422 and e.code == "request_mismatch":
+                        raise RequestMismatchError(e.run_id or run_id, e.differs or []) from None
+                    if e.status == 422 and e.code == "request_unverifiable":
+                        raise RequestUnverifiableError(e.run_id or run_id, e.reason or "") from None
                     if e.status not in (429, 504):
                         raise
                     minimum = e.retry_after
@@ -245,6 +287,7 @@ class HttpBackend:
     async def claim(self, workflows: dict[str, list[str]], run_id: str = "", timeout_ms: int = 0) -> dict[str, Any] | None:
         if self._draining:
             return None
+        await self._connect()
         out = await asyncio.to_thread(
             self.client.claim_workflow,
             owner=self.owner,
@@ -296,11 +339,13 @@ class HttpBackend:
             self._next_at = None
 
     async def signal(self, run_id: str, name: str, payload: Any) -> None:
+        await self._connect()
         await asyncio.to_thread(self.client.signal, run_id, name, payload)
 
     async def apply_signal(
         self, run_id: str, name: str, payload: Any, *, signal_id: str, only_if_waiting: bool
     ) -> dict[str, Any]:
+        await self._connect()
         return await asyncio.to_thread(
             self.client.apply_signal,
             run_id,
@@ -317,6 +362,7 @@ class HttpBackend:
         return await asyncio.to_thread(self.client.list, **opts)
 
     async def finish(self, run_id: str, payload: Any) -> None:
+        await self._connect()
         try:
             if finished(await self.get(run_id)):
                 return
@@ -333,6 +379,7 @@ class HttpBackend:
             raise
 
     async def cancel(self, run_id: str) -> None:
+        await self._connect()
         try:
             await asyncio.to_thread(self.client.cancel, run_id)
         except KairoError as e:
@@ -341,6 +388,7 @@ class HttpBackend:
             raise
 
     async def resolve(self, run_id: str, output: Any, error: str | None = None) -> None:
+        await self._connect()
         r = await self.get(run_id)
         if finished(r):
             return  # an HTTP retry after an ambiguous response
