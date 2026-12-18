@@ -1086,6 +1086,63 @@ class WorkflowTest(unittest.TestCase):
             proxy.close()
         self.assertEqual(went, ["first"], "driven for another run of its id")
 
+    def test_another_run_of_a_child_workflows_id_is_the_childs_result_lost(self) -> None:
+        """ADR 0103, decision 2: so too for a child workflow a workflow's
+        drive makes: its result is the child run kairod made or checked, not
+        another run of its id, which is not driven for it; the child's result
+        is lost, as a call's."""
+        if type(self) is not WorkflowTest:
+            self.skipTest("kairod only")
+        id = "py-gen-child"
+        state = {"armed": False}
+
+        def rewrite(m: str, p: str, j: object) -> object:
+            if state["armed"] and m == "POST" and p == "/v1/runs" and isinstance(j, dict) and str(j.get("run_id", "")).startswith(id + "/") and j.get("generation"):
+                state["armed"] = False
+                return dict(j, generation="another-run")
+            return None
+
+        proxy = self._rewriting(rewrite)
+        lost: list[BaseException] = []
+        ran: list[str] = []
+
+        async def main() -> None:
+            k = Kairo(backend=HttpBackend(proxy.url, worker=self.sock, concurrency=8), mode="suspend", wake=self._no_wake)
+
+            @k.workflow(f"{id}-echo")
+            async def echo(ctx, input):
+                ran.append(input)
+                return input
+
+            @k.workflow(id)
+            async def wf(ctx, input):
+                state["armed"] = True
+                try:
+                    return await ctx.workflow(f"{id}-echo", "first")
+                except BaseException as e:
+                    lost.append(e)
+                    raise
+
+            try:
+                await k.start()
+                with self.assertRaises(BaseException):
+                    await asyncio.wait_for(k.run(id, None, id=id), 30)
+            finally:
+                await k.close()
+
+        try:
+            asyncio.run(main())
+        finally:
+            proxy.close()
+        self.assertEqual(ran, [], "driven for another run of its id")
+        self.assertEqual(len(lost), 1, lost)
+        e = lost[0]
+        self.assertIsInstance(e, ResultLostError)
+        assert isinstance(e, ResultLostError)
+        self.assertTrue(e.of_call)
+        self.assertEqual(e.workflow, id)
+        self.assertTrue(e.run_id.startswith(id + "/"), e.run_id)
+
     def test_another_run_of_a_calls_id_is_the_calls_result_lost(self) -> None:
         """ADR 0103, decision 2: so too for a call a workflow's drive reaches:
         its result is the call's run kairod made or checked, not another run

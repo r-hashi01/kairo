@@ -116,7 +116,9 @@ class ResultLostError(Exception):
 
 def _lost_workflow_result(id: str, why: str) -> ResultLostError:
     """The result of workflow id itself is lost."""
-    return ResultLostError(f"workflow {id}: its own result is lost: {why}", id)
+    err = ResultLostError(f"workflow {id}: its own result is lost: {why}", id)
+    err._why = why  # type: ignore[attr-defined]  # told again as a child's (_run_child_as)
+    return err
 
 
 def _lost_call_result(run_id: str, workflow: str, what: str, why: str) -> ResultLostError:
@@ -2490,7 +2492,7 @@ class Kairo:
         if current is None:
             raise KeyError(f"no workflow {name}")
         await self._plan_workflow()
-        await self.backend.run(
+        started = await self.backend.run(
             PLAN_WORKFLOW,
             _workflow_input(name, current, input),
             run_id=id,
@@ -2500,13 +2502,15 @@ class Kairo:
             **_gen_kw(parent_gen=up.kairod_gen),
         )
         try:
-            return await self._drive(id, name, input, parent, 0)
+            # Of the child run kairod made or checked: not a later run of its
+            # id (ADR 0103).
+            return await self._drive(id, name, input, parent, 0, started.get("generation") or "")
         except ResultLostError as e:
             if e.of_call or e.run_id != id:
                 raise
             # The child's own result is lost: to its parent, a call's (ADR
             # 0099): the parent is not failed, and the child not run again.
-            raise _lost_call_result(id, parent, "child workflow", "it finished, but kairo no longer keeps its result") from e
+            raise _lost_call_result(id, parent, "child workflow", getattr(e, "_why", "") or "it finished, but kairo no longer keeps its result") from e
 
     async def _run_as_reached(self, name: str, input: Any, id: str, parent: str | None = None, up: Context | None = None,
                               gen: str = "", parent_gen: str = "", reached: list[tuple[str, str]] | None = None,
