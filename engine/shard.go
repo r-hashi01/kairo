@@ -263,7 +263,6 @@ const (
 	mAttach
 	mDetach
 	mChildDone
-	mChildStarted // a child run started where an earlier run of its id was
 	mQueryChildren
 	mQueryGen     // a run's generation (ADR 0092)
 	mStored       // a result's large parts are stored (storeResult)
@@ -475,7 +474,14 @@ func (s *shard) handle(m *msg) {
 			cs = map[string]childRef{}
 			s.children[m.runID] = cs
 		}
-		_, existed := cs[m.child]
+		c, existed := cs[m.child]
+		if existed && c.done {
+			// The place an earlier run of the child's id left, finished (of
+			// this run of the parent's id, or another): this submission's
+			// now. One not finished is of the run of the id there, which
+			// answers for it.
+			existed = false
+		}
 		if !existed {
 			cs[m.child] = childRef{parentGen: r.gen}
 		}
@@ -491,19 +497,13 @@ func (s *shard) handle(m *msg) {
 		}
 	case mChildDone:
 		if cs := s.children[m.runID]; cs != nil {
-			if c, ok := cs[m.child]; ok && c.parentGen == m.gen {
+			if c, ok := cs[m.child]; ok {
 				c.done = true
 				cs[m.child] = c
 			}
 		}
 		if r := s.runs[m.runID]; r != nil && (childRef{parentGen: m.gen}).of(r.gen) {
 			s.driveReady(m.runID) // its own child: not one of an earlier run of its id
-		}
-	case mChildStarted:
-		if cs := s.children[m.runID]; cs != nil {
-			if c, ok := cs[m.child]; ok && (c.parentGen == m.gen || c.parentGen.legacy()) {
-				cs[m.child] = childRef{parentGen: m.gen}
-			}
 		}
 	case mLaneStart:
 		s.laneStart(m)

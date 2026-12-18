@@ -529,8 +529,8 @@ func (s *shard) addMarker(r *run, status string, kept bool, gen uint64, digest r
 //
 // The old run's place among its parent's children goes, but not r's: in
 // another run of the parent's id it is the old one's (ADR 0103); in the
-// same run (or one the old run kept no generation of) it is r's now, not
-// finished.
+// same run (or one the old run kept no generation of) it is r's now, taken
+// by its attach (or recovered for it).
 func (s *shard) forgetMarker(id string, r *run) {
 	d := s.doneLog
 	if d == nil {
@@ -546,9 +546,7 @@ func (s *shard) forgetMarker(id string, r *run) {
 		s.deleteKept([]keptRef{{id: id, gen: en.gen, lsn: en.lsn, run: en.run, known: en.known}})
 	}
 	if ok && en.parent != "" {
-		if en.parent == r.parent && (en.parentGen == r.parentGen || en.parentGen.legacy()) {
-			s.e.childStarted(r.parent, id, r.parentGen)
-		} else {
+		if en.parent != r.parent || !(childRef{parentGen: en.parentGen}).of(r.parentGen) {
 			s.e.detach(en.parent, id, en.parentGen)
 		}
 	}

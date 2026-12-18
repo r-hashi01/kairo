@@ -1067,6 +1067,9 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			sentParentGen, _ = genOf(req.ParentGen)
 			parentGenSent = true
 		}
+		if testBeforeAttach != nil {
+			testBeforeAttach(id)
+		}
 		var err error
 		attached, parentGen, err = e.attach(req.Parent, id, sentParentGen)
 		if err != nil {
@@ -1206,8 +1209,14 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			// Finished meanwhile: answered by its marker, as any finished
 			// run is (ADR 0103).
 			res, _, err := e.answerFinished(id, req, p, foundOfMarker(*r.marker))
-			if err != nil && attached {
-				e.detach(req.Parent, id, parentGen)
+			if attached {
+				// The place attach took is the finished run's if it is of
+				// the parent run attached to (ADR 0103); not, given back.
+				if (childRef{parentGen: r.marker.parentGen}).of(parentGen) {
+					e.childDone(req.Parent, id, parentGen)
+				} else {
+					e.detach(req.Parent, id, parentGen)
+				}
 			}
 			return res, err
 		}
@@ -1285,13 +1294,6 @@ func (e *Engine) childDone(parent, child string, parentGen runGen) {
 	if parent != "" {
 		e.shardFor(parent).inbox.Push(msg{kind: mChildDone, runID: parent, child: child, gen: parentGen})
 	}
-}
-
-// childStarted tells parent's run of generation parentGen that a new run
-// of child, its child, started in the place an earlier run of child's id
-// had: not finished (ADR 0103).
-func (e *Engine) childStarted(parent, child string, parentGen runGen) {
-	e.shardFor(parent).inbox.Push(msg{kind: mChildStarted, runID: parent, child: child, gen: parentGen})
 }
 
 // addRecoveredChild runs before shard loops start: child, of the parent
