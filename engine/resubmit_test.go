@@ -762,3 +762,39 @@ func TestGraphChildMarkerFormat(t *testing.T) {
 		t.Fatal("a graph run's marker without a parent is read")
 	}
 }
+
+// ADR 0103: a child that keeps no parent generation (made before it) is a
+// child of whatever run of its parent's id there is, after a restart as
+// before: listed and waited for. Its generation is not guessed.
+func TestChildWithoutAParentGenerationIsOfTheParentRunThere(t *testing.T) {
+	st := newSharedStorage()
+	start := func() *Engine {
+		e := newEngine(t, st.config())
+		mustPlan(t, e, workflowPlan)
+		mustPlan(t, e, sdkCallPlan)
+		if err := e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	e1 := start()
+	mustSubmit(t, e1, SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("parent", false)})
+	call, _ := e1.planForSubmit("kairo.call/act")
+	e1.Close()
+	g, _ := newRunGen()
+	m := &startMeta{RunID: "c", Gen: g, Parent: "p", Plan: call.Name, PlanHash: call.Hash, Tenant: "t", Tier: TierFile}
+	ev := encodeEvent(nil, "c", &core.Event{Kind: core.EvStart, At: time.Now().UnixMilli(), Data: json.RawMessage(`{"in":1}`)})
+	for _, r := range [][]byte{encodeStart(nil, m), ev} {
+		if err := st.sink("file-0").Append(wal.Frame(nil, r)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := start()
+	defer e.Close()
+	if kids, err := e.Children(context.Background(), "p"); err != nil || len(kids) != 1 {
+		t.Fatalf("children: %+v %v", kids, err)
+	}
+	if err := e.FinishWorkflow(context.Background(), "p", json.RawMessage(`{}`)); !errors.Is(err, ErrChildrenUnsettled) {
+		t.Fatalf("the parent finished with its child going on: %v", err)
+	}
+}

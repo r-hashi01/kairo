@@ -66,9 +66,10 @@ type shard struct {
 	// inputWaits: GetInput's replies for evicted runs being loaded for
 	// them (made on first use: no cost to runs nobody asks about).
 	inputWaits map[*run][]chan queryReply
-	// children is owned by the parent shard. The bool says the child is
-	// finished; closed rejects new children once terminal settlement starts.
-	children map[string]map[string]bool
+	// children is owned by the parent shard: the children of a parent's
+	// id, each of the parent run it was attached to; closed rejects new
+	// children once terminal settlement starts.
+	children map[string]map[string]childRef
 	closed   map[string]bool
 	// drives exists only for code workflows (ADR 0069).
 	drives map[string]*driveState
@@ -342,7 +343,7 @@ func newShard(e *Engine, id int, sinks [tierCount]wal.Sink, done wal.Sink) *shar
 		inbox:    mpsc.New[msg](),
 		runs:     map[string]*run{},
 		pins:     map[string]*run{},
-		children: map[string]map[string]bool{},
+		children: map[string]map[string]childRef{},
 		closed:   map[string]bool{},
 		drives:   map[string]*driveState{},
 		wheel:    timerwheel.New[timerRef](e.cfg.Now().UnixMilli()),
@@ -470,12 +471,12 @@ func (s *shard) handle(m *msg) {
 		}
 		cs := s.children[m.runID]
 		if cs == nil {
-			cs = map[string]bool{}
+			cs = map[string]childRef{}
 			s.children[m.runID] = cs
 		}
 		_, existed := cs[m.child]
 		if !existed {
-			cs[m.child] = false
+			cs[m.child] = childRef{parentGen: r.gen}
 		}
 		m.attachReply <- attachReply{added: !existed, gen: r.gen}
 	case mDetach:
@@ -487,8 +488,9 @@ func (s *shard) handle(m *msg) {
 		}
 	case mChildDone:
 		if cs := s.children[m.runID]; cs != nil {
-			if _, ok := cs[m.child]; ok {
-				cs[m.child] = true
+			if c, ok := cs[m.child]; ok {
+				c.done = true
+				cs[m.child] = c
 			}
 		}
 		s.driveReady(m.runID)
@@ -508,8 +510,11 @@ func (s *shard) handle(m *msg) {
 		m.genReply <- g
 	case mQueryChildren:
 		var ids []string
-		for id := range s.children[m.runID] {
-			ids = append(ids, id)
+		g, known := s.treeGen(m.runID)
+		for id, c := range s.children[m.runID] {
+			if !known || c.of(g) {
+				ids = append(ids, id)
+			}
 		}
 		sort.Strings(ids)
 		m.childrenReply <- ids
@@ -523,8 +528,8 @@ func (s *shard) handle(m *msg) {
 			m.errReply <- errLaneRefused
 			return
 		}
-		for _, done := range s.children[m.runID] {
-			if !done {
+		for _, c := range s.children[m.runID] {
+			if !c.done && c.of(r.gen) {
 				m.errReply <- ErrChildrenUnsettled
 				return
 			}

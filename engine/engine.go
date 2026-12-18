@@ -1282,15 +1282,17 @@ func (e *Engine) childDone(parent, child string) {
 	}
 }
 
-// addRecoveredChild runs before shard loops start.
-func (e *Engine) addRecoveredChild(parent, child string, done bool) {
+// addRecoveredChild runs before shard loops start: child, of the parent
+// run of generation parentGen (zero: not recorded), in whatever order the
+// shards recover the parent and its children.
+func (e *Engine) addRecoveredChild(parent, child string, parentGen runGen, done bool) {
 	s := e.shardFor(parent)
 	cs := s.children[parent]
 	if cs == nil {
-		cs = map[string]bool{}
+		cs = map[string]childRef{}
 		s.children[parent] = cs
 	}
-	cs[child] = done
+	cs[child] = childRef{parentGen: parentGen, done: done}
 }
 
 // Children returns the direct children of parent, in creation order.

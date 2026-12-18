@@ -352,3 +352,35 @@ func (s *shard) resume(m *msg) {
 func parentGenRefused(r *run, sent runGen) bool {
 	return !sent.legacy() && !r.parentGen.legacy() && sent != r.parentGen
 }
+
+// childRef is a child in its parent's index: of the parent run it was
+// attached to (zero: not recorded, a child made before ADR 0103), and
+// whether it finished.
+type childRef struct {
+	parentGen runGen
+	done      bool
+}
+
+// of: the child is of the parent run of generation g. One that keeps no
+// parent generation is of whatever run of its parent's id there is: it is
+// not guessed (ADR 0103).
+func (c childRef) of(g runGen) bool {
+	return c.parentGen.legacy() || c.parentGen == g
+}
+
+// treeGen is the generation of the run of id whose children are listed:
+// running, or finished and marked. known is false when there is none here.
+func (s *shard) treeGen(id string) (runGen, bool) {
+	if r := s.runs[id]; r != nil {
+		return r.gen, true
+	}
+	if d := s.doneLog; d != nil {
+		d.idx.mu.RLock()
+		en, ok := d.idx.m[id]
+		d.idx.mu.RUnlock()
+		if ok && en.known {
+			return en.run, true
+		}
+	}
+	return runGen{}, false
+}

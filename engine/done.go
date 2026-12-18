@@ -503,10 +503,11 @@ func (s *shard) addMarker(r *run, status string, kept bool, gen uint64, digest r
 	d := s.doneLog
 	m := marker{runID: r.id, parent: r.parent, workflow: r.workflow, meta: r.meta, creationOrder: r.creationOrder, created: r.created, updated: r.updated,
 		at: s.now, status: status, kept: kept, gen: gen, run: r.gen, known: true, digest: digest}
-	if digest.form != 0 {
-		m.parentGen = r.parentGen // a run of an SDK's plan (ADR 0103)
-	} else if r.parent != "" {
+	if digest.form == 0 && r.parent != "" {
 		m.graph = true // a graph run with a parent (ADR 0104)
+	}
+	if digest.form != 0 || m.graph {
+		m.parentGen = r.parentGen // the parent run it was attached to (ADR 0103)
 	}
 	d.buf = wal.Frame(d.buf, encodeMarker(nil, m))
 	d.lsn++
@@ -695,7 +696,7 @@ func (s *shard) recoverMarkers() error {
 		}
 		d.idx.m[m.runID] = doneFromMarker(m, lsn)
 		if m.parent != "" {
-			s.e.addRecoveredChild(m.parent, m.runID, true)
+			s.e.addRecoveredChild(m.parent, m.runID, m.parentGen, true)
 		}
 		d.order = append(d.order, doneRef{id: m.runID, at: m.at, lsn: lsn})
 		return nil
