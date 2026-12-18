@@ -1347,7 +1347,9 @@ export interface RunStart {
 	guardParent?: boolean;
 	/**
 	 * For a run a workflow's drive makes: the generation of the parent run it
-	 * drives. The run is made only under that run (ADR 0097; embedded).
+	 * drives. The run is made only under that run (ADR 0097; embedded). On
+	 * kairod, kairod's generation of the parent run, which kairod makes and
+	 * reaches the run under (ADR 0103).
 	 */
 	parentGen?: string;
 	/**

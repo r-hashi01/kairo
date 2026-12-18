@@ -25,8 +25,11 @@ type Context struct {
 	k  *Kairo
 	id string
 	// gen is the generation of the run of id driven (ADR 0097; embedded).
-	gen    string
-	replay *replayDrive
+	gen string
+	// kairodGen: on kairod, the generation of the run driven, sent as the
+	// parent generation of the runs it makes or reaches (ADR 0103).
+	kairodGen string
+	replay    *replayDrive
 	// lane names a branch of Parallel: its calls' ids carry it, so that
 	// branches running at once number their calls without racing.
 	lane string
@@ -96,7 +99,22 @@ func (c *Context) lostCall(runID string, err error) error {
 	switch {
 	case errors.Is(err, errStaleRun):
 		reason = ReasonRunReplaced
-		if c.k.remote != nil || c.gen == "" {
+		if c.k.remote != nil {
+			// On kairod: the call's result is another run's of its id
+			// (ADR 0103), unless the workflow's own run is gone too.
+			if c.kairodGen == "" {
+				return err
+			}
+			own, gerr := c.k.runs.get(c, c.id)
+			if errors.Is(gerr, ErrUnknownRun) || gerr == nil && own.kairodGen != c.kairodGen {
+				return err
+			}
+			if gerr != nil {
+				return gerr
+			}
+			break
+		}
+		if c.gen == "" {
 			return err
 		}
 		if _, gerr := c.k.rt.getGen(c, c.id, c.gen); gerr != nil {
@@ -269,7 +287,7 @@ func Child[O any](ctx *Context, name string, in any) (O, error) {
 			out, err = ctx.replay.call(ctx, id, "workflow", name, q, raw)
 		}
 	} else if err = ctx.keepsToRecord(id, true); err == nil {
-		out, err = ctx.k.runChildAs(ctx, name, raw, id, ctx.id, ctx.gen, ctx.cancelled)
+		out, err = ctx.k.runChildAs(ctx, name, raw, id, ctx.id, ctx.parentGen(), ctx.cancelled)
 		if refused(err) && !retryWorkflow(err) {
 			// The child reached was started for another request (ADR 0099),
 			// or is not driven here by its call-id rule (ADR 0101); one its
@@ -312,7 +330,7 @@ func Parallel(ctx *Context, fns ...func(ctx *Context) error) error {
 		if ctx.lane != "" {
 			lane = ctx.lane + "." + lane
 		}
-		branch := &Context{Context: ctx.Context, k: ctx.k, id: ctx.id, gen: ctx.gen, replay: ctx.replay, lane: lane, seen: map[string]int{}, cancelled: ctx.cancelled, root: root, div: ctx.div}
+		branch := &Context{Context: ctx.Context, k: ctx.k, id: ctx.id, gen: ctx.gen, kairodGen: ctx.kairodGen, replay: ctx.replay, lane: lane, seen: map[string]int{}, cancelled: ctx.cancelled, root: root, div: ctx.div}
 		if replayPass {
 			branch.replayPass.Store(true)
 		}
@@ -334,4 +352,14 @@ func Parallel(ctx *Context, fns ...func(ctx *Context) error) error {
 		}
 	}
 	return nil
+}
+
+// parentGen is the generation of the run driven, as the runs it makes or
+// reaches name their parent's: embedded, the store's (ADR 0097); on kairod,
+// kairod's (ADR 0103).
+func (c *Context) parentGen() string {
+	if c.k.remote != nil {
+		return c.kairodGen
+	}
+	return c.gen
 }

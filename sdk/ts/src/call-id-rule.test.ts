@@ -98,6 +98,7 @@ describe('the call-id rule of a start record (ADR 0101)', () => {
 		const backend = new HttpBackend();
 		const sent: unknown[] = [];
 		(backend as unknown as { registerPlan: () => Promise<void> }).registerPlan = async () => {};
+		(backend.client as unknown as { features: () => Promise<unknown> }).features = async () => ({ resubmission_check: 1 });
 		(backend.client as unknown as { run: (plan: string, input: unknown) => Promise<unknown> }).run = async (plan, input) => {
 			if (plan === WORKFLOW_PLAN.name) sent.push(input);
 			throw new Error('sent');
