@@ -31,19 +31,29 @@
                 "wake" (a parent's drive), "attach", "detach", "done" (a
                 child's place among a parent run's children), "drive".
      Response   what was answered to an operation: [op, kind, reason,
-                truth]. kind "ok", "refused" or "error"; reason the one
-                given; truth the set of reasons true when it was answered
-                (so a refusal is justified when its reason is in it).
+                allowed]. kind "ok", "refused" or "error"; reason the one
+                given ("" for "ok"); allowed the answers the truth allows
+                then, as a set of [kind, reason]: a model computes it from
+                the truth (the run's start request against the one
+                submitted, its parent run, the unsettled children, the
+                kept result), never from its decision rules. A success is
+                an answer too: one the truth does not allow (a request
+                taken that differs from the run's) is not justified.
      Cleanup    a removal of what an expired or replaced run left:
                 [expired, changed]: the run whose records went, and the
                 runs whose observable facts it changed.
-     Verdict    a judgment of a record: [record, verdict, restarted]
-                (restarted: made after a restart, from what was
-                recovered).
+     Verdict    a judgment of a record: [record, cond, verdict, restarted]:
+                cond is what the record was judged against (the request
+                and the parent named, with its generation); restarted
+                whether it was made after a restart, from what was
+                recovered. The same record judged against another cond may
+                rightly be judged otherwise.
      Reach      a replay reaching a call or child of its own run with the
-                same request: [run, finished, took, effects]: finished
-                whether the call had a confirmed result there, took what
-                the replay got ("result", "none", "error"), effects how
+                same request: [run, finished, kept, took, value, effects]:
+                finished whether the call had a confirmed result there,
+                kept that result (a value a model can tell apart from
+                others' results), took what the replay got ("result",
+                "none", "error"), value the result it got, effects how
                 many effects the reach caused. *)
 EXTENDS Naturals, FiniteSets
 
@@ -87,23 +97,29 @@ Consistent(live, seen, waits, starts, current, finished) ==
 \* same order; obs and shadow are the observable parts of the two.
 NoEffect(obs, shadow) == obs = shadow
 
-\* A refusal or an error is justified: its reason was true then (no unsettled
-\* child when a finish is refused for one is not; a kept result when "driven
-\* elsewhere" is answered is not).
-Justified(responses) == \A r \in responses : r.kind # "ok" => r.reason \in r.truth
+\* Every answer is one the truth allows then: a success (a resubmission taken
+\* though its request differs from the run's is not), a refusal or an error
+\* (a finish refused for unsettled children with none is not; "driven
+\* elsewhere" with a kept result and no other driver is not).
+Answer(kind, reason) == [kind |-> kind, reason |-> reason]
+Justified(responses) == \A r \in responses : Answer(r.kind, r.reason) \in r.allowed
 
 \* Reuse of a confirmed result: a replay that reaches a call of its own run
-\* with the same request, finished there, takes its result and causes no
-\* effect again.
-Reused(reaches) == \A r \in reaches : r.finished => (r.took = "result" /\ r.effects = 0)
+\* with the same request, finished there, takes that result (the one kept,
+\* not another) and causes no effect again.
+Reused(reaches) ==
+    \A r \in reaches : r.finished => (r.took = "result" /\ r.value = r.kept /\ r.effects = 0)
 
 \* Cleanup is local: removing what an expired or replaced run left changes
 \* no other run.
 Local(cleanups) == \A x \in cleanups : x.changed \subseteq {x.expired}
 
-\* A judgment of a record does not change across a restart.
+\* A judgment of a record against the same conditions does not change across
+\* a restart. Against other conditions (another request, another parent
+\* named) it may rightly differ.
 Stable(verdicts) ==
-    \A v1, v2 \in verdicts : v1.record = v2.record => v1.verdict = v2.verdict
+    \A v1, v2 \in verdicts :
+        (v1.record = v2.record /\ v1.cond = v2.cond) => v1.verdict = v2.verdict
 
 ----------------------------------------------------------------------------
 (* Progress (section 8): under the fairness a model states (drives, hand-
