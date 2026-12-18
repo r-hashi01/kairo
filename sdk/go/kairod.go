@@ -395,19 +395,23 @@ func (m *remote) run(ctx context.Context, plan string, input any, runID string, 
 	if spec.initialSignal != nil {
 		body["initial_signal"] = spec.initialSignal
 	}
-	var out struct {
+	type submitted struct {
 		RunID    string `json:"run_id"`
 		Existing bool   `json:"existing"`
+		// Generation: of the run made, or found and checked (ADR 0103).
+		Generation string `json:"generation"`
 	}
+	var out submitted
 	backoff := 50 * time.Millisecond
 	attempt := 0
 	for {
-		out = struct {
-			RunID    string `json:"run_id"`
-			Existing bool   `json:"existing"`
-		}{}
+		out = submitted{}
 		status, err := m.call(ctx, http.MethodPost, "/v1/runs", body, &out)
 		if err == nil && status != http.StatusGatewayTimeout {
+			if spec.genOut != nil {
+				// Its result is that run's, not a later run's of the id.
+				*spec.genOut = out.Generation
+			}
 			return out.Existing, nil
 		}
 		minimum := time.Duration(0)
@@ -486,6 +490,29 @@ type remoteInfo struct {
 
 type remoteReview struct {
 	Act uint32 `json:"act"`
+}
+
+// ofGen is read (get or a wait of a run), of the run of generation gen
+// only ("": any): another run of the id is errStaleRun.
+func (m *remote) ofGen(read func(context.Context, string) (RunInfo, error), gen string) func(context.Context, string) (RunInfo, error) {
+	return func(ctx context.Context, id string) (RunInfo, error) {
+		ri, err := read(ctx, id)
+		if err == nil {
+			err = ofKairodGen(ri, gen)
+		}
+		return ri, err
+	}
+}
+
+// ofKairodGen is nil if ri is of the run of generation gen on kairod ("":
+// not known, any run), errStaleRun if it is another run of its id: one made
+// once the run submitted finished and its id was free again. That run's
+// result is not the one submitted for (ADR 0103, decision 2).
+func ofKairodGen(ri RunInfo, gen string) error {
+	if gen != "" && ri.kairodGen != gen {
+		return errStaleRun
+	}
+	return nil
 }
 
 func (ri remoteInfo) info() RunInfo {

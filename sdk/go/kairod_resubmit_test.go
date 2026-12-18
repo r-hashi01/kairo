@@ -11,8 +11,11 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/r-hashi01/kairo/engine"
 	kairo "github.com/r-hashi01/kairo/sdk/go"
 )
 
@@ -182,5 +185,404 @@ func TestKairodDriveGivenForAnotherRunIsStopped(t *testing.T) {
 	defer ran.Unlock()
 	if runs != 0 {
 		t.Fatalf("the function ran %d times", runs)
+	}
+}
+
+// holdProxy forwards to kairod, holding one request the test picks (hold)
+// until it is released: before it is forwarded, or once kairod answered it.
+// Whatever the test does meanwhile comes between.
+type holdProxy struct {
+	*httptest.Server
+	mu     sync.Mutex
+	pick   func(r *http.Request, body map[string]any) bool
+	before bool
+	held   chan struct{}
+	free   chan struct{}
+	posted []map[string]any // the submissions, in order
+}
+
+func newHoldProxy(t *testing.T, target string) *holdProxy {
+	t.Helper()
+	u, err := url.Parse(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp := &holdProxy{}
+	rp := httputil.NewSingleHostReverseProxy(u)
+	rp.ModifyResponse = func(resp *http.Response) error {
+		if resp.Request.Header.Get("X-Test-Hold") != "" {
+			hp.wait()
+		}
+		return nil
+	}
+	hp.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m map[string]any
+		if r.Method == http.MethodPost {
+			b, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(b))
+			_ = json.Unmarshal(b, &m)
+		}
+		hp.mu.Lock()
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/runs" {
+			hp.posted = append(hp.posted, m)
+		}
+		picked, before := hp.pick != nil && hp.pick(r, m), hp.before
+		if picked {
+			hp.pick = nil
+		}
+		hp.mu.Unlock()
+		if picked && before {
+			hp.wait()
+		} else if picked {
+			r.Header.Set("X-Test-Hold", "1")
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(hp.Close)
+	return hp
+}
+
+func (hp *holdProxy) wait() {
+	hp.mu.Lock()
+	held, free := hp.held, hp.free
+	hp.mu.Unlock()
+	close(held)
+	<-free
+}
+
+// hold holds the next request pick takes, before it is forwarded or once
+// kairod answered it: held is closed then, and release lets it go on.
+func (hp *holdProxy) hold(before bool, pick func(*http.Request, map[string]any) bool) (held <-chan struct{}, release func()) {
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	hp.pick, hp.before = pick, before
+	hp.held, hp.free = make(chan struct{}), make(chan struct{})
+	free := hp.free
+	return hp.held, sync.OnceFunc(func() { close(free) })
+}
+
+// submitted picks the submission of run id.
+func submitted(id string) func(*http.Request, map[string]any) bool {
+	return func(r *http.Request, b map[string]any) bool {
+		return r.Method == http.MethodPost && r.URL.Path == "/v1/runs" && b["run_id"] == id
+	}
+}
+
+// submitRaw submits body to kairod as is.
+func submitRaw(t *testing.T, target string, body map[string]any) {
+	t.Helper()
+	b, _ := json.Marshal(body)
+	resp, err := http.Post(target+"/v1/runs", "application/json", bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		t.Fatalf("submit %v: %s", body, resp.Status)
+	}
+}
+
+// waitRaw waits on kairod for run id to finish.
+func waitRaw(t *testing.T, target, id string) {
+	t.Helper()
+	resp, err := http.Get(target + "/v1/runs/" + url.PathEscape(id) + "/wait?timeout=60s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("wait %s: %s", id, resp.Status)
+	}
+}
+
+// kairodWithClock is kairod on one shard keeping one recent run, its clock
+// skew's: a run's marker expires when skew passes IdempotencyTTL.
+func kairodWithClock(t *testing.T, skew *atomic.Int64) (url, sock string) {
+	t.Helper()
+	return startKairodWith(t, engine.Config{Shards: 1, RecentRuns: 1, Now: func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }})
+}
+
+// ADR 0103, decision 2: Run returns the result of the run kairod made or
+// checked its request with, not another's. The run of the id finished, and
+// its id was made again (its marker expired), while a resubmission was
+// between kairod's answer and the result: ResultLostError, in both modes,
+// wherever the result is read.
+func TestKairodRunResultIsOfTheRunChecked(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mode   kairo.Mode
+		before bool
+		pick   func(*http.Request, map[string]any) bool
+		submit bool // Submit, not Run
+	}{
+		{"answered/suspend", kairo.Suspend, false, submitted("wf"), false},
+		{"answered/submit", kairo.Suspend, false, submitted("wf"), true},
+		{"answered/wait", kairo.Wait, false, submitted("wf"), false},
+		{"driven", kairo.Suspend, true, func() func(*http.Request, map[string]any) bool {
+			n := 0 // the second read of its input: the drive's, after Run's
+			return func(r *http.Request, _ map[string]any) bool {
+				if r.Method == http.MethodGet && r.URL.Path == "/v1/runs/wf" && r.URL.Query().Get("input") == "true" {
+					n++
+				}
+				return n == 2
+			}
+		}(), false},
+		{"awaited", kairo.Wait, true, func(r *http.Request, _ map[string]any) bool {
+			return r.Method == http.MethodGet && r.URL.Path == "/v1/runs/wf/wait"
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var skew atomic.Int64
+			target, sock := kairodWithClock(t, &skew)
+			hp := newHoldProxy(t, target)
+			ctx := context.Background()
+			connect := func() *kairo.Kairo {
+				k, err := kairo.Connect(ctx, hp.URL, sock, kairo.Options{Mode: tc.mode})
+				if err != nil {
+					t.Fatal(err)
+				}
+				kairo.Workflow(k, "echo", func(_ *kairo.Context, in string) (string, error) { return in, nil })
+				if err := k.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return k
+			}
+			// The first run, by another process: closed, nothing of it goes
+			// on through the proxy once the request is held.
+			k := connect()
+			if out, err := kairo.Run[string](ctx, k, "echo", "first", kairo.WithID("wf")); err != nil || out != "first" {
+				t.Fatalf("first: %q %v", out, err)
+			}
+			k.Close()
+			k = connect()
+			defer k.Close()
+			run := func(id, in string) (string, error) { return kairo.Run[string](ctx, k, "echo", in, kairo.WithID(id)) }
+			held, release := hp.hold(tc.before, tc.pick)
+			defer release()
+			type result struct {
+				out string
+				err error
+			}
+			again := make(chan result, 1)
+			go func() {
+				if tc.submit {
+					_, err := k.Submit(ctx, "echo", "first", kairo.WithID("wf"))
+					again <- result{"", err}
+					return
+				}
+				out, err := run("wf", "first")
+				again <- result{out, err}
+			}()
+			select {
+			case <-held: // checked with the first run
+			case r := <-again:
+				t.Fatalf("not held: %q %v", r.out, r.err)
+			}
+			if out, err := run("other", "evict"); err != nil || out != "evict" {
+				t.Fatalf("other: %q %v", out, err)
+			}
+			skew.Add(int64(25 * time.Hour)) // wf's marker expires
+			if out, err := run("wf", "second"); err != nil || out != "second" {
+				t.Fatalf("second: %q %v", out, err)
+			}
+			release()
+			if r := <-again; !errors.Is(r.err, kairo.ErrResultLost) {
+				t.Fatalf("the resubmission checked with the first run returned %q, %v", r.out, r.err)
+			}
+		})
+	}
+}
+
+// ADR 0103, decision 2: so too for a call a workflow's replay reaches: its
+// result is the call's run kairod checked, not a later run of its id: the
+// call's result is lost, in both modes.
+func TestKairodCallResultIsOfTheRunChecked(t *testing.T) {
+	for _, mode := range []kairo.Mode{kairo.Suspend, kairo.Wait} {
+		t.Run(map[kairo.Mode]string{kairo.Suspend: "suspend", kairo.Wait: "wait"}[mode], func(t *testing.T) {
+			var skew atomic.Int64
+			target, sock := kairodWithClock(t, &skew)
+			hp := newHoldProxy(t, target)
+			ctx := context.Background()
+			var mu sync.Mutex
+			var saw []string               // the call's results the workflow went on with
+			lost := make(chan error, 1)    // what the call gave instead
+			made1 := make(chan struct{})   // the first drive went on with the call's result
+			wentOn := make(chan string, 1) // a later drive went on with a result
+			connect := func() *kairo.Kairo {
+				k, err := kairo.Connect(ctx, hp.URL, sock, kairo.Options{Mode: mode})
+				if err != nil {
+					t.Fatal(err)
+				}
+				kairo.Action(k, "act", kairo.Unprotected, func(_ *kairo.TaskContext, in string) (string, error) { return "did " + in, nil })
+				kairo.Workflow(k, "echo", func(_ *kairo.Context, in string) (string, error) { return in, nil })
+				kairo.Workflow(k, "w", func(ctx *kairo.Context, _ any) (string, error) {
+					x, err := kairo.Call[string](ctx, "act", "x")
+					if err != nil {
+						select {
+						case lost <- err:
+						default:
+						}
+						return "", err
+					}
+					mu.Lock()
+					if saw = append(saw, x); len(saw) == 1 {
+						close(made1)
+					} else {
+						select {
+						case wentOn <- x:
+						default:
+						}
+					}
+					mu.Unlock()
+					return kairo.WaitFor[string](ctx, "go")
+				})
+				if err := k.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return k
+			}
+			k := connect()
+			defer func() { k.Close() }()
+			// The first drive makes the call, and waits.
+			if mode == kairo.Suspend {
+				if _, err := kairo.Run[string](ctx, k, "w", nil, kairo.WithID("wf")); !errors.Is(err, kairo.ErrSuspended) {
+					t.Fatalf("first drive: %v", err)
+				}
+			} else if _, err := k.Submit(ctx, "w", nil, kairo.WithID("wf")); err != nil {
+				t.Fatal(err)
+			}
+			<-made1
+			hp.mu.Lock()
+			var call map[string]any
+			for _, b := range hp.posted {
+				if b["plan"] == "kairo.call/act" {
+					call = b
+				}
+			}
+			hp.mu.Unlock()
+			if call == nil {
+				t.Fatal("the call was not submitted")
+			}
+			callID, _ := call["run_id"].(string)
+			// The next drive replays the call: in suspend mode Run's, in wait
+			// mode another process's, once this one stopped and handed the
+			// workflow back.
+			held, release := hp.hold(false, submitted(callID))
+			defer release()
+			if mode == kairo.Suspend {
+				go func() { _, _ = kairo.Run[string](ctx, k, "w", nil, kairo.WithID("wf")) }()
+			} else {
+				k.Close()
+				k = connect()
+			}
+			<-held // the replay's call, checked with the call's run, answered
+			if out, err := kairo.Run[string](ctx, k, "echo", "evict", kairo.WithID("other")); err != nil || out != "evict" {
+				t.Fatalf("other: %q %v", out, err)
+			}
+			skew.Add(int64(25 * time.Hour)) // the call's marker expires
+			made := map[string]any{"input": map[string]any{"in": "y"}}
+			for key, v := range call {
+				if key != "parent" && key != "parent_gen" && key != "input" {
+					made[key] = v
+				}
+			}
+			submitRaw(t, target, made) // another run of the call's id, for another input
+			waitRaw(t, target, callID)
+			release()
+			var err error
+			select {
+			case err = <-lost:
+			case x := <-wentOn:
+				t.Fatalf("the replay went on with the call's result %q", x)
+			}
+			var rl *kairo.ResultLostError
+			if !errors.As(err, &rl) || rl.Call != callID || rl.Workflow != "wf" || rl.Reason != kairo.ReasonRunReplaced {
+				t.Fatalf("the call gave %v", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(saw) != 1 {
+				t.Fatalf("the workflow went on with the call's results %v", saw)
+			}
+		})
+	}
+}
+
+// ADR 0103, decision 2: nor does Run drive a later run of the id, given it
+// to drive once the run checked finished and the id was made again: its
+// function is not run for it with this request's input.
+func TestKairodRunDrivesOnlyTheRunChecked(t *testing.T) {
+	var skew atomic.Int64
+	target, sock := kairodWithClock(t, &skew)
+	hp := newHoldProxy(t, target)
+	ctx := context.Background()
+	k, err := kairo.Connect(ctx, hp.URL, sock, kairo.Options{Mode: kairo.Suspend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	var mu sync.Mutex
+	var ran []string // the inputs the function ran with
+	kairo.Workflow(k, "echo", func(_ *kairo.Context, in string) (string, error) { return in, nil })
+	kairo.Workflow(k, "w", func(ctx *kairo.Context, in string) (string, error) {
+		mu.Lock()
+		ran = append(ran, in)
+		mu.Unlock()
+		s, err := kairo.WaitFor[string](ctx, "go")
+		return in + "/" + s, err
+	})
+	if err := k.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kairo.Run[string](ctx, k, "w", "first", kairo.WithID("wf")); !errors.Is(err, kairo.ErrSuspended) {
+		t.Fatalf("first: %v", err)
+	}
+	var first map[string]any
+	hp.mu.Lock()
+	for _, b := range hp.posted {
+		if b["run_id"] == "wf" {
+			first = b
+		}
+	}
+	hp.mu.Unlock()
+	held, release := hp.hold(true, func(r *http.Request, _ map[string]any) bool {
+		return r.Method == http.MethodPost && r.URL.Path == "/v1/workflow-drives/claim"
+	})
+	defer release()
+	again := make(chan error, 1)
+	go func() { _, err := kairo.Run[string](ctx, k, "w", "first", kairo.WithID("wf")); again <- err }()
+	select {
+	case <-held: // checked with the first run, unfinished: about to be claimed
+	case err := <-again:
+		t.Fatalf("not held: %v", err)
+	}
+	if err := k.Signal(ctx, "wf", "go", "s"); err != nil { // the first run finishes
+		t.Fatal(err)
+	}
+	waitRaw(t, target, "wf")
+	if out, err := kairo.Run[string](ctx, k, "echo", "evict", kairo.WithID("other")); err != nil || out != "evict" {
+		t.Fatalf("other: %q %v", out, err)
+	}
+	skew.Add(int64(25 * time.Hour)) // wf's marker expires
+	second := map[string]any{}
+	for key, v := range first {
+		second[key] = v
+	}
+	in, _ := json.Marshal(first["input"])
+	var wi map[string]any
+	_ = json.Unmarshal(in, &wi)
+	wi["input"] = "second"
+	second["input"] = wi
+	submitRaw(t, target, second) // a later run of wf, not driven yet
+	release()
+	if err := <-again; !errors.Is(err, kairo.ErrResultLost) {
+		t.Fatalf("the resubmission checked with the first run: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, in := range ran {
+		if in != "first" {
+			t.Fatalf("the function ran with %v", ran)
+		}
 	}
 }

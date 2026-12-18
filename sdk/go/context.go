@@ -99,7 +99,22 @@ func (c *Context) lostCall(runID string, err error) error {
 	switch {
 	case errors.Is(err, errStaleRun):
 		reason = ReasonRunReplaced
-		if c.k.remote != nil || c.gen == "" {
+		if c.k.remote != nil {
+			// On kairod: the call's result is another run's of its id
+			// (ADR 0103), unless the workflow's own run is gone too.
+			if c.kairodGen == "" {
+				return err
+			}
+			own, gerr := c.k.runs.get(c, c.id)
+			if errors.Is(gerr, ErrUnknownRun) || gerr == nil && own.kairodGen != c.kairodGen {
+				return err
+			}
+			if gerr != nil {
+				return gerr
+			}
+			break
+		}
+		if c.gen == "" {
 			return err
 		}
 		if _, gerr := c.k.rt.getGen(c, c.id, c.gen); gerr != nil {

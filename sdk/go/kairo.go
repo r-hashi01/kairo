@@ -1082,13 +1082,15 @@ func lostRun(id string, err error) error {
 	return err
 }
 
-// awaitGen is await of the run of id of generation gen (embedded; "": the
-// run of id now).
+// awaitGen is await of the run of id of generation gen ("": the run of id
+// now; on kairod, the generation kairod gave).
 func (k *Kairo) awaitGen(ctx context.Context, id, gen string) (json.RawMessage, error) {
 	get, waitDone := k.runs.get, k.runs.waitDone
 	if gen != "" && k.remote == nil {
 		get = func(ctx context.Context, id string) (RunInfo, error) { return k.rt.getGen(ctx, id, gen) }
 		waitDone = func(ctx context.Context, id string) (RunInfo, error) { return k.rt.waitDoneGen(ctx, id, gen) }
+	} else if gen != "" {
+		get, waitDone = k.remote.ofGen(k.runs.get, gen), k.remote.ofGen(k.runs.waitDone, gen)
 	}
 	if k.mode == Suspend {
 		ri, err := get(ctx, id)
@@ -1246,8 +1248,11 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 				}
 			} else {
 				ri, getErr := k.runs.getInput(ctx, o.id)
+				if getErr == nil {
+					getErr = ofKairodGen(ri, gen) // the run kairod checked
+				}
 				if getErr != nil {
-					return "", 0, nil, "", "", getErr
+					return "", 0, nil, "", "", lostRun(o.id, getErr)
 				}
 				if err := joinable(o.id, ri); err != nil {
 					return "", 0, nil, "", "", err
@@ -1266,10 +1271,16 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 // expired lease when it stopped otherwise (a tick takes it up).
 //
 // Embedded, gen is the generation of the run of id to drive ("": the run
-// of id now; ADR 0097).
+// of id now; ADR 0097); on kairod, the generation kairod gave.
 func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMessage, parent string, token int32) (json.RawMessage, error) {
 	if k.remote != nil {
+		// On kairod, gen ("": any) is the run kairod made or checked for
+		// this request: neither the result nor the drive of a later run of
+		// the id is this one's (ADR 0103).
 		ri, getErr := k.runs.getInput(ctx, id)
+		if getErr == nil {
+			getErr = ofKairodGen(ri, gen)
+		}
 		if getErr != nil {
 			return nil, getErr
 		}
@@ -1282,6 +1293,10 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 		}
 		if claim == nil {
 			return nil, errDrivenElsewhere
+		}
+		if gen != "" && claim.Run.Generation != gen {
+			_ = k.remote.release(context.Background(), *claim, true) // a later run's, for its own driver
+			return nil, errStaleRun
 		}
 		k.remote.hold(*claim)
 		res, err := k.runAs(ctx, name, in, id, parent, nil, "", "", claim.Run.Generation)
@@ -1963,6 +1978,8 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 	waitDone := k.runs.waitDone
 	if k.remote == nil && made != "" {
 		waitDone = func(ctx context.Context, id string) (RunInfo, error) { return k.rt.waitDoneGen(ctx, id, made) }
+	} else if made != "" {
+		waitDone = k.remote.ofGen(waitDone, made)
 	}
 	var r RunInfo
 	if k.mode == Suspend {
@@ -1976,7 +1993,7 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 				r, err = k.runs.get(c, runID)
 			}
 		} else {
-			r, err = k.runs.waitQuiescent(c, runID)
+			r, err = k.remote.ofGen(k.runs.waitQuiescent, made)(c, runID)
 			k.remote.noteNext(r.nextAt)
 		}
 		if err != nil {
