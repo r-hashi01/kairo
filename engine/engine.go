@@ -1067,6 +1067,9 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			sentParentGen, _ = genOf(req.ParentGen)
 			parentGenSent = true
 		}
+		if testBeforeAttach != nil {
+			testBeforeAttach(id)
+		}
 		var err error
 		attached, parentGen, err = e.attach(req.Parent, id, sentParentGen)
 		if err != nil {
@@ -1089,7 +1092,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		// No generation, no new run: its records could not be told from
 		// another run's with the same id (ADR 0092).
 		if attached {
-			e.detach(req.Parent, id)
+			e.detach(req.Parent, id, parentGen)
 		}
 		return SubmitResult{}, fmt.Errorf("engine: drawing the run's generation: %w", err)
 	}
@@ -1099,7 +1102,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		order, err := e.nextCreationOrder()
 		if err != nil {
 			if attached {
-				e.detach(req.Parent, id)
+				e.detach(req.Parent, id, parentGen)
 			}
 			return SubmitResult{}, err
 		}
@@ -1111,10 +1114,10 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		// no place in a queue, unless it is not that lane's to answer.
 		if res, err, proceed := e.answerOnStoppedLane(ctx, sh, id, req.Parent, sentParentGen, tier, generated); !proceed {
 			if err == nil && res.Existing {
-				return e.answerFound(ctx, req, p, tier, id, generated, attached, found{gen: res.gen, sdk: res.sdk})
+				return e.answerFound(ctx, req, p, tier, id, generated, attached, parentGen, found{gen: res.gen, sdk: res.sdk})
 			}
 			if err != nil && attached && !errors.Is(err, ErrUnconfirmed) {
-				e.detach(req.Parent, id)
+				e.detach(req.Parent, id, parentGen)
 			}
 			return res, err
 		}
@@ -1123,7 +1126,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 	ticket, err := e.adm.Admit(req.Tenant, func() { active <- struct{}{} })
 	if err != nil {
 		if attached {
-			e.detach(req.Parent, id)
+			e.detach(req.Parent, id, parentGen)
 		}
 		return SubmitResult{}, err
 	}
@@ -1135,7 +1138,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			e.adm.Release(req.Tenant)
 		}
 		if attached {
-			e.detach(req.Parent, id)
+			e.detach(req.Parent, id, parentGen)
 		}
 		return SubmitResult{}, ErrNotAccepted
 	case <-e.fenced:
@@ -1159,10 +1162,10 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			return e.submitID(ctx, req, p, tier, id, generated)
 		}
 		if err == nil && res.Existing {
-			return e.answerFound(ctx, req, p, tier, id, generated, attached, found{gen: res.gen, sdk: res.sdk})
+			return e.answerFound(ctx, req, p, tier, id, generated, attached, parentGen, found{gen: res.gen, sdk: res.sdk})
 		}
 		if err != nil && attached && !errors.Is(err, ErrUnconfirmed) {
-			e.detach(req.Parent, id)
+			e.detach(req.Parent, id, parentGen)
 		}
 		return res, err
 	}
@@ -1179,7 +1182,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		if startErr != nil {
 			e.adm.Release(req.Tenant)
 			if attached {
-				e.detach(req.Parent, id)
+				e.detach(req.Parent, id, parentGen)
 			}
 			return SubmitResult{}, startErr
 		}
@@ -1192,13 +1195,13 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 				return SubmitResult{RunID: id}, r.err
 			}
 			if attached {
-				e.detach(req.Parent, id)
+				e.detach(req.Parent, id, parentGen)
 			}
 			return SubmitResult{}, r.err
 		}
 		if r.collision {
 			if attached {
-				e.detach(req.Parent, id)
+				e.detach(req.Parent, id, parentGen)
 			}
 			return SubmitResult{}, errGeneratedRunIDCollision
 		}
@@ -1206,20 +1209,26 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			// Finished meanwhile: answered by its marker, as any finished
 			// run is (ADR 0103).
 			res, _, err := e.answerFinished(id, req, p, foundOfMarker(*r.marker))
-			if err != nil && attached {
-				e.detach(req.Parent, id)
+			if attached {
+				// The place attach took is the finished run's if it is of
+				// the parent run attached to (ADR 0103); not, given back.
+				if (childRef{parentGen: r.marker.parentGen}).of(parentGen) {
+					e.childDone(req.Parent, id, parentGen)
+				} else {
+					e.detach(req.Parent, id, parentGen)
+				}
 			}
 			return res, err
 		}
 		if r.existing {
-			return e.answerFound(ctx, req, p, tier, id, generated, attached, found{gen: r.gen, sdk: r.check})
+			return e.answerFound(ctx, req, p, tier, id, generated, attached, parentGen, found{gen: r.gen, sdk: r.check})
 		}
 		return SubmitResult{RunID: id, Existing: r.existing, Generation: r.gen.public()}, nil
 	case <-ctx.Done():
 		if startTicket != nil && startTicket.Cancel() {
 			e.adm.Release(req.Tenant)
 			if attached {
-				e.detach(req.Parent, id)
+				e.detach(req.Parent, id, parentGen)
 			}
 			return SubmitResult{}, ErrNotAccepted
 		}
@@ -1241,12 +1250,12 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 
 // answerFound answers a submission its shard found a run of its id for (by
 // the rule answerExisting keeps, ADR 0103), giving back the place its
-// attach reserved if it was refused or the run checked is gone; asked
-// again of what is there then.
-func (e *Engine) answerFound(ctx context.Context, req SubmitRequest, p *ir.Plan, tier Tier, id string, generated, attached bool, f found) (SubmitResult, error) {
+// attach reserved (in the parent run of generation parentGen) if it was
+// refused or the run checked is gone; asked again of what is there then.
+func (e *Engine) answerFound(ctx context.Context, req SubmitRequest, p *ir.Plan, tier Tier, id string, generated, attached bool, parentGen runGen, f found) (SubmitResult, error) {
 	res, again, err := e.answerExisting(ctx, req, p, id, f)
 	if (again || err != nil) && attached {
-		e.detach(req.Parent, id)
+		e.detach(req.Parent, id, parentGen)
 	}
 	if again {
 		return e.submitID(ctx, req, p, tier, id, generated)
@@ -1270,15 +1279,20 @@ func (e *Engine) attach(parent, child string, gen runGen) (bool, runGen, error) 
 	}
 }
 
-func (e *Engine) detach(parent, child string) {
+// detach removes child from the children of parent's run of generation
+// parentGen, the one it was attached to: not from another run of parent's
+// id, which a child run of child's id may be attached to now (ADR 0103).
+func (e *Engine) detach(parent, child string, parentGen runGen) {
 	if parent != "" {
-		e.shardFor(parent).inbox.Push(msg{kind: mDetach, runID: parent, child: child})
+		e.shardFor(parent).inbox.Push(msg{kind: mDetach, runID: parent, child: child, gen: parentGen})
 	}
 }
 
-func (e *Engine) childDone(parent, child string) {
+// childDone tells parent's run of generation parentGen that its child
+// finished: not another run of parent's id (ADR 0103).
+func (e *Engine) childDone(parent, child string, parentGen runGen) {
 	if parent != "" {
-		e.shardFor(parent).inbox.Push(msg{kind: mChildDone, runID: parent, child: child})
+		e.shardFor(parent).inbox.Push(msg{kind: mChildDone, runID: parent, child: child, gen: parentGen})
 	}
 }
 
