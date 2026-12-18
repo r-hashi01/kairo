@@ -586,3 +586,105 @@ func TestKairodRunDrivesOnlyTheRunChecked(t *testing.T) {
 		}
 	}
 }
+
+// ADR 0103, decision 2: so too for a child workflow a workflow's drive
+// makes: its result is the child run kairod made or checked, not a later
+// run of its id given to drive once that one finished and its id was free
+// again. The child's result is lost; the later run is not driven for it.
+func TestKairodChildResultIsOfTheRunChecked(t *testing.T) {
+	var skew atomic.Int64
+	target, sock := kairodWithClock(t, &skew)
+	hp := newHoldProxy(t, target)
+	ctx := context.Background()
+	k, err := kairo.Connect(ctx, hp.URL, sock, kairo.Options{Mode: kairo.Suspend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	var mu sync.Mutex
+	var ran []string // the inputs echo ran with
+	lost := make(chan error, 1)
+	kairo.Workflow(k, "echo", func(_ *kairo.Context, in string) (string, error) {
+		mu.Lock()
+		ran = append(ran, in)
+		mu.Unlock()
+		return in, nil
+	})
+	kairo.Workflow(k, "parent", func(c *kairo.Context, _ any) (string, error) {
+		out, err := kairo.Child[string](c, "echo", "first")
+		if err != nil {
+			select {
+			case lost <- err:
+			default:
+			}
+		}
+		return out, err
+	})
+	if err := k.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The answer to the child's submission is held: meanwhile the child
+	// finishes, its id is free again, and another run of it is made.
+	held, release := hp.hold(false, func(r *http.Request, b map[string]any) bool {
+		return r.Method == http.MethodPost && r.URL.Path == "/v1/runs" && b["parent"] == "p"
+	})
+	defer release()
+	type result struct {
+		out string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, err := kairo.Run[string](ctx, k, "parent", nil, kairo.WithID("p"))
+		done <- result{out, err}
+	}()
+	select {
+	case <-held:
+	case r := <-done:
+		t.Fatalf("not held: %q %v", r.out, r.err)
+	}
+	var child map[string]any
+	hp.mu.Lock()
+	for _, b := range hp.posted {
+		if b["parent"] == "p" {
+			child = b
+		}
+	}
+	hp.mu.Unlock()
+	id, _ := child["run_id"].(string)
+	if out, err := kairo.Run[string](ctx, k, "echo", "first", kairo.WithID(id)); err != nil || out != "first" {
+		t.Fatalf("the child: %q %v", out, err)
+	}
+	if out, err := kairo.Run[string](ctx, k, "echo", "evict", kairo.WithID("other")); err != nil || out != "evict" {
+		t.Fatalf("other: %q %v", out, err)
+	}
+	skew.Add(int64(25 * time.Hour)) // the child's marker expires
+	later := map[string]any{}
+	for key, v := range child {
+		if key != "parent" && key != "parent_gen" && key != "drive" {
+			later[key] = v
+		}
+	}
+	in, _ := json.Marshal(child["input"])
+	var wi map[string]any
+	_ = json.Unmarshal(in, &wi)
+	wi["input"] = "second"
+	later["input"] = wi
+	submitRaw(t, target, later) // a later run of the child's id, not driven yet
+	release()
+	r := <-done
+	if r.out == "second" || r.err == nil {
+		t.Fatalf("the parent returned %q, %v", r.out, r.err)
+	}
+	var rl *kairo.ResultLostError
+	if err := <-lost; !errors.As(err, &rl) || rl.Call != id || rl.Workflow != "p" || rl.Reason != kairo.ReasonRunReplaced {
+		t.Fatalf("the child gave %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, in := range ran {
+		if in != "first" && in != "evict" {
+			t.Fatalf("echo ran with %v", ran)
+		}
+	}
+}

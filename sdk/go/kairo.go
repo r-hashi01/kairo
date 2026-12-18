@@ -1425,8 +1425,9 @@ func (k *Kairo) runChildAs(ctx context.Context, name string, in json.RawMessage,
 	if err != nil {
 		return nil, err
 	}
+	var made string // the child run kairod made or checked: its result is that run's (ADR 0103)
 	if _, err := k.runs.run(ctx, planWorkflow, workflowInput(name, version, in), id, runSpec{
-		vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: parent, parentGen: parentGen, drive: token,
+		vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: parent, parentGen: parentGen, drive: token, genOut: &made,
 	}); err != nil {
 		return nil, err
 	}
@@ -1436,6 +1437,12 @@ func (k *Kairo) runChildAs(ctx context.Context, name string, in json.RawMessage,
 	}
 	if claim == nil {
 		return nil, errDrivenElsewhere
+	}
+	if made != "" && claim.Run.Generation != made {
+		// A later run of the child's id: handed back, not driven for this
+		// call, whose result is lost (Child's lostCall).
+		_ = k.remote.release(context.Background(), *claim, true)
+		return nil, errStaleRun
 	}
 	k.remote.hold(*claim)
 	res, runErr := k.runAs(ctx, name, in, id, parent, parentCancelled, "", "", claim.Run.Generation)
