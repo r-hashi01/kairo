@@ -497,7 +497,12 @@ func (r *runtime) waitDoneGen(ctx context.Context, runID, gen string) (RunInfo, 
 // run there is another, or there is none).
 func (r *runtime) getGen(ctx context.Context, runID, gen string) (RunInfo, error) {
 	ri, err := r.get(ctx, runID)
-	if errors.Is(err, ErrUnknownRun) || err == nil && ri.generation != gen {
+	switch {
+	case errors.Is(err, ErrUnknownRun):
+		// Gone, none in its place: its result no longer kept. Still an
+		// earlier run's to every check of errStaleRun (ADR 0097).
+		return RunInfo{}, fmt.Errorf("%w (%w): %s", errStaleRun, errNotKept, runID)
+	case err == nil && ri.generation != gen:
 		return RunInfo{}, fmt.Errorf("%w: %s", errStaleRun, runID)
 	}
 	return ri, err

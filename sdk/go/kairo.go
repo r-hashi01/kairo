@@ -1074,9 +1074,13 @@ func (k *Kairo) runResult(ctx context.Context, id, gen string) (json.RawMessage,
 // lostRun is err, unless it says that the run a request made or was
 // checked with (the run Run went on with) is no longer the run of its id:
 // it finished, and its tree was removed. Its result is then lost: no other
-// run's is returned for it (ADR 0099).
+// run's is returned for it (ADR 0099). The reason: no longer kept, when no
+// run of the id is there (errNotKept); else another run in its place.
 func lostRun(id string, err error) error {
-	if errors.Is(err, errStaleRun) {
+	switch {
+	case errors.Is(err, errNotKept):
+		return &ResultLostError{Workflow: id, Reason: ReasonNotKept}
+	case errors.Is(err, errStaleRun):
 		return &ResultLostError{Workflow: id, Reason: ReasonRunReplaced}
 	}
 	return err
@@ -1251,6 +1255,7 @@ func (k *Kairo) start(ctx context.Context, name string, in any, opts []RunOption
 				if getErr == nil {
 					getErr = ofKairodGen(ri, gen) // the run kairod checked
 				}
+				getErr = notKept(getErr, gen)
 				if getErr != nil {
 					return "", 0, nil, "", "", lostRun(o.id, getErr)
 				}
@@ -1281,7 +1286,7 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 		if getErr == nil {
 			getErr = ofKairodGen(ri, gen)
 		}
-		if getErr != nil {
+		if getErr = notKept(getErr, gen); getErr != nil {
 			return nil, getErr
 		}
 		if ri.Finished() {
