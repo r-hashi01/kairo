@@ -728,7 +728,7 @@ func TestRunTreeModel(t *testing.T) {
 	if s := os.Getenv("KAIRO_MODEL_SEEDS"); s != "" {
 		seeds, _ = strconv.Atoi(s)
 	}
-	steps := 0
+	steps, completed := 0, 0 // completed: the seeds run to their end (settled)
 	for seed := 0; seed < seeds; seed++ {
 		t.Run("seed/"+strconv.Itoa(seed), func(t *testing.T) {
 			r := rand.New(rand.NewPCG(uint64(seed), 0x0525))
@@ -778,10 +778,11 @@ func TestRunTreeModel(t *testing.T) {
 			}
 			w.settle()
 			steps += len(did)
+			completed++
 			for _, v := range w.broke {
 				t.Errorf("%v (ops %v)", v, did)
 			}
 		})
 	}
-	t.Logf("%d seeds, %d steps", seeds, steps)
+	t.Logf("%d seeds, %d steps", completed, steps)
 }
