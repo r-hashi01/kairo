@@ -27,6 +27,19 @@ for n in "${names[@]}"; do
   log=$m/log
   (cd "$root" && go test -count=1 -overlay "$m/overlay.json" \
     -run '^TestRunTreeModel$' -v ./engine) >"$log" 2>&1 || true
+  # A run that did not end as a test (a panic, a timeout, a build that
+  # failed) or that did not run every seed asked for is not a detection.
+  if grep -qE '^panic:|^FAIL.*\[build failed\]|test timed out|\[setup failed\]' "$log"; then
+    cat "$log" >&2
+    echo "$n: the test did not end as a test (a panic, a timeout or a build that failed): not a detection" >&2
+    exit 1
+  fi
+  want=${KAIRO_MODEL_SEEDS:-300}
+  if ! grep -qE "runtree_model_test.go:[0-9]+: $want seeds, [0-9]+ steps" "$log"; then
+    cat "$log" >&2
+    echo "$n: the $want seeds did not all run" >&2
+    exit 1
+  fi
   found=$({ grep -E '^    --- FAIL: TestRunTreeModel/' "$log" || true; } | sed 's/.*TestRunTreeModel\///; s/ (.*//' | tr '\n' ' ')
   if [ "${KAIRO_MODEL_TRACES:-}" = 0 ]; then
     # The random sequences alone: how many seeds found it.
@@ -35,11 +48,6 @@ for n in "${names[@]}"; do
     [ -n "$found" ] && found="$found seeds"
   fi
   if [ -z "$found" ]; then
-    if grep -qE '^(FAIL|panic)' "$log" && ! grep -q -- '--- FAIL' "$log"; then
-      cat "$log" >&2
-      echo "$n: the test did not run" >&2
-      exit 1
-    fi
     missed+=("$n")
     echo "$n: NOT FOUND"
   else

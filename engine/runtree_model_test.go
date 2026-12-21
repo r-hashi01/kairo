@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -169,7 +170,7 @@ type rtWorld struct {
 func (w *rtWorld) violate(format string, args ...any) {
 	v := fmt.Sprintf(format, args...)
 	for _, b := range w.broke {
-		if b[len(b)-len(v):] == v {
+		if strings.HasSuffix(b, v) {
 			return // once, at the operation that broke it first
 		}
 	}
