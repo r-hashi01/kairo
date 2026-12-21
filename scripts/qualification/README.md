@@ -515,6 +515,27 @@ go test -race -tags qualification ./engine -run '^TestResubmitReachQualification
 scripts/qualification/tlc-trace.sh holds KairoDomainCheck KairoDomainCheck
 ```
 
+## kairod の木（`RunTree.tla`、検証設計の段階 1）
+
+`tla/RunTree.tla` は、kairod の木の検証モデルです（`docs/verification-model.ja.md` の段階 1）。親のワークフロー P と、その子であるか、子でない実行である c のまわりの、kairod が持つもの（P の子の索引、終わった実行のマーカー（失効し、後で掃除される）、P の駆動、止まりうるレーン、2 つのシャードの復元の順序）を表します。真実（何を、どの依頼で、親のどの実行の下で始めたか）は、実装の状態とは別の変数に持ち、`KairoDomain` の性質で判定します。
+
+- **規則：** kairod の今の規則を定数にしています。ADR 0103 のレビューで見つかった 12 件（不具合 1〜5、7〜11、13、15）と、3 の復元の側（3'：復元のときだけグラフの実行の印を失う、`RecoverKind`）は、それぞれ 1 つの定数を FALSE にすると戻ります。
+- **再起動の前後の判定（`Judges`）：** 同じ記録を、同じ依頼で、再起動の前と後に判定する操作（`judge`）を入れた、小さな構成です。主の構成では、判定は高々 1 件しか起きず、判定の安定（`VerdictsStable`）が働かないため、分けて検査します。
+- **操作：** 投入は「終わった実行を探す → （`testBeforeAttach` で止められる）→ 親に付けて開始する」の 2 手に分けます。止められるのは、実装に中断点があるところだけです。
+- **進行性：** 保留した投入が再開され、c の作業が返り、P の完了が試し直されるという公平性のもとで、P の実行はいずれ終わるか、正当な待ち（c のレーンが止まった）に入ります（`Progress`）。
+
+```sh
+scripts/qualification/tlc-runtree.sh                 # 検査し、17 本の軌跡を sdk/testdata/models/runtree/ に書く
+go test -race -run '^TestRunTreeModel$' ./engine     # 軌跡と 300 の種の再生（通常のテストに含まれる）
+scripts/qualification/runtree-mutations.sh           # 13 件の故障をエンジンに戻し、検出を確かめる
+KAIRO_MODEL_TRACES=0 KAIRO_MODEL_SEEDS=3000 scripts/qualification/runtree-mutations.sh   # 無作為な列だけの検出力
+```
+
+- **軌跡：** 規則がすべて今の状態では、安全性と進行性が成り立ちます（主の構成 1,269,022 状態、`Judges` の構成 26,730 状態）。13 件の故障は、それぞれ検出する性質の反例を出し、4 つの証拠（同じ親の実行での作り直し、親の次の実行での作り直し、再起動の時点で動いていた親の、再起動の後の完了、再起動の前後の同じ判定）とあわせて 17 本の軌跡にします。
+- **再生（`engine/runtree_model_test.go`）：** テストは、送った操作から真実を自分で持ち、エンジンの答え・`Children`・`FinishWorkflow`・`DriveCandidates` だけを観測します。投入の答えの正当性（許される答えは真実から求める）、P の子の一覧、P の駆動（拒否された操作を除いた影と一致するか）、後片付けの局所性、再起動の前後の判定の安定を判定し、最後に進行性（保留を再開し、P の完了を試し、子を終わらせて試し直す）を判定します。
+- **無作為な列：** 操作の種類を種ごとに半分ずつ選び（スウォーム）、有効な操作の種類から無作為に選びます。
+- **変異（`mutations/runtree/*.patch`）：** 13 件の故障を、エンジンへのパッチとして持ちます。`go test -overlay` で当てるので、作業ツリーは変わりません。
+
 ## 3 つの SDK に共通の検証（`sdk-models.sh`）
 
 ```sh

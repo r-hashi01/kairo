@@ -1,0 +1,11 @@
+--- a/engine/done.go
++++ b/engine/done.go
+@@ -546,7 +546,7 @@
+ 		s.deleteKept([]keptRef{{id: id, gen: en.gen, lsn: en.lsn, run: en.run, known: en.known}})
+ 	}
+ 	if ok && en.parent != "" {
+-		if en.parent != r.parent || !(childRef{parentGen: en.parentGen}).of(r.parentGen) {
++		if true { // fault 9: the place removed in the same parent run too
+ 			s.e.detach(en.parent, id, en.parentGen)
+ 		}
+ 	}

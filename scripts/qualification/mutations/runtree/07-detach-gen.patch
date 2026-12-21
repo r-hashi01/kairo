@@ -1,0 +1,11 @@
+--- a/engine/shard.go
++++ b/engine/shard.go
+@@ -489,7 +489,7 @@
+ 		m.attachReply <- attachReply{added: !existed, gen: r.gen}
+ 	case mDetach:
+ 		if cs := s.children[m.runID]; cs != nil {
+-			if c, ok := cs[m.child]; ok && c.parentGen == m.gen {
++			if _, ok := cs[m.child]; ok { // fault 7: removed whatever run of the parent it is of
+ 				delete(cs, m.child)
+ 				if len(cs) == 0 {
+ 					delete(s.children, m.runID)

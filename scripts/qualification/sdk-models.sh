@@ -41,7 +41,7 @@ models_ts_pg="generation"
 models_python="generation identity"
 models_rust="recovery generation identity"
 # kairod's engine (engine/resubmit_model_test.go).
-models_kairod="resubmit"
+models_kairod="resubmit runtree"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -150,6 +150,7 @@ run_kairod() {
 	for m in $models_kairod; do
 		case $m in
 		resubmit) tests+=(TestResubmitReachQualificationModel) ;;
+		runtree) tests+=(TestRunTreeModel) ;;
 		*) fail "kairod: no replay of model $m" ;;
 		esac
 	done
@@ -176,9 +177,10 @@ echo "== TLC"
 "$root/scripts/qualification/tlc-trace.sh" holds KairoDomainCheck KairoDomainCheck >"$work/tlc-domain.log" 2>&1 ||
 	{ cat "$work/tlc-domain.log" >&2; fail "TLC: the domain's common definitions (KairoDomainCheck)"; }
 cat "$work/tlc-domain.log"
-for m in recovery generation identity resubmit; do
+for m in recovery generation identity resubmit runtree; do
 	script=tlc-sdk-$m.sh
 	[ "$m" = resubmit ] && script=tlc-sdk-resubmit-reach.sh
+	[ "$m" = runtree ] && script=tlc-runtree.sh
 	"$root/scripts/qualification/$script" "$work/models/$m" >"$work/tlc-$m.log" 2>&1 ||
 		{ cat "$work/tlc-$m.log" >&2; fail "TLC: the $m model"; }
 	grep -E 'states found|breaks' "$work/tlc-$m.log"

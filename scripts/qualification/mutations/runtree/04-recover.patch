@@ -1,0 +1,10 @@
+--- a/engine/done.go
++++ b/engine/done.go
+@@ -532,6 +532,7 @@
+ // same run (or one the old run kept no generation of) it is r's now, taken
+ // by its attach (or recovered for it).
+ func (s *shard) forgetMarker(id string, r *run) {
++	s.forgetTree(id) // fault 4: the children recovered before it forgotten
+ 	d := s.doneLog
+ 	if d == nil {
+ 		return

@@ -1,0 +1,9 @@
+[
+  ["init", false],
+  ["submit", 1, "p", "a", "graph"],
+  ["rest", 1],
+  ["cancel-p"],
+  ["elapse"],
+  ["new-p"],
+  ["restart"]
+]

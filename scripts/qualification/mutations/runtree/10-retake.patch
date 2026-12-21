@@ -1,0 +1,11 @@
+--- a/engine/shard.go
++++ b/engine/shard.go
+@@ -476,7 +476,7 @@
+ 			s.children[m.runID] = cs
+ 		}
+ 		c, existed := cs[m.child]
+-		if existed && c.done {
++		if existed && c.done && false { // fault 10: a finished place not taken again
+ 			// The place an earlier run of the child's id left, finished (of
+ 			// this run of the parent's id, or another): this submission's
+ 			// now. One not finished is of the run of the id there, which

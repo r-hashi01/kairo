@@ -1,0 +1,10 @@
+--- a/engine/done.go
++++ b/engine/done.go
+@@ -701,6 +701,7 @@
+ 			// A later run with this id: the earlier output is not needed.
+ 			d.expiredKept = append(d.expiredKept, keptRef{id: m.runID, gen: old.gen, lsn: old.lsn, run: old.run, known: old.known})
+ 		}
++		m.graph = false // fault 3': a graph run's record lost on recovery
+ 		d.idx.m[m.runID] = doneFromMarker(m, lsn)
+ 		if m.parent != "" {
+ 			s.e.addRecoveredChild(m.parent, m.runID, m.parentGen, true)

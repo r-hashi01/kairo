@@ -1,0 +1,11 @@
+--- a/engine/shard.go
++++ b/engine/shard.go
+@@ -503,7 +503,7 @@
+ 				cs[m.child] = c
+ 			}
+ 		}
+-		if r := s.runs[m.runID]; r != nil && (childRef{parentGen: m.gen}).of(r.gen) {
++		if r := s.runs[m.runID]; r != nil { // fault 8: woken by an earlier run's child
+ 			s.driveReady(m.runID) // its own child: not one of an earlier run of its id
+ 		}
+ 	case mChildPlaceDone:

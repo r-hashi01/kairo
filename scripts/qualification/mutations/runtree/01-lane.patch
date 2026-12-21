@@ -1,0 +1,11 @@
+--- a/engine/engine.go
++++ b/engine/engine.go
+@@ -1114,7 +1114,7 @@
+ 		// no place in a queue, unless it is not that lane's to answer.
+ 		if res, err, proceed := e.answerOnStoppedLane(ctx, sh, id, req.Parent, sentParentGen, tier, generated); !proceed {
+ 			if err == nil && res.Existing {
+-				return e.answerFound(ctx, req, p, tier, id, generated, attached, parentGen, found{gen: res.gen, sdk: res.sdk})
++				return res, nil // fault 1: answered without checking the request
+ 			}
+ 			if err != nil && attached && !errors.Is(err, ErrUnconfirmed) {
+ 				e.detach(req.Parent, id, parentGen)
