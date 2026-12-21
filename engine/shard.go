@@ -1629,6 +1629,12 @@ func (s *shard) finish(r *run) {
 	// blobs, it is inlined first, and waiters are told only after that, so
 	// nobody is handed a reference to a deleted blob.
 	inline := bytes.Contains(ri.Output, []byte(`"$blob"`))
+	// Its marker comes later (after its output is kept, off the loop):
+	// until it is in the index, the run stays among the recent ones, which
+	// other shards' runs move on meanwhile (issue 261).
+	if r.tier >= TierFile && s.doneLog != nil {
+		s.e.unmarkedRun(r.id)
+	}
 	if inline {
 		s.e.rememberFinished(ri) // Get still resolves it: the blobs are not gone yet
 	} else {
@@ -1725,6 +1731,7 @@ func (s *shard) finish(r *run) {
 	// are what tells a restart that the run finished (ADR 0027).
 	if !r.keep {
 		s.addMarker(r, ri.Status, false, 0, digest, start)
+		s.e.marked(id)
 		return
 	}
 	// Its output first, then the marker that says it is there: a marker
@@ -1739,7 +1746,10 @@ func (s *shard) finish(r *run) {
 			log.Printf("kairo: run %s: keeping its output: %v", id, err)
 		}
 		kept := err == nil
-		s.inbox.Push(msg{kind: mKept, runID: id, after: func() { s.addMarker(r, status, kept, lsn, digest, start) }})
+		s.inbox.Push(msg{kind: mKept, runID: id, after: func() {
+			s.addMarker(r, status, kept, lsn, digest, start)
+			s.e.marked(id)
+		}})
 	})
 }
 

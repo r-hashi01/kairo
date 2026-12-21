@@ -501,8 +501,11 @@ func (en doneEntry) answering() runGen {
 // digest: of its start input (digestOfRun).
 func (s *shard) addMarker(r *run, status string, kept bool, gen uint64, digest runDigest, after func()) {
 	d := s.doneLog
+	// at: when it finished (its last event), not when the marker is
+	// written: its output may have been kept in between, and its retention
+	// runs from its end (ADR 0027; issue 261).
 	m := marker{runID: r.id, parent: r.parent, workflow: r.workflow, meta: r.meta, creationOrder: r.creationOrder, created: r.created, updated: r.updated,
-		at: s.now, status: status, kept: kept, gen: gen, run: r.gen, known: true, digest: digest}
+		at: r.updated, status: status, kept: kept, gen: gen, run: r.gen, known: true, digest: digest}
 	if digest.form == 0 && r.parent != "" {
 		m.graph = true // a graph run with a parent (ADR 0104)
 	}
@@ -514,7 +517,7 @@ func (s *shard) addMarker(r *run, status string, kept bool, gen uint64, digest r
 	d.idx.mu.Lock()
 	d.idx.m[r.id] = doneFromMarker(m, d.lsn)
 	d.idx.mu.Unlock()
-	d.order = append(d.order, doneRef{id: r.id, at: s.now, lsn: d.lsn})
+	d.order = append(d.order, doneRef{id: r.id, at: m.at, lsn: d.lsn})
 	if after != nil {
 		d.waiting = append(d.waiting, doneWait{lsn: d.lsn, after: after})
 	}
