@@ -394,6 +394,11 @@ type Engine struct {
 	// inlined before the blobs are deleted. Get sees them in finished; Wait
 	// waits for finish (issue #93).
 	inlining map[string]struct{}
+	// unmarked: finished runs whose marker is not in its index yet (their
+	// output being kept first), by id: they stay in finished, past
+	// RecentRuns, until it is, so Get and Submit always find them (issue
+	// 261).
+	unmarked map[string]int
 	finOrder []string
 	runEnd   atomic.Pointer[[]func(runID string)] // ADR 0044
 
@@ -500,6 +505,7 @@ func New(cfg Config) (_ *Engine, retErr error) {
 		waiters:      map[string][]chan RunInfo{},
 		finished:     map[string]RunInfo{},
 		inlining:     map[string]struct{}{},
+		unmarked:     map[string]int{},
 		io:           make(chan func()),
 		ioq:          mpsc.New[func()](),
 		ioStop:       make(chan struct{}),
@@ -1832,13 +1838,7 @@ func (e *Engine) finish(ri RunInfo) {
 	e.finished[ri.RunID] = ri
 	delete(e.inlining, ri.RunID)
 	e.finOrder = append(e.finOrder, ri.RunID)
-	if keep := e.cfg.RecentRuns; len(e.finOrder) > keep {
-		old := e.finOrder[:len(e.finOrder)-keep]
-		for _, id := range old {
-			delete(e.finished, id)
-		}
-		e.finOrder = append([]string(nil), e.finOrder[len(old):]...)
-	}
+	e.forgetRecent()
 	e.waitMu.Unlock()
 	for _, w := range ws {
 		w <- ri
@@ -1850,6 +1850,45 @@ func (e *Engine) finish(ri RunInfo) {
 			fn(ri.RunID)
 		}
 	}
+}
+
+// forgetRecent drops the finished runs past RecentRuns, oldest first, but
+// not one whose marker is not in its index yet: it stays until it is
+// (marked). With waitMu held.
+func (e *Engine) forgetRecent() {
+	keep := e.cfg.RecentRuns
+	if len(e.finOrder) <= keep {
+		return
+	}
+	old := e.finOrder[:len(e.finOrder)-keep]
+	var stay []string
+	for _, id := range old {
+		if e.unmarked[id] > 0 {
+			stay = append(stay, id)
+			continue
+		}
+		delete(e.finished, id)
+	}
+	e.finOrder = append(stay, e.finOrder[len(old):]...)
+}
+
+// unmarkedRun: run id finished, and its marker will be in its index only
+// later (its output kept first): until marked, it stays in finished.
+func (e *Engine) unmarkedRun(id string) {
+	e.waitMu.Lock()
+	e.unmarked[id]++
+	e.waitMu.Unlock()
+}
+
+// marked: the marker of run id (one unmarkedRun named) is in its index:
+// finished may drop it now, as any other.
+func (e *Engine) marked(id string) {
+	e.waitMu.Lock()
+	if e.unmarked[id]--; e.unmarked[id] <= 0 {
+		delete(e.unmarked, id)
+	}
+	e.forgetRecent()
+	e.waitMu.Unlock()
 }
 
 // OnRunEnd registers fn to be called when a run has finished, once its
