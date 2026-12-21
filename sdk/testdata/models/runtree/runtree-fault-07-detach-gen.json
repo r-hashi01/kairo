@@ -1,0 +1,11 @@
+[
+  ["init", false],
+  ["submit", 1, "p", "a", "graph"],
+  ["rest", 1],
+  ["finish-c"],
+  ["finish-p"],
+  ["elapse"],
+  ["new-p"],
+  ["submit", 2, "p", "a", "graph"],
+  ["rest", 2]
+]

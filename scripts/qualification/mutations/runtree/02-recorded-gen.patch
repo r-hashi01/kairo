@@ -1,0 +1,14 @@
+--- a/engine/resubmit.go
++++ b/engine/resubmit.go
+@@ -276,10 +276,7 @@
+ 		return SubmitResult{}, false, ErrParentUnavailable
+ 	}
+ 	if req.Parent != "" && req.ParentGen != "" {
+-		want, ok := f.parentGen, !f.parentGen.legacy()
+-		if !ok {
+-			want, ok = e.genNow(req.Parent)
+-		}
++		want, ok := e.genNow(req.Parent) // fault 2: the parent's run now, not the one recorded
+ 		if !ok || want.public() != req.ParentGen {
+ 			return SubmitResult{}, false, ErrParentUnavailable
+ 		}

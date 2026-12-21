@@ -1,0 +1,13 @@
+--- a/engine/engine.go
++++ b/engine/engine.go
+@@ -1215,9 +1215,7 @@
+ 				// run of it; not, given back. Its finish woke the parent
+ 				// already: answered or refused, this submission does not
+ 				// wake it again.
+-				if r.marker.parent == req.Parent && (childRef{parentGen: r.marker.parentGen}).of(parentGen) {
+-					e.childPlaceDone(req.Parent, id)
+-				} else {
++				if err != nil { // fault 11: the place given back only on an error, never restored
+ 					e.detach(req.Parent, id, parentGen)
+ 				}
+ 			}

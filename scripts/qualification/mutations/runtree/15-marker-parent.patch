@@ -1,0 +1,11 @@
+--- a/engine/engine.go
++++ b/engine/engine.go
+@@ -1215,7 +1215,7 @@
+ 				// run of it; not, given back. Its finish woke the parent
+ 				// already: answered or refused, this submission does not
+ 				// wake it again.
+-				if r.marker.parent == req.Parent && (childRef{parentGen: r.marker.parentGen}).of(parentGen) {
++				if (childRef{parentGen: r.marker.parentGen}).of(parentGen) { // fault 15: the parent's id not checked
+ 					e.childPlaceDone(req.Parent, id)
+ 				} else {
+ 					e.detach(req.Parent, id, parentGen)

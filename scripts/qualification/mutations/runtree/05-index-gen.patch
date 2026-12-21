@@ -1,0 +1,14 @@
+--- a/engine/shard.go
++++ b/engine/shard.go
+@@ -531,9 +531,8 @@
+ 		var ids []string
+ 		g, known := s.treeGen(m.runID)
+ 		for id, c := range s.children[m.runID] {
+-			if !known || c.of(g) {
+-				ids = append(ids, id)
+-			}
++			_, _, _ = known, g, c
++			ids = append(ids, id) // fault 5: an earlier run's children listed too
+ 		}
+ 		sort.Strings(ids)
+ 		m.childrenReply <- ids

@@ -1,0 +1,11 @@
+--- a/engine/resubmit.go
++++ b/engine/resubmit.go
+@@ -149,7 +149,7 @@
+ // 3, ADR 0104).
+ func foundOfMarker(en doneEntry) found {
+ 	f := found{gen: en.answering(), finished: true, parent: en.parent, parentGen: en.parentGen,
+-		legacy: en.digest == nil && !en.graph}
++		legacy: en.digest == nil} // fault 3: a graph run's marker taken for an SDK record made before digests
+ 	if en.digest != nil {
+ 		en.digest.info(&f.digest)
+ 	}
