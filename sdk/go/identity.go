@@ -57,6 +57,17 @@ func refused(err error) bool {
 	return errors.Is(err, ErrRequestMismatch) || errors.Is(err, ErrRequestUnverifiable) || errors.Is(err, ErrCallIDRule)
 }
 
+// callRefused: a workflow's call (an action's call, a wait, a child
+// workflow) refused at its submission: refused, or the run of the call's
+// id not of this workflow's run (ErrParentUnavailable). The drive stops at
+// it, the workflow left running and the call not made again (ADR 0101).
+// Only what the submission was told: no earlier call, or result lost, is
+// assumed of the run there. A submission from outside a workflow (Run)
+// refused is that caller's, as before.
+func callRefused(err error) bool {
+	return refused(err) || errors.Is(err, ErrParentUnavailable)
+}
+
 // Kinds of request (ADR 0099): not the call ids' kinds.
 const (
 	requestWorkflow = inputdigest.KindWorkflow
