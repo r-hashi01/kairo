@@ -22,6 +22,7 @@ SdkResultWitnessRunUnkept NotLostTheRunUnkept run-not-kept
 SdkResultWitnessChildLost NotLostTheChild child-lost
 SdkResultWitnessChildUnkept NotLostTheChildUnkept child-not-kept
 SdkResultWitnessReplayRefused NotRefusedTheReplay replay-refused
+SdkResultWitnessFirstCallRefused NotRefusedTheFirstCall first-call-refused
 SdkResultNoSubmitGenKept ResultIdentity fault-06-submit-gen
 SdkResultNoChildGenKept ResultIdentity fault-12-child-gen
 SdkResultNoFinishedChildTaken ResultReused fault-14-finished-child

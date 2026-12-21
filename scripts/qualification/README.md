@@ -538,7 +538,7 @@ KAIRO_MODEL_TRACES=0 KAIRO_MODEL_SEEDS=3000 scripts/qualification/runtree-mutati
 
 ## SDK が返す結果（`SdkResult.tla`、検証設計の段階 2）
 
-`tla/SdkResult.tla` は、kairod に接続した SDK が返すものの検証モデルです（`docs/verification-model.ja.md` の段階 2）。同じ ID の W を投入する 2 つの投入者（`run` の場面）と、子 C を呼び、合図 `go` を待って C の結果を返す親 P（`child` の場面）を表します。kairod の答えは、届く前に保留できます。その間に、保持の期限（`elapse`）、同じ ID の別の実行（`other`・`raw`）、別のプロセスの駆動（`drive`）が起きます。
+`tla/SdkResult.tla` は、kairod に接続した SDK が返すものの検証モデルです（`docs/verification-model.ja.md` の段階 2）。同じ ID の W を投入する 2 つの投入者（`run` の場面）と、子 C を呼び、合図 `go` を待って C の結果を返す親 P（`child` の場面）を表します。kairod の答えは、届く前に保留できます。その間に、保持の期限（`elapse`）、同じ ID の別の実行（`other`・`raw`）、別のプロセスの駆動（`drive`）が起きます。P が C を初めて呼ぶ前から、他人が C の ID で実行を作っていることもあります（`squat`）。その ID は、同じ SDK の別のドライバーで、別の kairod に親を `probe` の ID で動かして知ります（SDK ごとの ID の規則を実行器に持たない）。
 
 - **規則：** SDK の今の規則を定数にしています。不具合 6（`SubmitGenKept`）・12（`ChildGenKept`）・14（`FinishedChildTaken`）は、それぞれ 1 つの定数を FALSE にすると戻ります。
 - **性質：** 返す結果の同一性（答えた世代の実行のものだけ）、答えの正当性（失った理由、拒否の理由を含めて、真実が許すものだけ）、確定した結果の再利用（再生は、終わった子の保持した結果を、関数を動かさずに得る）、進行性（親は終わるか、結果の消失・拒否で止まって `running` のまま残る）です。
@@ -546,7 +546,7 @@ KAIRO_MODEL_TRACES=0 KAIRO_MODEL_SEEDS=3000 scripts/qualification/runtree-mutati
 - **Go のドライバー：** `sdk/go/conformance_test.go`（`TestConformanceSdkResult`、通常のテストに含まれる。軌跡と 100 の種）。
 
 ```sh
-scripts/qualification/tlc-sdk-result.sh                        # 検査し、9 本の軌跡を sdk/testdata/models/sdkresult/ に書く
+scripts/qualification/tlc-sdk-result.sh                        # 検査し、10 本の軌跡を sdk/testdata/models/sdkresult/ に書く
 go test -race -run '^TestConformanceSdkResult$' ./sdk/go        # 軌跡と 100 の種の再生
 scripts/qualification/mutations.sh sdkresult-go                # 6 件の故障を Go の SDK に戻し、検出を確かめる
 KAIRO_MODEL_TRACES=0 scripts/qualification/mutations.sh sdkresult-go   # 無作為な列だけの検出力

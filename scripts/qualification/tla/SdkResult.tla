@@ -204,9 +204,6 @@ ChildAnswer == IF Found(c) THEN c.gen ELSE lastC + 1
 StartP(hold) ==
     /\ Scenario = "child"
     /\ p = "none" /\ subs[1].pc = "idle"
-    \* not held, a child there of another request is refused at once: the
-    \* scenario has none then (P starts before any other run of C's id)
-    /\ (Found(c) => c.in = "x")
     /\ LET made == ~Found(c)
            g == ChildAnswer
        IN /\ made => lastC < MaxGen
@@ -217,6 +214,13 @@ StartP(hold) ==
                   /\ subs' = [subs EXCEPT ![1] = [pc |-> "held", gen |-> g, id |-> "c", in |-> "x", refused |-> ~made /\ c.in # "x"]]
                   /\ p' = "held"
                   /\ UNCHANGED <<returns, reaches, responses, effects>>
+             ELSE IF ~made /\ c.in # "x"
+             \* a run of its own there (Squat): refused for its parent, P's
+             \* drive stops at its first call
+             THEN /\ subs' = [subs EXCEPT ![1] = [pc |-> "done", gen |-> g, id |-> "c", in |-> "x", refused |-> TRUE]]
+                  /\ responses' = responses \cup {[op |-> "child", kind |-> "refused", reason |-> "parent", allowed |-> ChildAllowed(g)]}
+                  /\ p' = "stuck"
+                  /\ UNCHANGED <<c, returns, reaches, effects>>
              ELSE /\ subs' = [subs EXCEPT ![1] = [pc |-> "done", gen |-> g, id |-> "c", in |-> "x", refused |-> FALSE]]
                   \* made now: waiting, then driven by the take
                   /\ LET c1 == IF made THEN [gen |-> g, st |-> "waiting", in |-> "x", exp |-> FALSE] ELSE c
@@ -282,6 +286,22 @@ Other(id) ==
     /\ op' = <<"other", id>>
     /\ UNCHANGED <<p, subs, returns, reaches, responses>>
 
+\* A run of its own at C's id, made by others before P ever calls C (the
+\* call's id is P's id and the call's place in it): P's submission of C is
+\* refused for its parent from its first call. The SDK is told only that,
+\* as when the id was taken after an earlier child's retention ended.
+Squat ==
+    /\ Scenario = "child"
+    /\ p = "none" /\ c.st = "none" /\ "other" \notin env
+    /\ lastC < MaxGen
+    /\ c' = [gen |-> lastC + 1, st |-> "done", in |-> "other", exp |-> FALSE]
+    /\ lastC' = lastC + 1
+    /\ keptC' = [keptC EXCEPT ![lastC + 1] = "other"]
+    /\ effects' = [effects EXCEPT ![lastC + 1] = @ + 1]
+    /\ env' = env \cup {"other", "squat"}
+    /\ op' = <<"squat">>
+    /\ UNCHANGED <<w, keptW, lastW, p, subs, returns, reaches, responses>>
+
 \* Another process drives the run of the id waiting there (running the id
 \* finds it and drives it): it finishes.
 DriveOther(id) ==
@@ -315,7 +335,7 @@ Next ==
     \/ \E s \in Subs, hold \in BOOLEAN : RunW(s, "first", hold)
     \/ \E s \in Subs : ReleaseW(s)
     \/ \E hold \in BOOLEAN : StartP(hold)
-    \/ ReleaseC \/ SignalP \/ Elapse
+    \/ ReleaseC \/ SignalP \/ Elapse \/ Squat
     \/ \E id \in {"w", "c"} : (Other(id) \/ Raw(id) \/ DriveOther(id))
 
 Spec == Init /\ [][Next]_vars
@@ -340,7 +360,8 @@ NotReturnedAfterARerun == ~(\E r \in responses : r.op = "run" /\ r.kind = "lost"
 NotLostTheRunUnkept == ~(\E r \in responses : r.op = "run" /\ r.kind = "lost" /\ r.reason = "not-kept")
 NotReplayedTheChild == ~(\E r \in reaches : r.finished /\ r.took = "result")
 NotLostTheChild == ~(\E r \in responses : r.op = "child" /\ r.kind = "lost" /\ r.reason = "replaced")
-NotRefusedTheReplay == ~(\E r \in responses : r.op = "child" /\ r.kind = "refused")
+NotRefusedTheReplay == "squat" \in env \/ ~(\E r \in responses : r.op = "child" /\ r.kind = "refused")
+NotRefusedTheFirstCall == "squat" \notin env \/ ~(\E r \in responses : r.op = "child" /\ r.kind = "refused")
 NotLostTheChildUnkept == ~(\E r \in responses : r.op = "child" /\ r.kind = "lost" /\ r.reason = "not-kept")
 
 =============================================================================

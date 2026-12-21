@@ -48,7 +48,7 @@ func SdkResult(t *testing.T, root string, newDriver func(t *testing.T) Driver) {
 			if err := json.Unmarshal(b, &trace); err != nil {
 				t.Fatal(err)
 			}
-			w := newSRWorld(t, newDriver(t), trace[0][1].(string))
+			w := newSRWorld(t, newDriver, trace[0][1].(string))
 			for _, op := range trace[1:] {
 				if !w.do(op) {
 					t.Fatalf("%v is not enabled", op)
@@ -75,7 +75,7 @@ func SdkResult(t *testing.T, root string, newDriver func(t *testing.T) Driver) {
 			if r.IntN(2) == 0 {
 				scenario = "child"
 			}
-			w := newSRWorld(t, newDriver(t), scenario)
+			w := newSRWorld(t, newDriver, scenario)
 			var did [][]any
 			for len(did) < 8 {
 				var enabled [][]any
@@ -117,11 +117,12 @@ type srRun struct {
 
 // srWorld: the SDK under test, kairod, and the truth.
 type srWorld struct {
-	t        *testing.T
-	d        Driver
-	k        *kairod
-	scenario string
-	ctx      context.Context
+	t         *testing.T
+	d         Driver
+	newDriver func(*testing.T) Driver
+	k         *kairod
+	scenario  string
+	ctx       context.Context
 
 	w, c         srRun
 	keptW, keptC map[int]string
@@ -143,14 +144,15 @@ type srSub struct {
 	result  chan Outcome
 }
 
-func newSRWorld(t *testing.T, d Driver, scenario string) *srWorld {
+func newSRWorld(t *testing.T, newDriver func(*testing.T) Driver, scenario string) *srWorld {
+	d := newDriver(t)
 	k := startKairod(t)
 	ctx := context.Background()
 	if err := d.Start(ctx, k.proxy.URL, k.sock); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { d.Close() })
-	return &srWorld{t: t, d: d, k: k, scenario: scenario, ctx: ctx, keptW: map[int]string{}, keptC: map[int]string{},
+	return &srWorld{t: t, d: d, newDriver: newDriver, k: k, scenario: scenario, ctx: ctx, keptW: map[int]string{}, keptC: map[int]string{},
 		p: "none", env: map[string]bool{}}
 }
 
@@ -252,6 +254,25 @@ func (w *srWorld) marked(id string) {
 	}
 }
 
+// probeChild: the id of parent's child, in a run of parent under id
+// "probe", as the SDK makes it: run with another driver on another kairod.
+func (w *srWorld) probeChild() string {
+	k := startKairod(w.t)
+	d := w.newDriver(w.t)
+	if err := d.Start(w.ctx, k.proxy.URL, k.sock); err != nil {
+		w.t.Fatal(err)
+	}
+	defer d.Close()
+	if o := d.Run(w.ctx, "parent", "probe", ""); o.Kind != "suspended" {
+		w.t.Fatalf("%s: the probe gave %+v", w.last, o)
+	}
+	id, _ := k.proxy.last(func(b map[string]any) bool { return b["parent"] == "probe" && b["plan"] == "kairo.workflow" })["run_id"].(string)
+	if !strings.HasPrefix(id, "probe/") {
+		w.t.Fatalf("%s: the probe's child is %q", w.last, id)
+	}
+	return id
+}
+
 // gone waits until kairod keeps no run of id (its retention ended), moving
 // its recent runs on meanwhile: the truth's run gone is then so.
 func (w *srWorld) gone(id string) {
@@ -304,8 +325,9 @@ func (w *srWorld) enabled(op []any) bool {
 		return w.subs[s] != nil && w.subs[s].release != nil && (w.scenario == "run" || w.p == "held")
 	case "start-p":
 		hold := op[1].(bool)
-		return w.scenario == "child" && w.p == "none" && w.subs[1] == nil && (found(w.c) || w.lastC < 2) && !(hold && w.held()) &&
-			!(found(w.c) && w.c.in != "x")
+		return w.scenario == "child" && w.p == "none" && w.subs[1] == nil && (found(w.c) || w.lastC < 2) && !(hold && w.held())
+	case "squat":
+		return w.scenario == "child" && w.p == "none" && !w.c.present && !w.env["other"]
 	case "signal":
 		return w.scenario == "child" && w.p == "waiting" && found(w.c)
 	case "elapse":
@@ -347,7 +369,7 @@ func srOps() [][]any {
 	for _, hold := range []bool{false, true} {
 		ops = append(ops, []any{"start-p", hold})
 	}
-	ops = append(ops, []any{"signal"}, []any{"elapse"})
+	ops = append(ops, []any{"signal"}, []any{"elapse"}, []any{"squat"})
 	for _, id := range []string{"w", "c"} {
 		ops = append(ops, []any{"other", id}, []any{"raw", id}, []any{"drive", id})
 	}
@@ -496,7 +518,7 @@ func (w *srWorld) do(op []any) bool {
 			q.held, q.release = w.k.proxy.hold(isChild)
 			w.p = "held"
 		}
-		before := w.ran()
+		before, seen := w.ran(), len(w.d.ChildSeen())
 		go func() { q.result <- w.d.Run(w.ctx, "parent", "p", "") }()
 		if hold {
 			select {
@@ -510,10 +532,27 @@ func (w *srWorld) do(op []any) bool {
 		o := <-q.result
 		q.release = nil
 		w.childID = w.k.proxy.last(isChild)["run_id"].(string)
+		if q.refused {
+			// A run of its own at C's id (squat): refused for its parent at
+			// the first call; P's drive stops, nothing run.
+			w.expectRan(before, nil)
+			w.p = "stuck"
+			took := Outcome{Kind: "none"}
+			if cs := w.d.ChildSeen(); len(cs) > seen {
+				took = cs[len(cs)-1]
+			} else {
+				w.violate("the parent's drive gave its function no child result (the run gave %+v)", o)
+			}
+			w.judge("the child, to the parent", took, map[string]bool{"refused:parent": true})
+			w.expectStop(o, took)
+			w.observeP()
+			w.filler()
+			break
+		}
 		w.expectRan(before, map[string]int{"x": 1}) // the child made, driven by its parent's drive
 		w.c.st = "done"
 		w.p = "waiting"
-		if cs := w.d.ChildSeen(); len(cs) == 0 {
+		if cs := w.d.ChildSeen(); len(cs) == seen {
 			w.violate("the parent's drive gave its function no child result (the run gave %+v)", o)
 		} else {
 			w.judge("the child, to the parent", cs[len(cs)-1], map[string]bool{"ok:x": true})
@@ -552,6 +591,22 @@ func (w *srWorld) do(op []any) bool {
 			w.judge("the parent", o, map[string]bool{"ok:" + w.keptC[g]: true})
 		}
 		w.observeP()
+	case "squat":
+		// Before P ever calls C, another submitter makes a run of its own at
+		// C's id. The id is learnt as the SDK makes it, from a probe: a run
+		// of parent under another id, whose child's id differs only in its
+		// parent's part, made with another driver of the same SDK on a
+		// kairod of its own (nothing of it left where the test runs).
+		w.env["other"] = true
+		before := w.ran()
+		w.childID = "p/" + strings.TrimPrefix(w.probeChild(), "probe/")
+		o := w.d.Run(w.ctx, "echo", w.childID, "other")
+		w.lastC++
+		w.c = srRun{gen: w.lastC, st: "done", in: "other", present: true}
+		w.keptC[w.lastC] = "other"
+		w.judge("another submitter's run", o, map[string]bool{"ok:other": true})
+		w.expectRan(before, map[string]int{"other": 1}) // the run made
+		w.filler()
 	case "elapse":
 		w.env["elapse"] = true
 		// The finished runs' markers first: their retention runs from their
