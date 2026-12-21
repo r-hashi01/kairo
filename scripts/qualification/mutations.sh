@@ -62,7 +62,18 @@ for n in "${names[@]}"; do
     echo "$n: the $want seeds did not all run" >&2
     exit 1
   fi
-  found=$({ grep -E "^    --- FAIL: $test/" "$log" || true; } | sed "s/.*$test\\///; s/ (.*//" | tr '\n' ' ')
+  # A detection is a subtest that failed on a property broken (its runner
+  # says "violated: <subtest>"). One that failed otherwise (its setup, a
+  # wait that ran out) makes the run no measurement at all.
+  failed=$({ grep -oE -- "--- FAIL: $test/[^ ]+" "$log" || true; } | sed 's/^--- FAIL: //' | sort -u)
+  violated=$({ grep -oE "violated: $test/[^ ]+" "$log" || true; } | sed 's/^violated: //' | sort -u)
+  other=$(comm -23 <(printf '%s\n' "$failed" | sed '/^$/d') <(printf '%s\n' "$violated" | sed '/^$/d'))
+  if [ -n "$other" ]; then
+    cat "$log" >&2
+    echo "$n: failed with no property broken (not a detection): $(echo $other)" >&2
+    exit 1
+  fi
+  found=$(printf '%s\n' "$failed" | sed '/^$/d' | sed "s/^$test\///" | tr '\n' ' ')
   if [ "${KAIRO_MODEL_TRACES:-}" = 0 ]; then
     # The random sequences alone: how many seeds found it.
     found=$(echo "$found" | wc -w | tr -d ' ')

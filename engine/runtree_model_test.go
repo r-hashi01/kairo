@@ -722,6 +722,9 @@ func TestRunTreeModel(t *testing.T) {
 			for _, v := range w.broke {
 				t.Error(v)
 			}
+			if len(w.broke) > 0 {
+				t.Logf("violated: %s", t.Name()) // a property broken, not the test failing
+			}
 		})
 	}
 	seeds := 300
@@ -781,6 +784,9 @@ func TestRunTreeModel(t *testing.T) {
 			completed++
 			for _, v := range w.broke {
 				t.Errorf("%v (ops %v)", v, did)
+			}
+			if len(w.broke) > 0 {
+				t.Logf("violated: %s", t.Name()) // a property broken, not the test failing
 			}
 		})
 	}

@@ -552,7 +552,7 @@ scripts/qualification/mutations.sh sdkresult-go                # 6 件の故障�
 KAIRO_MODEL_TRACES=0 scripts/qualification/mutations.sh sdkresult-go   # 無作為な列だけの検出力
 ```
 
-- **変異（`mutations/sdkresult-go/*.patch`）：** 不具合 6・12・14 と、段階 2 で見つかった 16〜18 です。`mutations.sh` は、変異を当てない状態でテストが通ることを先に確かめます。当たらないパッチは、逆向きに当てずに止まります。`runtree-mutations.sh` は `mutations.sh runtree` と同じです。
+- **変異（`mutations/sdkresult-go/*.patch`）：** 不具合 6・12・14 と、段階 2 で見つかった 16〜18 です。`mutations.sh` は、変異を当てない状態でテストが通ることを先に確かめます。当たらないパッチは、逆向きに当てずに止まります。検出に数えるのは、性質の違反で落ちたサブテスト（実行器が `violated: <サブテスト>` と報告したもの）だけです。準備や待ちの失敗で落ちたサブテストがあれば、その回は測定にならないので止まります。`runtree-mutations.sh` は `mutations.sh runtree` と同じです。
 
 ## 3 つの SDK に共通の検証（`sdk-models.sh`）
 

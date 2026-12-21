@@ -58,6 +58,9 @@ func SdkResult(t *testing.T, root string, newDriver func(t *testing.T) Driver) {
 			for _, v := range w.broke {
 				t.Error(v)
 			}
+			if len(w.broke) > 0 {
+				t.Logf("violated: %s", t.Name()) // a property broken, not the runner failing
+			}
 		})
 	}
 	seeds := 100
@@ -93,6 +96,9 @@ func SdkResult(t *testing.T, root string, newDriver func(t *testing.T) Driver) {
 			completed++
 			for _, v := range w.broke {
 				t.Errorf("%v (ops %v)", v, did)
+			}
+			if len(w.broke) > 0 {
+				t.Logf("violated: %s", t.Name()) // a property broken, not the runner failing
 			}
 		})
 	}
@@ -230,6 +236,19 @@ func (w *srWorld) expectRan(before, want map[string]int) {
 				return
 			}
 		}
+	}
+}
+
+// marked waits until run id's marker is in kairod's index, moving its
+// recent runs on meanwhile (a run leaves them once marked).
+func (w *srWorld) marked(id string) {
+	deadline := time.Now().Add(30 * time.Second)
+	for !w.k.marked(w.t, id) {
+		if time.Now().After(deadline) {
+			w.t.Fatalf("%s: run %s's marker is not made", w.last, id)
+		}
+		w.filler()
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -535,6 +554,14 @@ func (w *srWorld) do(op []any) bool {
 		w.observeP()
 	case "elapse":
 		w.env["elapse"] = true
+		// The finished runs' markers first: their retention runs from their
+		// end, as their markers keep it.
+		if w.w.st == "done" {
+			w.marked("w")
+		}
+		if w.c.st == "done" {
+			w.marked(w.childID)
+		}
 		w.k.skew.Add(int64(25 * time.Hour))
 		w.filler()
 		// Retention ended: the finished runs go, as kairod moves its recent

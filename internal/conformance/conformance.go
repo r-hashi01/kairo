@@ -85,6 +85,7 @@ type kairod struct {
 	url, sock string
 	skew      *atomic.Int64
 	proxy     *holdProxy
+	e         *engine.Engine
 }
 
 func startKairod(t *testing.T) *kairod {
@@ -103,6 +104,7 @@ func startKairod(t *testing.T) *kairod {
 	if err := e.Start(); err != nil {
 		t.Fatal(err)
 	}
+	k.e = e
 	k.sock = filepath.Join(dir, "w.sock")
 	l, err := net.Listen("unix", k.sock)
 	if err != nil {
@@ -124,6 +126,7 @@ func startKairod(t *testing.T) *kairod {
 // kairod answered it, until released; and records the submissions.
 type holdProxy struct {
 	*httptest.Server
+	t      *testing.T
 	mu     sync.Mutex
 	pick   func(body map[string]any) bool
 	held   chan struct{}
@@ -137,7 +140,7 @@ func newHoldProxy(t *testing.T, target string) *holdProxy {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hp := &holdProxy{}
+	hp := &holdProxy{t: t}
 	rp := httputil.NewSingleHostReverseProxy(u)
 	rp.ModifyResponse = func(resp *http.Response) error {
 		if resp.Request.Header.Get("X-Conformance-Hold") != "" {
@@ -170,14 +173,18 @@ func newHoldProxy(t *testing.T, target string) *holdProxy {
 }
 
 // hold holds the answer to the next submission pick takes: held is closed
-// once kairod answered it; release lets it go on.
+// once kairod answered it; release lets it go on. It is released when the
+// test ends too, however it ends: a test that failed holding it still
+// closes the proxy (whose Close waits for the held request).
 func (hp *holdProxy) hold(pick func(map[string]any) bool) (held <-chan struct{}, release func()) {
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
 	hp.pick = pick
 	hp.held, hp.free = make(chan struct{}), make(chan struct{})
 	free := hp.free
-	return hp.held, sync.OnceFunc(func() { close(free) })
+	release = sync.OnceFunc(func() { close(free) })
+	hp.t.Cleanup(release) // before the proxy's Close (cleanups run last first)
+	return hp.held, release
 }
 
 // last: the last submission pick takes, as it was posted.
@@ -190,6 +197,13 @@ func (hp *holdProxy) last(pick func(map[string]any) bool) map[string]any {
 		}
 	}
 	return nil
+}
+
+// marked: run id finished and its marker is in kairod's index: kairod
+// answers for it (Get finds it) while it is not among its recent runs
+// (Engine.Finished), which a finished run leaves only once marked.
+func (k *kairod) marked(t *testing.T, id string) bool {
+	return !k.e.Finished(id) && k.status(t, id) != "none"
 }
 
 // status: run id's status as kairod keeps it (its HTTP API, not through
