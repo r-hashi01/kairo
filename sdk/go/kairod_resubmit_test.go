@@ -738,3 +738,200 @@ func TestKairodFinishedChildIsTakenByTheReplay(t *testing.T) {
 		t.Fatalf("after the approval: %q %v, the child ran %d times", out, err, calls.Load())
 	}
 }
+
+// getRaw reads run id on kairod, as its HTTP API gives it.
+func getRaw(t *testing.T, target, id string) map[string]any {
+	t.Helper()
+	resp, err := http.Get(target + "/v1/runs/" + url.PathEscape(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var ri map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&ri); err != nil {
+		t.Fatal(err)
+	}
+	return ri
+}
+
+// ADR 0099, 0101, 0103: the run kairod answered a submission with finished,
+// and its retention ended, before the SDK read it: its result is lost
+// (ResultLostError, ReasonNotKept), not an unknown run. For a call (an
+// action's call, a wait, a child workflow), the workflow is not failed for
+// it and the call is not made again: its drive stops, the workflow left
+// running.
+func TestKairodResultNotKeptIsLost(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		before bool
+		pick   func(*http.Request, map[string]any) bool
+	}{
+		// kairod's answer to the resubmission, held once kairod answered
+		{"run/answered", false, submitted("wf")},
+		// the drive's read of the run, held before it is forwarded (the
+		// second read of its input: Run's own is the first)
+		{"run/driven", true, func() func(*http.Request, map[string]any) bool {
+			n := 0
+			return func(r *http.Request, _ map[string]any) bool {
+				if r.Method == http.MethodGet && r.URL.Path == "/v1/runs/wf" && r.URL.Query().Get("input") == "true" {
+					n++
+				}
+				return n == 2
+			}
+		}()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var skew atomic.Int64
+			target, sock := kairodWithClock(t, &skew)
+			hp := newHoldProxy(t, target)
+			ctx := context.Background()
+			k, err := kairo.Connect(ctx, hp.URL, sock, kairo.Options{Mode: kairo.Suspend})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer k.Close()
+			kairo.Workflow(k, "echo", func(_ *kairo.Context, in string) (string, error) { return in, nil })
+			if err := k.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := kairo.Run[string](ctx, k, "echo", "first", kairo.WithID("wf")); err != nil || out != "first" {
+				t.Fatalf("first: %q %v", out, err)
+			}
+			held, release := hp.hold(tc.before, tc.pick)
+			defer release()
+			again := make(chan error, 1)
+			go func() { _, err := kairo.Run[string](ctx, k, "echo", "first", kairo.WithID("wf")); again <- err }()
+			select {
+			case <-held:
+			case err := <-again:
+				t.Fatalf("not held: %v", err)
+			}
+			if _, err := kairo.Run[string](ctx, k, "echo", "evict", kairo.WithID("other")); err != nil {
+				t.Fatal(err)
+			}
+			skew.Add(int64(25 * time.Hour)) // wf's retention ends; no other run of its id
+			release()
+			var rl *kairo.ResultLostError
+			if err := <-again; !errors.As(err, &rl) || rl.Reason != kairo.ReasonNotKept || rl.Workflow != "wf" || rl.Call != "" {
+				t.Fatalf("the run gave %v", err)
+			}
+		})
+	}
+	for _, call := range []string{"action", "wait", "child"} {
+		t.Run(call, func(t *testing.T) { testKairodCallResultNotKept(t, call) })
+	}
+}
+
+// testKairodCallResultNotKept: workflow wf's first drive makes its call (an
+// action's, a wait, a child workflow); its replay submits it again, and
+// kairod's answer is held while the call finishes and its retention ends.
+func testKairodCallResultNotKept(t *testing.T, call string) {
+	var skew atomic.Int64
+	target, sock := kairodWithClock(t, &skew)
+	hp := newHoldProxy(t, target)
+	ctx := context.Background()
+	k, err := kairo.Connect(ctx, hp.URL, sock, kairo.Options{Mode: kairo.Suspend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	var mu sync.Mutex
+	ran := 0         // how many times the call's work ran
+	var lost []error // what the call gave the workflow instead of a result
+	kairo.Action(k, "act", kairo.Unprotected, func(_ *kairo.TaskContext, in string) (string, error) {
+		mu.Lock()
+		ran++
+		mu.Unlock()
+		return "did " + in, nil
+	})
+	kairo.Workflow(k, "echo", func(_ *kairo.Context, in string) (string, error) {
+		mu.Lock()
+		ran++
+		mu.Unlock()
+		return in, nil
+	})
+	kairo.Workflow(k, "w", func(ctx *kairo.Context, _ any) (string, error) {
+		var out string
+		var err error
+		switch call {
+		case "action":
+			out, err = kairo.Call[string](ctx, "act", "x")
+		case "wait":
+			out, err = kairo.WaitFor[string](ctx, "go")
+		case "child":
+			out, err = kairo.Child[string](ctx, "echo", "x")
+		}
+		if err != nil {
+			if !errors.Is(err, kairo.ErrSuspended) { // the first drive's wait waits
+				mu.Lock()
+				lost = append(lost, err)
+				mu.Unlock()
+			}
+			return "", err
+		}
+		_, err = kairo.WaitFor[string](ctx, "more")
+		return out, err
+	})
+	if err := k.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kairo.Run[string](ctx, k, "w", nil, kairo.WithID("wf")); !errors.Is(err, kairo.ErrSuspended) {
+		t.Fatalf("first drive: %v", err)
+	}
+	plan := map[string]string{"action": "kairo.call/act", "wait": "kairo.wait/go", "child": "kairo.workflow"}[call]
+	var callID string
+	hp.mu.Lock()
+	for _, b := range hp.posted {
+		if b["parent"] == "wf" && b["plan"] == plan {
+			callID, _ = b["run_id"].(string)
+			break
+		}
+	}
+	hp.mu.Unlock()
+	if callID == "" {
+		t.Fatal("the call was not submitted")
+	}
+	if call == "wait" {
+		// The wait finishes: its signal comes.
+		resp, err := http.Post(target+"/v1/runs/"+url.PathEscape(callID)+"/signals/go", "application/json", bytes.NewReader([]byte(`"s"`)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		waitRaw(t, target, callID)
+	}
+	mu.Lock()
+	before := ran
+	mu.Unlock()
+	held, release := hp.hold(false, submitted(callID))
+	defer release()
+	again := make(chan error, 1)
+	go func() { _, err := kairo.Run[string](ctx, k, "w", nil, kairo.WithID("wf")); again <- err }()
+	select {
+	case <-held: // the replay's call, answered with its finished run
+	case err := <-again:
+		t.Fatalf("not held: %v", err)
+	}
+	if _, err := kairo.Run[string](ctx, k, "echo", "evict", kairo.WithID("other")); err != nil {
+		t.Fatal(err)
+	}
+	skew.Add(int64(25 * time.Hour)) // the call's retention ends; no other run of its id
+	release()
+	// The drive stopped on the call's result lost: Run tells why.
+	var stopped *kairo.ResultLostError
+	if err := <-again; !errors.Is(err, kairo.ErrSuspended) || !errors.As(err, &stopped) || stopped.Call != callID || stopped.Reason != kairo.ReasonNotKept {
+		t.Fatalf("the workflow's Run gave %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var rl *kairo.ResultLostError
+	if len(lost) != 1 || !errors.As(lost[0], &rl) || rl.Reason != kairo.ReasonNotKept || rl.Call != callID || rl.Workflow != "wf" {
+		t.Fatalf("the call gave %v", lost)
+	}
+	if ran != before+1 { // the evicting run of echo, only
+		t.Fatalf("the call's work ran again: %d, %d before", ran, before)
+	}
+	if ri := getRaw(t, target, "wf"); ri["status"] != "running" {
+		t.Fatalf("the workflow is %v: failed for its call's result lost", ri["status"])
+	}
+}

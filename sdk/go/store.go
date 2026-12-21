@@ -181,6 +181,13 @@ var errChildrenUnsettled = errors.New("kairo: children changed while settling th
 // by another run (ADR 0097). It changes nothing of the current run.
 var errStaleRun = errors.New("kairo: the work is for an earlier run of the same id")
 
+// errNotKept: the run of the generation a submission was answered with (on
+// kairod, the generation kairod gave) is not there any more, and no run of
+// its id is: it finished, and its result is no longer kept (its retention
+// ended). Its result is lost (ResultLostError, ReasonNotKept). An id never
+// answered for is ErrUnknownRun instead.
+var errNotKept = errors.New("kairo: the run the submission was answered with is gone, its result no longer kept")
+
 // checkParentGeneration: a child made for the parent run of generation gen
 // (ADR 0097).
 func checkParentGeneration(parent *RunRow, parentID, gen string) error {

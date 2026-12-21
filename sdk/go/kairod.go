@@ -493,15 +493,26 @@ type remoteReview struct {
 }
 
 // ofGen is read (get or a wait of a run), of the run of generation gen
-// only ("": any): another run of the id is errStaleRun.
+// only ("": any): another run of the id is errStaleRun; none, errNotKept.
 func (m *remote) ofGen(read func(context.Context, string) (RunInfo, error), gen string) func(context.Context, string) (RunInfo, error) {
 	return func(ctx context.Context, id string) (RunInfo, error) {
 		ri, err := read(ctx, id)
 		if err == nil {
 			err = ofKairodGen(ri, gen)
 		}
-		return ri, err
+		return ri, notKept(err, gen)
 	}
+}
+
+// notKept is err of a read of the run of generation gen, once kairod's
+// answer fixed it ("": not fixed): that run not there is errNotKept. An id
+// never answered for stays ErrUnknownRun, and any other error (a transport
+// failure, a read that failed) is err.
+func notKept(err error, gen string) error {
+	if gen != "" && errors.Is(err, ErrUnknownRun) {
+		return fmt.Errorf("%w (%w)", errNotKept, err)
+	}
+	return err
 }
 
 // ofKairodGen is nil if ri is of the run of generation gen on kairod ("":
@@ -624,6 +635,10 @@ func (m *remote) waitQuiescent(ctx context.Context, runID string) (RunInfo, erro
 		var out remoteInfo
 		status, err := m.call(ctx, http.MethodGet, runPath(runID)+"/quiescent?timeout=60s", nil, &out)
 		if err != nil {
+			var re *remoteError
+			if errors.As(err, &re) && re.status == http.StatusNotFound {
+				return RunInfo{}, fmt.Errorf("%w: %s", ErrUnknownRun, runID)
+			}
 			return RunInfo{}, err
 		}
 		if status == http.StatusOK {

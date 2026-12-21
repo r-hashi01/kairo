@@ -86,7 +86,8 @@ func (c *Context) refuse(err error) error {
 // lostCall is err, of call runID (an action's call, a wait or a child
 // workflow), as this drive takes it. The call's run gone, another run of
 // its id there now (errStaleRun), or its result no longer kept
-// (ErrResultLost), is the call's result lost, unless the run of the
+// (ErrResultLost, or errNotKept: the run its submission was answered with
+// not there any more), is the call's result lost, unless the run of the
 // workflow driven is gone too (its drive is then of an earlier run: err).
 // The call is not made again, and the workflow is not failed for it: as a
 // replay that left its record (ADR 0084), the drive stops, every later call
@@ -97,11 +98,14 @@ func (c *Context) lostCall(runID string, err error) error {
 	}
 	reason := ReasonNotKept
 	switch {
-	case errors.Is(err, errStaleRun):
-		reason = ReasonRunReplaced
+	case errors.Is(err, errStaleRun), errors.Is(err, errNotKept):
+		if !errors.Is(err, errNotKept) {
+			reason = ReasonRunReplaced // another run of its id there
+		}
 		if c.k.remote != nil {
-			// On kairod: the call's result is another run's of its id
-			// (ADR 0103), unless the workflow's own run is gone too.
+			// On kairod: the call's result is another run's of its id, or
+			// no longer kept (ADR 0103), unless the workflow's own run is
+			// gone too.
 			if c.kairodGen == "" {
 				return err
 			}
