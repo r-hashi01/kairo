@@ -1320,6 +1320,15 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			if !stuckDrive(err) {
 				k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err)
 			}
+			if refused(err) || errors.Is(err, ErrResultLost) {
+				// Stopped at a call or child made for another request, or at
+				// a call whose result is lost: the caller can tell why, as
+				// embedded.
+				if k.mode == Suspend {
+					return nil, fmt.Errorf("%w: %w", ErrSuspended, errors.Unwrap(err))
+				}
+				return nil, fmt.Errorf("workflow %s: %w: %w", id, ErrStopped, errors.Unwrap(err))
+			}
 			if k.mode == Suspend {
 				return nil, fmt.Errorf("%w: %v", ErrSuspended, err)
 			}

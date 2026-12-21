@@ -917,7 +917,11 @@ func testKairodCallResultNotKept(t *testing.T, call string) {
 	}
 	skew.Add(int64(25 * time.Hour)) // the call's retention ends; no other run of its id
 	release()
-	<-again
+	// The drive stopped on the call's result lost: Run tells why.
+	var stopped *kairo.ResultLostError
+	if err := <-again; !errors.Is(err, kairo.ErrSuspended) || !errors.As(err, &stopped) || stopped.Call != callID || stopped.Reason != kairo.ReasonNotKept {
+		t.Fatalf("the workflow's Run gave %v", err)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	var rl *kairo.ResultLostError
