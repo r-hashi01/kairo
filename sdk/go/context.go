@@ -292,10 +292,11 @@ func Child[O any](ctx *Context, name string, in any) (O, error) {
 		}
 	} else if err = ctx.keepsToRecord(id, true); err == nil {
 		out, err = ctx.k.runChildAs(ctx, name, raw, id, ctx.id, ctx.parentGen(), ctx.cancelled)
-		if refused(err) && !retryWorkflow(err) {
+		if callRefused(err) && !retryWorkflow(err) {
 			// The child reached was started for another request (ADR 0099),
-			// or is not driven here by its call-id rule (ADR 0101); one its
-			// own drive refused comes as a retry of it, and is its.
+			// is not a child of this run, or is not driven here by its
+			// call-id rule (ADR 0101); one its own drive refused comes as a
+			// retry of it, and is its.
 			err = ctx.refuse(err)
 		}
 		err = ctx.lostCall(id, err)

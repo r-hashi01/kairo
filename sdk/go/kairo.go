@@ -91,11 +91,11 @@ func retryWorkflow(err error) bool {
 
 // stuckDrive: err is a drive that stopped at something only a change can
 // move: a replay that left its record (ADR 0084), a request refused (ADR
-// 0099), a call-id rule version not here (ADR 0101), or a call's result
-// lost. Such a drive is given back to kairod without a retry: it is driven
+// 0099), a call's run not of this run, a call-id rule version not here (ADR
+// 0101), or a call's result lost. Such a drive is given back to kairod without a retry: it is driven
 // again when something of it happens, not at once (ADR 0060, 0063).
 func stuckDrive(err error) bool {
-	return err != nil && (errors.Is(err, ErrDiverged) || refused(err) || errors.Is(err, ErrResultLost))
+	return err != nil && (errors.Is(err, ErrDiverged) || callRefused(err) || errors.Is(err, ErrResultLost))
 }
 
 // retryDrive: kairod is asked to drive again at once: an explicit
@@ -1320,7 +1320,7 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			if !stuckDrive(err) {
 				k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err)
 			}
-			if refused(err) || errors.Is(err, ErrResultLost) {
+			if callRefused(err) || errors.Is(err, ErrResultLost) {
 				// Stopped at a call or child made for another request, or at
 				// a call whose result is lost: the caller can tell why, as
 				// embedded.
@@ -1387,7 +1387,7 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 				k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err, "retry_at", time.UnixMilli(retryAt))
 			}
 			if k.mode == Suspend {
-				if refused(err) || errors.Is(err, ErrResultLost) {
+				if callRefused(err) || errors.Is(err, ErrResultLost) {
 					// Stopped at a call or child made for another request
 					// (ADR 0099), not driven by its call-id rule (ADR 0101),
 					// or at a call whose result is lost: the caller can tell
@@ -1984,10 +1984,11 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 	var made string
 	existing, err := k.runs.run(c, plan, runInput, runID, runSpec{parent: c.id, parentGen: c.parentGen(), genOut: &made, request: q, check: q != nil, reach: reach})
 	if err != nil {
-		if refused(err) {
-			// A call this replay reached was made for another request:
-			// neither it goes on nor its result is used, and the drive stops
-			// with it, as one that left its record (ADR 0084, 0099).
+		if callRefused(err) {
+			// A call this replay reached was made for another request, or
+			// is not of this run: neither it goes on nor its result is used,
+			// and the drive stops with it, as one that left its record (ADR
+			// 0084, 0099).
 			err = c.refuse(err)
 		}
 		return nil, err
