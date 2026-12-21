@@ -12,15 +12,20 @@ out=${1:-$root/sdk/testdata/models/runtree}
 t="$root/scripts/qualification/tlc-trace.sh"
 m=RunTree
 "$t" holds $m RunTree
+# Judgments of the same record for the same request on both sides of a
+# restart (a smaller configuration: judge on, what it does not need off).
+"$t" holds $m RunTreeJudges
 while read -r cfg invariant name; do
   "$t" breaks $m "$cfg" "$invariant" "$out/runtree-$name.json"
 done <<'TRACES'
 RunTreeWitnessMadeAgain NotMadeAgainUnderTheSameRun made-again
 RunTreeWitnessNextRun NotMadeUnderTheNextRun next-run
 RunTreeWitnessRestart NotFinishedAfterARestart restart
+RunTreeWitnessJudged NotJudgedAcrossARestart judged
 RunTreeNoLaneChecks AnswersJustified fault-01-lane
 RunTreeNoByRecordedGen AnswersJustified fault-02-recorded-gen
 RunTreeNoMarkerKind AnswersJustified fault-03-marker-kind
+RunTreeNoRecoverKind VerdictsStable fault-03-recover-kind
 RunTreeNoRecoverKeeps ParentChild fault-04-recover
 RunTreeNoIndexByGen ParentChild fault-05-index-gen
 RunTreeNoDetachByGen CleanupLocal fault-07-detach-gen

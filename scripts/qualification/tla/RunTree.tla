@@ -38,6 +38,8 @@
                         meanwhile gives its place back finished
      PlaceQuiet     13  giving that place back does not wake the parent
      MarkerParent   15  ... only if the finished run is of the parent named
+     RecoverKind    3'  recovery keeps a graph child's marker's record that
+                        it is a graph run (judged the same after a restart)
    (Faults 6, 12 and 14 are the SDKs', in SdkResult.)
 
    Operations. Environment: submit (a submission of c's id, with P named
@@ -47,14 +49,20 @@
    ends for every finished run), sweep-c (c's expired marker is swept,
    when another run finishes on its shard), new-p (another run of P, once
    its marker expired), park (P's drive parks), restart (once), stop-lane
-   (once, while c runs; c on its own shard). kairod: rest (a submission,
+   (once, while c runs; c on its own shard), judge (an SDK submission of
+   c's id naming P, answered by c's finished run's marker at its look:
+   once before a restart and once after, so that the same record is judged
+   for the same request on both sides of it). kairod: rest (a submission,
    having looked for a finished run of its id, attaches to its parent and
    starts). A submission is held only where kairod has a point to hold it
    (testBeforeAttach): between its look and the rest. *)
 EXTENDS KairoDomain, Naturals, FiniteSets
 
 CONSTANTS LaneChecks, ByRecordedGen, MarkerKind, RecoverKeeps, IndexByGen, DetachByGen,
-          WakeByGen, KeepSameRun, RetakeFinished, RestorePlace, PlaceQuiet, MarkerParent
+          WakeByGen, KeepSameRun, RetakeFinished, RestorePlace, PlaceQuiet, MarkerParent, RecoverKind,
+          Judges   \* the configuration of judgments across a restart: judge on, the
+                   \* operations it does not need (lane, sweep, P's next run, cancel,
+                   \* park, runs of their own, the time passing) off
 
 Subs == {1, 2}
 MaxP == 2
@@ -219,6 +227,23 @@ Submit(s, par, req, kind) ==
     /\ UNCHANGED <<p, pexp, drive, live, mark, idx, lane, parentFirst, tRun, shadow, lastP, lastC, env,
                    acts, cleanups>>
 
+\* An SDK submission of c's id naming P's run now, answered at its look by
+\* c's finished run's marker: at most once before a restart and once after
+\* (it holds no submission slot).
+Judge(req, kind) ==
+    LET tag == IF "restart" \in env THEN "judge-after" ELSE "judge-before"
+        q == [pc |-> "done", parent |-> "p", pgen |-> p.gen, req |-> req, kind |-> kind]
+        a == FinishedAnswer(q, mark)
+    IN /\ Judges
+       /\ tag \notin env
+       /\ p.st = "running" /\ mark # NoRun /\ ~mark.exp
+       /\ Respond(q, a)
+       /\ Judged(q, mark.gen, a)
+       /\ env' = env \cup {tag}
+       /\ op' = <<"judge", req, kind>>
+       /\ UNCHANGED <<p, pexp, drive, live, mark, idx, lane, parentFirst, subs, tRun, shadow, lastP, lastC,
+                      acts, cleanups>>
+
 \* A submission of c's id with no parent: only of a new run of c of its own
 \* (the reach of a child by a submission omitting its parent, ADR 0065, is
 \* not this model's). Made at once, never held.
@@ -256,8 +281,10 @@ FinishP ==
           /\ p' = IF refuse THEN p ELSE [p EXCEPT !.st = "ended"]
           /\ drive' = IF refuse THEN drive ELSE "none"
           /\ shadow' = IF refuse THEN shadow ELSE "none"
+          \* P running at the restart, finished after it
+          /\ env' = IF ~refuse /\ "restart-running" \in env THEN env \cup {"finished-after-restart"} ELSE env
     /\ op' = <<"finish-p">>
-    /\ UNCHANGED <<pexp, live, mark, idx, lane, parentFirst, subs, tRun, lastP, lastC, env, acts, cleanups, verdicts>>
+    /\ UNCHANGED <<pexp, live, mark, idx, lane, parentFirst, subs, tRun, lastP, lastC, acts, cleanups, verdicts>>
 
 \* P's run ends without its children (an unguarded cancel, a limit).
 CancelP ==
@@ -328,9 +355,11 @@ Restart ==
        IN idx' = IF ~RecoverKeeps /\ ~parentFirst /\ p.st = "running" THEN NoRef ELSE rec
     /\ drive' = IF p.st = "running" THEN "ready" ELSE "none"
     /\ shadow' = IF p.st = "running" THEN "ready" ELSE "none"
-    /\ env' = env \cup {"restart"}
+    \* the markers recovered from the done log
+    /\ mark' = IF ~RecoverKind /\ mark # NoRun THEN [mark EXCEPT !.graph = FALSE] ELSE mark
+    /\ env' = env \cup {"restart"} \cup (IF p.st = "running" THEN {"restart-running"} ELSE {})
     /\ op' = <<"restart">>
-    /\ UNCHANGED <<p, pexp, live, mark, lane, parentFirst, subs, tRun, lastP, lastC, acts, responses, cleanups, verdicts>>
+    /\ UNCHANGED <<p, pexp, live, lane, parentFirst, subs, tRun, lastP, lastC, acts, responses, cleanups, verdicts>>
 
 \* c's lane stops for good (once, while c runs): nothing more of it is
 \* recorded.
@@ -405,9 +434,11 @@ Rest(s) ==
 Next ==
     \/ \E s \in Subs, req \in {"a", "b"}, kind \in {"sdk", "graph"} :
           lastC < MaxC /\ Submit(s, "p", req, kind)
-    \/ \E s \in Subs, req \in {"a", "b"} : lastC < MaxC /\ SubmitRoot(s, req)
     \/ \E s \in Subs : Rest(s)
-    \/ FinishC \/ FinishP \/ CancelP \/ Elapse \/ SweepC \/ NewP \/ Park \/ Restart \/ StopLane
+    \/ FinishC \/ FinishP \/ Restart
+    \/ \E req \in {"a", "b"}, kind \in {"sdk", "graph"} : Judge(req, kind)
+    \/ ~Judges /\ \E s \in Subs, req \in {"a", "b"} : lastC < MaxC /\ SubmitRoot(s, req)
+    \/ ~Judges /\ (CancelP \/ Elapse \/ SweepC \/ NewP \/ Park \/ StopLane)
 
 Spec == Init /\ [][Next]_vars
 
@@ -461,7 +492,11 @@ Progress == [](p.st = "running" => <>(Settled(PStatus, PWait)))
 NotMadeAgainUnderTheSameRun == ~(lastC = 2 /\ live # NoRun /\ live.parent = "p" /\ live.pgen = 1 /\ p.gen = 1)
 \* P's next run makes c once both expired.
 NotMadeUnderTheNextRun == ~(p.gen = 2 /\ live # NoRun /\ live.parent = "p" /\ live.pgen = 2)
-\* After a restart, P finishes once its child finished.
-NotFinishedAfterARestart == ~("restart" \in env /\ p.st = "ended" /\ tRun # NoRun /\ tRun.st = "finished" /\ tRun.parent = "p")
+\* P, running at a restart, finishes after it, once its child finished.
+NotFinishedAfterARestart ==
+    ~("finished-after-restart" \in env /\ tRun # NoRun /\ tRun.st = "finished" /\ tRun.parent = "p")
+\* The same record judged for the same request before a restart and after.
+NotJudgedAcrossARestart ==
+    ~(\E v1, v2 \in verdicts : v1.record = v2.record /\ v1.cond = v2.cond /\ ~v1.restarted /\ v2.restarted)
 
 =============================================================================

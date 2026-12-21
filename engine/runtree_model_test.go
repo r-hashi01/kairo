@@ -78,7 +78,18 @@ type rtTruth struct {
 	t          *rtRun
 	shadow     string // P's drive had no refused operation acted
 	subs       [3]*rtSub
-	parentPrev bool // the recovery order: P's shard first
+	parentPrev bool            // the recovery order: P's shard first
+	judged     map[string]bool // judge done before ("before") and after ("after") the restart
+	verdicts   []rtVerdict
+}
+
+// rtVerdict: a finished run of c judged for a request (KairoDomain's
+// Verdict): its record (the model's generation), the conditions, the answer.
+type rtVerdict struct {
+	record    int
+	cond      string
+	verdict   rtAns
+	restarted bool
 }
 
 func (t *rtTruth) found() bool { return t.t != nil && !(t.t.st == "finished" && t.t.exp) }
@@ -156,7 +167,13 @@ type rtWorld struct {
 }
 
 func (w *rtWorld) violate(format string, args ...any) {
-	w.broke = append(w.broke, fmt.Sprintf("%s: ", w.last)+fmt.Sprintf(format, args...))
+	v := fmt.Sprintf(format, args...)
+	for _, b := range w.broke {
+		if b[len(b)-len(v):] == v {
+			return // once, at the operation that broke it first
+		}
+	}
+	w.broke = append(w.broke, fmt.Sprintf("%s: ", w.last)+v)
 }
 
 func (w *rtWorld) config() Config {
@@ -200,7 +217,7 @@ func (w *rtWorld) start() {
 // shard, from 0), shard 2 for runs that only make the recent runs move on.
 func newRTWorld(t *testing.T, parentFirst bool) *rtWorld {
 	w := &rtWorld{t: t, st: newSharedStorage(), pGens: map[int]string{}, cGens: map[string]int{}}
-	w.truth = rtTruth{lastP: 1, shadow: "ready", parentPrev: parentFirst}
+	w.truth = rtTruth{lastP: 1, shadow: "ready", parentPrev: parentFirst, judged: map[string]bool{}}
 	w.start()
 	n := 0
 	w.p, w.c = idOn(w.e, w.pShard(), &n), idOn(w.e, w.cShard(), &n)
@@ -328,7 +345,20 @@ func (w *rtWorld) submit(s int, par, req, kind string) {
 		w.mu.Unlock()
 		q.pc, q.answeredNow = "done", true
 		w.answered(q, a, allowedNow, false)
+		w.judgedNow(q, a)
 	}
+}
+
+// judgedNow records the judgment of c's finished run for q, answered by it
+// at q's look (KairoDomain's Verdict).
+func (w *rtWorld) judgedNow(q *rtSub, a rtAnswer) {
+	tr := &w.truth
+	if tr.t == nil || tr.t.st != "finished" {
+		return
+	}
+	tr.verdicts = append(tr.verdicts, rtVerdict{record: tr.t.gen,
+		cond:    fmt.Sprintf("%s/%s/%d/%s", q.req, q.parent, q.pgen, q.kind),
+		verdict: rtAnswerOf(a), restarted: tr.restarted})
 }
 
 func (w *rtWorld) rest(s int) {
@@ -395,6 +425,16 @@ func (w *rtWorld) check(cleanup bool) {
 	if got := w.drive(); got != tr.shadow {
 		w.violate("P's drive is %s, the operations not refused make it %s", got, tr.shadow)
 	}
+	// The same record judged for the same conditions alike before and
+	// after a restart.
+	for i, v1 := range tr.verdicts {
+		for _, v2 := range tr.verdicts[i+1:] {
+			if v1.record == v2.record && v1.cond == v2.cond && v1.verdict != v2.verdict {
+				w.violate("c's run %d judged %v, then %v, for %s (restarted: %v, %v)",
+					v1.record, v1.verdict, v2.verdict, v1.cond, v1.restarted, v2.restarted)
+			}
+		}
+	}
 	if !w.quiet() || !tr.pRunning {
 		return
 	}
@@ -438,6 +478,34 @@ func (w *rtWorld) do(op []any) bool {
 		s := rtInt(op[1])
 		cleanup = tr.t != nil && tr.t.st == "finished" && tr.t.exp && !tr.t.swept
 		w.rest(s)
+	case "judge":
+		// An SDK submission naming P, answered at its look by c's
+		// finished run (held nowhere: it reaches no point to be held).
+		req, kind := op[1].(string), op[2].(string)
+		tag := "before"
+		if tr.restarted {
+			tag = "after"
+		}
+		tr.judged[tag] = true
+		plan, in := w.cInput(req, kind)
+		q := &rtSub{parent: "p", pgen: tr.pGen, req: req, kind: kind}
+		allowed := tr.subAllowed(q)
+		through := &rtSub{held: make(chan struct{}), release: make(chan struct{})}
+		close(through.release) // should it reach the point, it goes on
+		w.mu.Lock()
+		w.queue = append(w.queue, through)
+		w.mu.Unlock()
+		res, err := trySubmit(w.e, SubmitRequest{Plan: plan, RunID: w.c, Input: in, Parent: w.p, ParentGen: w.pGens[tr.pGen]})
+		w.mu.Lock()
+		for i, x := range w.queue {
+			if x == through {
+				w.queue = append(w.queue[:i], w.queue[i+1:]...)
+				break
+			}
+		}
+		w.mu.Unlock()
+		w.answered(q, rtAnswer{res, err}, allowed, false)
+		w.judgedNow(q, rtAnswer{res, err})
 	case "finish-c":
 		w.e.Signal(w.c, "go", json.RawMessage("1"))
 		wait(w.t, w.e, w.c)
@@ -536,6 +604,12 @@ func (w *rtWorld) enabled(op []any) bool {
 	case "rest":
 		s := rtInt(op[1])
 		return tr.subs[s] != nil && tr.subs[s].pc == "held"
+	case "judge":
+		tag := "before"
+		if tr.restarted {
+			tag = "after"
+		}
+		return !tr.judged[tag] && tr.pRunning && tr.t != nil && tr.t.st == "finished" && !tr.t.exp && !tr.t.swept
 	case "finish-c":
 		return tr.t != nil && tr.t.st == "running" && !tr.lane
 	case "finish-p":
@@ -607,6 +681,11 @@ func rtOps() [][]any {
 		}
 		ops = append(ops, []any{"rest", float64(s)})
 	}
+	for _, req := range []string{"a", "b"} {
+		for _, kind := range []string{"sdk", "graph"} {
+			ops = append(ops, []any{"judge", req, kind})
+		}
+	}
 	for _, name := range []string{"finish-c", "finish-p", "cancel-p", "elapse", "sweep-c", "new-p", "park", "restart", "stop-lane"} {
 		ops = append(ops, []any{name})
 	}
@@ -664,7 +743,7 @@ func TestRunTreeModel(t *testing.T) {
 					ops = append(ops, op)
 				}
 			}
-			for _, kind := range []string{"submit-root", "finish-p", "cancel-p", "elapse", "sweep-c", "new-p", "park", "restart", "stop-lane"} {
+			for _, kind := range []string{"submit-root", "judge", "finish-p", "cancel-p", "elapse", "sweep-c", "new-p", "park", "restart", "stop-lane"} {
 				if r.IntN(2) == 0 {
 					for _, op := range rtOps() {
 						if op[0] == kind {

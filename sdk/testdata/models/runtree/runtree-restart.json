@@ -3,6 +3,6 @@
   ["submit", 1, "p", "a", "graph"],
   ["rest", 1],
   ["finish-c"],
-  ["finish-p"],
-  ["restart"]
+  ["restart"],
+  ["finish-p"]
 ]
