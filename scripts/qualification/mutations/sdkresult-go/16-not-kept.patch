@@ -1,0 +1,14 @@
+Fault 16: the run a submission was answered with, gone before it is read
+(its retention ended), is an unknown run: not a result lost.
+--- a/sdk/go/kairod.go
++++ b/sdk/go/kairod.go
+@@ -509,9 +509,6 @@
+ // never answered for stays ErrUnknownRun, and any other error (a transport
+ // failure, a read that failed) is err.
+ func notKept(err error, gen string) error {
+-	if gen != "" && errors.Is(err, ErrUnknownRun) {
+-		return fmt.Errorf("%w (%w)", errNotKept, err)
+-	}
+ 	return err
+ }
+ 

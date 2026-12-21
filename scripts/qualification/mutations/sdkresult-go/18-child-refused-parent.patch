@@ -1,0 +1,14 @@
+Fault 18: a child refused for its parent (the run of its id not of this
+workflow's run) reaches the workflow function as an ordinary error: the
+workflow fails, instead of its drive stopping (ADR 0101).
+--- a/sdk/go/context.go
++++ b/sdk/go/context.go
+@@ -292,7 +292,7 @@
+ 		}
+ 	} else if err = ctx.keepsToRecord(id, true); err == nil {
+ 		out, err = ctx.k.runChildAs(ctx, name, raw, id, ctx.id, ctx.parentGen(), ctx.cancelled)
+-		if callRefused(err) && !retryWorkflow(err) {
++		if refused(err) && !retryWorkflow(err) {
+ 			// The child reached was started for another request (ADR 0099),
+ 			// is not a child of this run, or is not driven here by its
+ 			// call-id rule (ADR 0101); one its own drive refused comes as a

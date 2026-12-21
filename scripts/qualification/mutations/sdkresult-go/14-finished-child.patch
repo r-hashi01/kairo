@@ -1,0 +1,18 @@
+Fault 14: a finished child, not to be driven, is not read: its parent's
+replay does not get its kept result.
+--- a/sdk/go/kairo.go
++++ b/sdk/go/kairo.go
+@@ -1452,13 +1452,6 @@
+ 	if claim == nil {
+ 		// Not to drive: finished (its result is taken, of the run kairod
+ 		// checked, ADR 0099, 0103), or driven by another process.
+-		info, readErr := k.remote.ofGen(k.runs.get, made)(ctx, id)
+-		if readErr != nil {
+-			return nil, readErr
+-		}
+-		if info.Finished() {
+-			return done(id, info)
+-		}
+ 		return nil, errDrivenElsewhere
+ 	}
+ 	if made != "" && claim.Run.Generation != made {
