@@ -100,3 +100,14 @@ ADR 0023 で、`RunID` を冪等キーにした。ただし、終わった実行
   - `TestIdempotencyAcrossRestart`、`TestMarkersExpireAndRetire`、`TestMarkerWrittenOnRecovery`、`TestMarkerCap`、`TestEncryptedMarkers`（engine）
   - `TestRunIDReuseSurvivesRestart` は、時計を TTL より進めてから同じ ID を再利用するように変えた。
   - SQL の共通シナリオ（`sqltest`）に、記録が退役した後の再起動で、同じ RunID が既存として扱われ、大文字小文字だけ違う ID は別の実行になることを足した。
+
+## 実装で詰めた詳細（2026-12-22 追記、ADR 0017）
+
+Issue #261 の修正で、決定の範囲内で次のとおり詰めた。
+
+- 終わった実行は、終了のマーカーが索引に入るまで、最近の実行のキャッシュ（`RecentRuns`）に残す。出力を保持する実行のマーカーは、出力の保存（シャードのループの外）の後で書くので、その間に別の実行が終わってキャッシュから外れると、どこからも見つからなくなるため。キャッシュから外す順番が来た時点でマーカーがまだなければ、マーカーが索引に入ったときに外す。
+- マーカーの時刻は、書いた時刻ではなく、実行が終わった時刻（最後のイベントの時刻。`Get` の `finished_at`）にする。TTL は終わった時刻から数える。
+- このため、終了ログの追記の順（LSN）と、終わった時刻の順は一致しない（「終了ログは時刻順に追記される」は成り立たない）。
+  - 期限切れと上限 `IdempotencyMax` で捨てるのは、終わった時刻の順（同じなら LSN の順）に古いものから。上限は、索引にあるマーカーの件数で数える。
+  - 終了ログの退役の境界は、LSN の順で、索引にまだある最初のマーカー（と、削除中の保持出力のマーカー）までにする。順序を外れて捨てたマーカーは、境界を求めるときに読み飛ばす。
+- テスト: `TestKairodRunFoundWhileItsOutputIsKept`（sdk/go）、`TestMarkersExpireByWhenTheRunFinished`（engine。期限と上限、再起動の後に退役が期限内のマーカーを消していないこと）

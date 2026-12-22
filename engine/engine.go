@@ -104,6 +104,8 @@ type Config struct {
 
 	// RecentRuns is how many finished runs Get, Wait and Submit's
 	// idempotency remember with their output, in memory (default 100,000).
+	// A run whose marker is not in its index yet stays past it until it is
+	// (issue 261).
 	RecentRuns int
 
 	// IdempotencyTTL is how long a finished run of the file tier or above
@@ -394,6 +396,13 @@ type Engine struct {
 	// inlined before the blobs are deleted. Get sees them in finished; Wait
 	// waits for finish (issue #93).
 	inlining map[string]struct{}
+	// unmarked: finished runs whose marker is not in its index yet (their
+	// output being kept first), by id: they stay in finished, past
+	// RecentRuns, until it is, so Get and Submit always find them (issue
+	// 261). deferred: those of them past RecentRuns already, dropped from
+	// finished once marked.
+	unmarked map[string]int
+	deferred map[string]struct{}
 	finOrder []string
 	runEnd   atomic.Pointer[[]func(runID string)] // ADR 0044
 
@@ -500,6 +509,8 @@ func New(cfg Config) (_ *Engine, retErr error) {
 		waiters:      map[string][]chan RunInfo{},
 		finished:     map[string]RunInfo{},
 		inlining:     map[string]struct{}{},
+		unmarked:     map[string]int{},
+		deferred:     map[string]struct{}{},
 		io:           make(chan func()),
 		ioq:          mpsc.New[func()](),
 		ioStop:       make(chan struct{}),
@@ -1832,13 +1843,7 @@ func (e *Engine) finish(ri RunInfo) {
 	e.finished[ri.RunID] = ri
 	delete(e.inlining, ri.RunID)
 	e.finOrder = append(e.finOrder, ri.RunID)
-	if keep := e.cfg.RecentRuns; len(e.finOrder) > keep {
-		old := e.finOrder[:len(e.finOrder)-keep]
-		for _, id := range old {
-			delete(e.finished, id)
-		}
-		e.finOrder = append([]string(nil), e.finOrder[len(old):]...)
-	}
+	e.forgetRecent()
 	e.waitMu.Unlock()
 	for _, w := range ws {
 		w <- ri
@@ -1850,6 +1855,49 @@ func (e *Engine) finish(ri RunInfo) {
 			fn(ri.RunID)
 		}
 	}
+}
+
+// forgetRecent drops the finished runs past RecentRuns, oldest first; one
+// whose marker is not in its index yet is dropped only once it is
+// (marked). With waitMu held.
+func (e *Engine) forgetRecent() {
+	keep := e.cfg.RecentRuns
+	if len(e.finOrder) <= keep {
+		return
+	}
+	old := e.finOrder[:len(e.finOrder)-keep]
+	for _, id := range old {
+		if e.unmarked[id] > 0 {
+			e.deferred[id] = struct{}{}
+			continue
+		}
+		delete(e.finished, id)
+	}
+	e.finOrder = append([]string(nil), e.finOrder[len(old):]...)
+}
+
+// unmarkedRun: run id finished, and its marker will be in its index only
+// later (its output kept first): until marked, it stays in finished.
+func (e *Engine) unmarkedRun(id string) {
+	e.waitMu.Lock()
+	e.unmarked[id]++
+	e.waitMu.Unlock()
+}
+
+// marked: the marker of run id (one unmarkedRun named) is in its index:
+// finished may drop it now, as any other.
+func (e *Engine) marked(id string) {
+	e.waitMu.Lock()
+	if e.unmarked[id]--; e.unmarked[id] <= 0 {
+		delete(e.unmarked, id)
+		if _, ok := e.deferred[id]; ok {
+			// Past RecentRuns while its marker was not in the index: its
+			// marker answers for it now.
+			delete(e.deferred, id)
+			delete(e.finished, id)
+		}
+	}
+	e.waitMu.Unlock()
 }
 
 // OnRunEnd registers fn to be called when a run has finished, once its
