@@ -248,10 +248,21 @@ ReleaseC ==
 SignalP ==
     /\ Scenario = "child"
     /\ p = "waiting"
-    /\ Found(c)
-    /\ LET t == IF c.in # "x" THEN [took |-> "refused", value |-> "none", from |-> c.gen, drove |-> FALSE]
-                ELSE ChildTake(c.gen)
-       IN Took(c.gen, t, TRUE)
+    /\ IF "p-old" \in env
+       \* P started more than the retention ago (ADR 0049): its calls'
+       \* records may be gone, C's or not, so its resume is refused: nothing
+       \* of it runs again, and it stops, running (an error to the caller,
+       \* not a failure).
+       THEN /\ responses' = responses \cup {[op |-> "resume", kind |-> "lost", reason |-> "not-kept",
+                                              allowed |-> {Answer("lost", "not-kept")}]}
+            /\ p' = "stuck"
+            /\ UNCHANGED <<c, returns, reaches, effects>>
+       \* P started within it: whatever ended since started after P, so C is
+       \* there (P's, or another run in its place)
+       ELSE /\ Found(c)
+            /\ LET t == IF c.in # "x" THEN [took |-> "refused", value |-> "none", from |-> c.gen, drove |-> FALSE]
+                        ELSE ChildTake(c.gen)
+               IN Took(c.gen, t, TRUE)
     /\ op' = <<"signal">>
     /\ UNCHANGED <<w, subs, keptW, keptC, lastW, lastC, env>>
 
@@ -264,7 +275,8 @@ Elapse ==
     /\ (w.st = "done" /\ ~w.exp) \/ (c.st = "done" /\ ~c.exp)
     /\ w' = IF w.st = "done" THEN [w EXCEPT !.exp = TRUE] ELSE w
     /\ c' = IF c.st = "done" THEN [c EXCEPT !.exp = TRUE] ELSE c
-    /\ env' = env \cup {"elapse"}
+    \* P, started, is older than the retention from now on (ADR 0049)
+    /\ env' = env \cup {"elapse"} \cup (IF p # "none" THEN {"p-old"} ELSE {})
     /\ op' = <<"elapse">>
     /\ UNCHANGED <<p, subs, keptW, keptC, lastW, lastC, returns, reaches, responses, effects>>
 
@@ -360,7 +372,7 @@ NotReturnedAfterARerun == ~(\E r \in responses : r.op = "run" /\ r.kind = "lost"
 NotLostTheRunUnkept == ~(\E r \in responses : r.op = "run" /\ r.kind = "lost" /\ r.reason = "not-kept")
 NotReplayedTheChild == ~(\E r \in reaches : r.finished /\ r.took = "result")
 NotLostTheChild == ~(\E r \in responses : r.op = "child" /\ r.kind = "lost" /\ r.reason = "replaced")
-NotRefusedTheReplay == "squat" \in env \/ ~(\E r \in responses : r.op = "child" /\ r.kind = "refused")
+NotRefusedAnOldResume == ~(\E r \in responses : r.op = "resume")
 NotRefusedTheFirstCall == "squat" \notin env \/ ~(\E r \in responses : r.op = "child" /\ r.kind = "refused")
 NotLostTheChildUnkept == ~(\E r \in responses : r.op = "child" /\ r.kind = "lost" /\ r.reason = "not-kept")
 
