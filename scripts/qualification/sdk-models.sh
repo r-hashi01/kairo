@@ -16,6 +16,9 @@
 #   scripts/qualification/tlc-sdk-generation.sh   (writes sdk/testdata/models/generation)
 #   scripts/qualification/tlc-sdk-identity.sh     (writes sdk/testdata/models/identity)
 #   scripts/qualification/tlc-sdk-resubmit-reach.sh (writes sdk/testdata/models/resubmit)
+#   scripts/qualification/tlc-sdk-result.sh      (writes sdk/testdata/models/sdkresult;
+#                                                 replayed by internal/conformance, in each
+#                                                 SDK's ordinary tests)
 #
 #   scripts/qualification/sdk-models.sh [sdk...]   (default: every SDK below, and kairod)
 #
@@ -177,10 +180,11 @@ echo "== TLC"
 "$root/scripts/qualification/tlc-trace.sh" holds KairoDomainCheck KairoDomainCheck >"$work/tlc-domain.log" 2>&1 ||
 	{ cat "$work/tlc-domain.log" >&2; fail "TLC: the domain's common definitions (KairoDomainCheck)"; }
 cat "$work/tlc-domain.log"
-for m in recovery generation identity resubmit runtree; do
+for m in recovery generation identity resubmit runtree sdkresult; do
 	script=tlc-sdk-$m.sh
 	[ "$m" = resubmit ] && script=tlc-sdk-resubmit-reach.sh
 	[ "$m" = runtree ] && script=tlc-runtree.sh
+	[ "$m" = sdkresult ] && script=tlc-sdk-result.sh
 	"$root/scripts/qualification/$script" "$work/models/$m" >"$work/tlc-$m.log" 2>&1 ||
 		{ cat "$work/tlc-$m.log" >&2; fail "TLC: the $m model"; }
 	grep -E 'states found|breaks' "$work/tlc-$m.log"

@@ -1,0 +1,20 @@
+Fault 17: on kairod, a drive stopped at a call whose result is lost gives
+Run's caller the reason as text only: no ResultLostError to tell it by.
+--- a/sdk/go/kairo.go
++++ b/sdk/go/kairo.go
+@@ -1320,15 +1320,6 @@
+ 			if !stuckDrive(err) {
+ 				k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err)
+ 			}
+-			if callRefused(err) || errors.Is(err, ErrResultLost) {
+-				// Stopped at a call or child made for another request, or at
+-				// a call whose result is lost: the caller can tell why, as
+-				// embedded.
+-				if k.mode == Suspend {
+-					return nil, fmt.Errorf("%w: %w", ErrSuspended, errors.Unwrap(err))
+-				}
+-				return nil, fmt.Errorf("workflow %s: %w: %w", id, ErrStopped, errors.Unwrap(err))
+-			}
+ 			if k.mode == Suspend {
+ 				return nil, fmt.Errorf("%w: %v", ErrSuspended, err)
+ 			}

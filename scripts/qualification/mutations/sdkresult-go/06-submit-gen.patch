@@ -1,0 +1,13 @@
+Fault 6: Run does not keep the generation kairod answered its submission
+with: its result is read of the run of the id, whichever.
+--- a/sdk/go/kairo.go
++++ b/sdk/go/kairo.go
+@@ -1199,7 +1199,7 @@
+ 		}
+ 		// A generated id found taken is another's: tried again, not checked.
+ 		spec := runSpec{
+-			vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: o.parent, guardParent: o.parent != "", parentGen: parentGen, workflow: name, meta: meta, drive: token, genOut: &gen,
++			vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: o.parent, guardParent: o.parent != "", parentGen: parentGen, workflow: name, meta: meta, drive: token,
+ 			request: q, check: !generated, needParentGen: needParentGen, submitted: true}
+ 		existing, runErr := k.runs.run(ctx, planWorkflow, workflowIn, o.id, spec)
+ 		if errors.Is(runErr, errParentGenNeeded) {

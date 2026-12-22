@@ -1,0 +1,14 @@
+Fault 12: a child's submission does not keep the generation kairod
+answered it with: the parent takes the result of the run of the child's
+id, whichever.
+--- a/sdk/go/kairo.go
++++ b/sdk/go/kairo.go
+@@ -1441,7 +1441,7 @@
+ 	}
+ 	var made string // the child run kairod made or checked: its result is that run's (ADR 0103)
+ 	if _, err := k.runs.run(ctx, planWorkflow, workflowInput(name, version, in), id, runSpec{
+-		vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: parent, parentGen: parentGen, drive: token, genOut: &made,
++		vars: map[string]any{"started_at": k.nowFn().UnixMilli()}, parent: parent, parentGen: parentGen, drive: token,
+ 	}); err != nil {
+ 		return nil, err
+ 	}

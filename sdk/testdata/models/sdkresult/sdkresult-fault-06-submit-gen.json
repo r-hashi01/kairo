@@ -1,0 +1,8 @@
+[
+  ["init", "run"],
+  ["run", 1, "w", "first", false],
+  ["run", 2, "w", "first", true],
+  ["elapse"],
+  ["other", "w"],
+  ["release", 2]
+]

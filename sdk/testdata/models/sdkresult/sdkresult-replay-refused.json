@@ -1,0 +1,7 @@
+[
+  ["init", "child"],
+  ["start-p", false],
+  ["elapse"],
+  ["other", "c"],
+  ["signal"]
+]
