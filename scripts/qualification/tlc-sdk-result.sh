@@ -23,7 +23,10 @@ SdkResultWitnessChildLost NotLostTheChild child-lost
 SdkResultWitnessChildUnkept NotLostTheChildUnkept child-not-kept
 SdkResultWitnessFirstCallRefused NotRefusedTheFirstCall first-call-refused
 SdkResultWitnessOldResume NotRefusedAnOldResume old-resume-refused
+SdkResultWitnessReplayCrosses NotRefusedAfterTheClaim replay-crosses-retention
 SdkResultNoSubmitGenKept ResultIdentity fault-06-submit-gen
 SdkResultNoChildGenKept ResultIdentity fault-12-child-gen
 SdkResultNoFinishedChildTaken ResultReused fault-14-finished-child
+SdkResultNoSubmitChecksAge CallOnce fault-0105-age-at-claim-only
+SdkResultNoClaimChecksAge AnswersJustified fault-0105-claim-unchecked
 TRACES
