@@ -132,6 +132,7 @@ type srWorld struct {
 	env          map[string]bool
 	fillers      int
 	childID      string
+	pOld         bool // P started before the retention passed (ADR 0049)
 	broke        []string
 	last         string
 }
@@ -329,7 +330,7 @@ func (w *srWorld) enabled(op []any) bool {
 	case "squat":
 		return w.scenario == "child" && w.p == "none" && !w.c.present && !w.env["other"]
 	case "signal":
-		return w.scenario == "child" && w.p == "waiting" && found(w.c)
+		return w.scenario == "child" && w.p == "waiting" && (w.pOld || found(w.c))
 	case "elapse":
 		return !w.env["elapse"] && (w.w.st == "done" && !w.w.exp || w.c.st == "done" && !w.c.exp)
 	case "other", "raw":
@@ -561,6 +562,24 @@ func (w *srWorld) do(op []any) bool {
 		w.observeP()
 		w.filler()
 	case "signal":
+		if w.pOld {
+			// P started more than the retention ago (ADR 0049): its resume
+			// is refused, its calls' records may be gone. Nothing of it runs
+			// again, its function included, and it stops, running.
+			before, seen := w.ran(), len(w.d.ChildSeen())
+			o := w.d.Signal(w.ctx, "p", "go", "s")
+			w.expectRan(before, nil)
+			if cs := w.d.ChildSeen(); len(cs) > seen {
+				w.violate("the refused resume ran the parent's function again (it was given %+v)", cs[len(cs)-1])
+			}
+			w.judge("the parent's resume", o, map[string]bool{"lost:not-kept": true})
+			if o.Kind == "lost" && o.Call != "" {
+				w.violate("the refused resume names call %q: it is the workflow's, of no call", o.Call)
+			}
+			w.p = "stuck"
+			w.observeP()
+			break
+		}
 		// The replay reaches the child of its own run: its kept result is
 		// given, its function not run again.
 		g := w.c.gen
@@ -609,6 +628,7 @@ func (w *srWorld) do(op []any) bool {
 		w.filler()
 	case "elapse":
 		w.env["elapse"] = true
+		w.pOld = w.p != "none" // P, started, is older than the retention from now on
 		// The finished runs' markers first: their retention runs from their
 		// end, as their markers keep it.
 		if w.w.st == "done" {
@@ -714,7 +734,7 @@ func (w *srWorld) settle() {
 			w.do([]any{"release", float64(s)})
 		}
 	}
-	if w.scenario == "child" && w.p == "waiting" && found(w.c) {
+	if w.scenario == "child" && w.p == "waiting" && (w.pOld || found(w.c)) {
 		w.do([]any{"signal"})
 	}
 	if w.scenario == "child" && w.p != "done" && w.p != "stuck" && w.p != "none" && w.p != "waiting" {
