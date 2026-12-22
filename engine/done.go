@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"container/heap"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -413,6 +414,37 @@ type doneRef struct {
 	lsn uint64
 }
 
+// doneHeap is a min-heap of markers by when their run finished (then log
+// order).
+type doneHeap []doneRef
+
+func (h doneHeap) Len() int { return len(h) }
+func (h doneHeap) Less(i, j int) bool {
+	return h[i].at < h[j].at || h[i].at == h[j].at && h[i].lsn < h[j].lsn
+}
+func (h doneHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *doneHeap) Push(x any)   { *h = append(*h, x.(doneRef)) }
+func (h *doneHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	old[len(old)-1] = doneRef{}
+	*h = old[:len(old)-1]
+	return x
+}
+
+// track records a marker in the index in both orders.
+func (d *doneLog) track(ref doneRef) {
+	d.order = append(d.order, ref)
+	heap.Push(&d.byAt, ref)
+}
+
+// live: ref is the marker in the index for its id (not one replaced).
+// With idx.mu held.
+func (d *doneLog) live(ref doneRef) bool {
+	en, ok := d.idx.m[ref.id]
+	return ok && en.lsn == ref.lsn
+}
+
 type doneWait struct {
 	lsn   uint64
 	after func()
@@ -428,11 +460,18 @@ type doneLog struct {
 	durable   uint64
 	failed    error
 	waiting   []doneWait // finish jobs waiting for their marker, in LSN order
-	order     []doneRef  // markers in the index, oldest first, from head
-	head      int
-	expired   int // markers dropped since the last Retire
-	warned    bool
-	idx       doneIndex
+	// order: markers logged, in log (LSN) order from head, for the bound
+	// the log is retired behind; byAt: the same, by when each run
+	// finished, for what expires (by IdempotencyTTL, or past the cap)
+	// first. A run's marker is logged once its output is kept, so the two
+	// orders differ (issue 261). Either may hold markers no longer in the
+	// index (replaced by a later run of the id), skipped as they come up.
+	order   []doneRef
+	head    int
+	byAt    doneHeap
+	expired int // markers dropped since the last Retire
+	warned  bool
+	idx     doneIndex
 	// expiredKept: kept outputs recovery found no longer needed (expired,
 	// or replaced by a later marker), deleted once the whole log is read
 	// (ADR 0050).
@@ -517,7 +556,7 @@ func (s *shard) addMarker(r *run, status string, kept bool, gen uint64, digest r
 	d.idx.mu.Lock()
 	d.idx.m[r.id] = doneFromMarker(m, d.lsn)
 	d.idx.mu.Unlock()
-	d.order = append(d.order, doneRef{id: r.id, at: m.at, lsn: d.lsn})
+	d.track(doneRef{id: r.id, at: m.at, lsn: d.lsn})
 	if after != nil {
 		d.waiting = append(d.waiting, doneWait{lsn: d.lsn, after: after})
 	}
@@ -601,9 +640,9 @@ func (s *shard) doneAck(lsn uint64, err error) {
 	}
 }
 
-// expireMarkers drops markers older than IdempotencyTTL, and the oldest
-// ones beyond the per-shard cap, from the index; the done log is retired
-// behind them.
+// expireMarkers drops markers of runs that finished before IdempotencyTTL,
+// and those of the runs that finished first beyond the per-shard cap, from
+// the index; the done log is retired behind the first one still in it.
 func (s *shard) expireMarkers() {
 	d := s.doneLog
 	cut := s.markerCut()
@@ -615,20 +654,20 @@ func (s *shard) expireMarkers() {
 		// first finish after a long idle period may expire millions).
 		d.idx.mu.Lock()
 		more = false
-		for n := 0; d.head < len(d.order); n++ {
+		for n := 0; len(d.byAt) > 0; n++ {
 			if n == expireChunk {
 				more = true
 				break
 			}
-			ref := d.order[d.head]
-			over := len(d.order)-d.head > limit
-			if ref.at >= cut && !over {
-				break
-			}
-			if over && ref.at >= cut && !d.warned {
-				d.warned, warn = true, true
-			}
+			ref := d.byAt[0]
 			if en, ok := d.idx.m[ref.id]; ok && en.lsn == ref.lsn {
+				over := len(d.idx.m) > limit
+				if ref.at >= cut && !over {
+					break
+				}
+				if over && ref.at >= cut && !d.warned {
+					d.warned, warn = true, true
+				}
 				delete(d.idx.m, ref.id)
 				s.forgetTree(ref.id)
 				if en.parent != "" {
@@ -638,8 +677,7 @@ func (s *shard) expireMarkers() {
 					kept = append(kept, keptRef{id: ref.id, gen: en.gen, lsn: ref.lsn, run: en.run, known: en.known})
 				}
 			}
-			d.order[d.head] = doneRef{}
-			d.head++
+			heap.Pop(&d.byAt)
 			d.expired++
 		}
 		d.idx.mu.Unlock()
@@ -650,6 +688,7 @@ func (s *shard) expireMarkers() {
 	if len(kept) > 0 {
 		s.deleteKept(kept)
 	}
+	bound := s.markerBound() // moves order's head past the markers dropped
 	if d.head > 1024 && d.head*2 > len(d.order) {
 		n := copy(d.order, d.order[d.head:])
 		clear(d.order[n:])
@@ -657,14 +696,22 @@ func (s *shard) expireMarkers() {
 	}
 	if d.expired >= markerRetireEvery && d.failed == nil {
 		d.expired = 0
-		d.committer.Retire(s.markerBound())
+		d.committer.Retire(bound)
 	}
 }
 
-// markerBound is the first done-log LSN still needed: the oldest marker
-// in the index, or of a kept output still being deleted.
+// markerBound is the first done-log LSN still needed: the first marker
+// logged that is still in the index, or of a kept output still being
+// deleted. It moves order's head past the markers no longer in the index
+// (shard loop, or recovery before it).
 func (s *shard) markerBound() uint64 {
 	d := s.doneLog
+	d.idx.mu.RLock()
+	for d.head < len(d.order) && !d.live(d.order[d.head]) {
+		d.order[d.head] = doneRef{}
+		d.head++
+	}
+	d.idx.mu.RUnlock()
 	b := d.lsn + 1
 	if d.head < len(d.order) {
 		b = d.order[d.head].lsn
@@ -708,7 +755,7 @@ func (s *shard) recoverMarkers() error {
 		if m.parent != "" {
 			s.e.addRecoveredChild(m.parent, m.runID, m.parentGen, true)
 		}
-		d.order = append(d.order, doneRef{id: m.runID, at: m.at, lsn: lsn})
+		d.track(doneRef{id: m.runID, at: m.at, lsn: lsn})
 		return nil
 	})
 	if err != nil {
@@ -748,7 +795,7 @@ func (s *shard) writeMarkers(ms []marker) error {
 			d.deleting[old.lsn] = struct{}{}
 		}
 		d.idx.m[m.runID] = doneFromMarker(m, d.lsn)
-		d.order = append(d.order, doneRef{id: m.runID, at: m.at, lsn: d.lsn})
+		d.track(doneRef{id: m.runID, at: m.at, lsn: d.lsn})
 	}
 	d.durable = d.lsn
 	return nil
