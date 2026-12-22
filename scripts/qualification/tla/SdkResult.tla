@@ -31,6 +31,11 @@
    The truth these are judged against does not use them: a parent is old
    once the retention passed after it started (a fact of the time), and a
    call of an old parent whose run is not there may be one made before.
+   The retention (IdempotencyTTL) is one, fixed for the whole behaviour:
+   the model checks ADR 0105 under its premise that the period does not
+   change while a workflow lives (a period extended lets a call whose
+   record went under the old one be made again, outside its guarantee),
+   and with markers kept (a positive period, a tier that keeps them).
 
    Two scenarios (Scenario), each small:
      "run"    submitters run workflow W (id "w", an echo: its result is
