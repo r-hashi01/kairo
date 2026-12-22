@@ -688,7 +688,7 @@ func (s *shard) expireMarkers() {
 	if len(kept) > 0 {
 		s.deleteKept(kept)
 	}
-	bound := s.markerBound() // moves order's head past the markers dropped
+	s.advanceOrder()
 	if d.head > 1024 && d.head*2 > len(d.order) {
 		n := copy(d.order, d.order[d.head:])
 		clear(d.order[n:])
@@ -696,15 +696,14 @@ func (s *shard) expireMarkers() {
 	}
 	if d.expired >= markerRetireEvery && d.failed == nil {
 		d.expired = 0
-		d.committer.Retire(bound)
+		d.committer.Retire(s.markerBound())
 	}
 }
 
-// markerBound is the first done-log LSN still needed: the first marker
-// logged that is still in the index, or of a kept output still being
-// deleted. It moves order's head past the markers no longer in the index
-// (shard loop, or recovery before it).
-func (s *shard) markerBound() uint64 {
+// advanceOrder moves order's head past the markers no longer in the index
+// (dropped out of log order, or replaced). Shard loop, or recovery before
+// it.
+func (s *shard) advanceOrder() {
 	d := s.doneLog
 	d.idx.mu.RLock()
 	for d.head < len(d.order) && !d.live(d.order[d.head]) {
@@ -712,6 +711,14 @@ func (s *shard) markerBound() uint64 {
 		d.head++
 	}
 	d.idx.mu.RUnlock()
+}
+
+// markerBound is the first done-log LSN still needed: the first marker
+// logged that is still in the index, or of a kept output still being
+// deleted.
+func (s *shard) markerBound() uint64 {
+	d := s.doneLog
+	s.advanceOrder()
 	b := d.lsn + 1
 	if d.head < len(d.order) {
 		b = d.order[d.head].lsn

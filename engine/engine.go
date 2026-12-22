@@ -104,6 +104,8 @@ type Config struct {
 
 	// RecentRuns is how many finished runs Get, Wait and Submit's
 	// idempotency remember with their output, in memory (default 100,000).
+	// A run whose marker is not in its index yet stays past it until it is
+	// (issue 261).
 	RecentRuns int
 
 	// IdempotencyTTL is how long a finished run of the file tier or above
@@ -397,8 +399,10 @@ type Engine struct {
 	// unmarked: finished runs whose marker is not in its index yet (their
 	// output being kept first), by id: they stay in finished, past
 	// RecentRuns, until it is, so Get and Submit always find them (issue
-	// 261).
+	// 261). deferred: those of them past RecentRuns already, dropped from
+	// finished once marked.
 	unmarked map[string]int
+	deferred map[string]struct{}
 	finOrder []string
 	runEnd   atomic.Pointer[[]func(runID string)] // ADR 0044
 
@@ -506,6 +510,7 @@ func New(cfg Config) (_ *Engine, retErr error) {
 		finished:     map[string]RunInfo{},
 		inlining:     map[string]struct{}{},
 		unmarked:     map[string]int{},
+		deferred:     map[string]struct{}{},
 		io:           make(chan func()),
 		ioq:          mpsc.New[func()](),
 		ioStop:       make(chan struct{}),
@@ -1852,8 +1857,8 @@ func (e *Engine) finish(ri RunInfo) {
 	}
 }
 
-// forgetRecent drops the finished runs past RecentRuns, oldest first, but
-// not one whose marker is not in its index yet: it stays until it is
+// forgetRecent drops the finished runs past RecentRuns, oldest first; one
+// whose marker is not in its index yet is dropped only once it is
 // (marked). With waitMu held.
 func (e *Engine) forgetRecent() {
 	keep := e.cfg.RecentRuns
@@ -1861,15 +1866,14 @@ func (e *Engine) forgetRecent() {
 		return
 	}
 	old := e.finOrder[:len(e.finOrder)-keep]
-	var stay []string
 	for _, id := range old {
 		if e.unmarked[id] > 0 {
-			stay = append(stay, id)
+			e.deferred[id] = struct{}{}
 			continue
 		}
 		delete(e.finished, id)
 	}
-	e.finOrder = append(stay, e.finOrder[len(old):]...)
+	e.finOrder = append([]string(nil), e.finOrder[len(old):]...)
 }
 
 // unmarkedRun: run id finished, and its marker will be in its index only
@@ -1886,8 +1890,13 @@ func (e *Engine) marked(id string) {
 	e.waitMu.Lock()
 	if e.unmarked[id]--; e.unmarked[id] <= 0 {
 		delete(e.unmarked, id)
+		if _, ok := e.deferred[id]; ok {
+			// Past RecentRuns while its marker was not in the index: its
+			// marker answers for it now.
+			delete(e.deferred, id)
+			delete(e.finished, id)
+		}
 	}
-	e.forgetRecent()
 	e.waitMu.Unlock()
 }
 
