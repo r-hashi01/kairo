@@ -2,5 +2,5 @@
   ["init", "child"],
   ["start-p", false],
   ["elapse"],
-  ["signal"]
+  ["signal", false]
 ]
