@@ -211,6 +211,9 @@ type startReq struct {
 	// once that is more than IdempotencyTTL before the moment a new run
 	// would be made, none is (ADR 0105, decision 3).
 	parentStarted int64
+	// attached: attach added a place for it to its parent's children,
+	// given back if it is refused (ADR 0105).
+	attached      bool
 	workflow      string
 	meta          json.RawMessage
 	creationOrder int64
@@ -1088,10 +1091,14 @@ func (s *shard) startRun(sr *startReq) {
 		// No run of the id, and its parent started more than
 		// IdempotencyTTL ago, judged now, as the run would be made: this
 		// call may be one the parent made before, finished, its record
-		// gone; it is not made (again) (ADR 0105, decision 3). Submit gives
-		// back the place attach took.
+		// gone; it is not made (again) (ADR 0105, decision 3). The place
+		// attach took is given back here, as Submit may have stopped
+		// waiting (its context done) and not read this reply.
 		s.e.starts.Drop(sr.startTicket)
 		s.e.adm.Release(sr.tenant)
+		if sr.attached {
+			s.e.detach(sr.parent, sr.runID, sr.parentGen)
+		}
 		sr.reply <- startReply{err: fmt.Errorf("%w: workflow %s", ErrResumeExpired, sr.parent)}
 		return
 	}

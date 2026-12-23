@@ -1113,7 +1113,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		return SubmitResult{}, fmt.Errorf("engine: drawing the run's generation: %w", err)
 	}
 	sr := &startReq{runID: id, gen: gen, generated: generated, parent: req.Parent, parentGen: parentGen, parentGenSent: parentGenSent, workflow: req.Workflow, meta: req.Meta, tenant: req.Tenant, plan: p, tier: tier, input: req.Input, entry: req.Entry, limits: lim, depth: req.Depth, vars: req.Vars, drive: req.Drive, initialSignal: req.InitialSignal,
-		keep: req.KeepOutput && tier >= TierFile, parentStarted: parentStarted, reply: reply}
+		keep: req.KeepOutput && tier >= TierFile, parentStarted: parentStarted, attached: attached, reply: reply}
 	if req.Parent != "" || req.Workflow != "" {
 		order, err := e.nextCreationOrder()
 		if err != nil {
@@ -1210,7 +1210,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 				// Its start may be durable (ADR 0093): the same id says.
 				return SubmitResult{RunID: id}, r.err
 			}
-			if attached {
+			if attached && !errors.Is(r.err, ErrResumeExpired) { // its shard gave the place back
 				e.detach(req.Parent, id, parentGen)
 			}
 			return SubmitResult{}, r.err
