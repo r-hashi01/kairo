@@ -353,6 +353,11 @@ var (
 	ErrClosed            = errors.New("engine: closed")
 	ErrParentUnavailable = errors.New("engine: parent unavailable")
 	ErrChildrenUnsettled = errors.New("engine: children unsettled")
+	// ErrResumeExpired: a code workflow that started more than
+	// IdempotencyTTL ago is not driven, and makes no new call: a call it
+	// made may have finished and its record gone, and would be made again
+	// (ADR 0105). Its run is left as it is, running.
+	ErrResumeExpired = errors.New("engine: the workflow started more than IdempotencyTTL ago: it is not resumed")
 	// ErrFenced: another engine took over this engine's storage (ADR 0091),
 	// and this engine stopped. A request that was in flight may or may not
 	// have been recorded: ask the new owner (submit again with the same
@@ -1070,7 +1075,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		res, _, err := e.answerExisting(ctx, req, p, id, f)
 		return res, err
 	}
-	attached := false
+	attached, parentStarted := false, int64(0)
 	var parentGen, sentParentGen runGen
 	parentGenSent := false
 	if req.Parent != "" {
@@ -1082,7 +1087,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 			testBeforeAttach(id)
 		}
 		var err error
-		attached, parentGen, err = e.attach(req.Parent, id, sentParentGen)
+		attached, parentGen, parentStarted, err = e.attach(req.Parent, id, sentParentGen)
 		if err != nil {
 			return SubmitResult{}, err
 		}
@@ -1108,7 +1113,7 @@ func (e *Engine) submitID(ctx context.Context, req SubmitRequest, p *ir.Plan, ti
 		return SubmitResult{}, fmt.Errorf("engine: drawing the run's generation: %w", err)
 	}
 	sr := &startReq{runID: id, gen: gen, generated: generated, parent: req.Parent, parentGen: parentGen, parentGenSent: parentGenSent, workflow: req.Workflow, meta: req.Meta, tenant: req.Tenant, plan: p, tier: tier, input: req.Input, entry: req.Entry, limits: lim, depth: req.Depth, vars: req.Vars, drive: req.Drive, initialSignal: req.InitialSignal,
-		keep: req.KeepOutput && tier >= TierFile, reply: reply}
+		keep: req.KeepOutput && tier >= TierFile, parentStarted: parentStarted, reply: reply}
 	if req.Parent != "" || req.Workflow != "" {
 		order, err := e.nextCreationOrder()
 		if err != nil {
@@ -1278,8 +1283,9 @@ func (e *Engine) answerFound(ctx context.Context, req SubmitRequest, p *ir.Plan,
 }
 
 // attach adds child to the children of parent's run, of generation gen if
-// not zero (ADR 0103), and returns that run's generation.
-func (e *Engine) attach(parent, child string, gen runGen) (bool, runGen, error) {
+// not zero (ADR 0103), and returns that run's generation, and when that run
+// started (ADR 0105).
+func (e *Engine) attach(parent, child string, gen runGen) (bool, runGen, int64, error) {
 	reply := make(chan attachReply, 1)
 	e.shardFor(parent).inbox.Push(msg{kind: mAttach, runID: parent, child: child, gen: gen, attachReply: reply})
 	// Once the request is in the inbox, wait for its result even if Submit's
@@ -1287,9 +1293,9 @@ func (e *Engine) attach(parent, child string, gen runGen) (bool, runGen, error) 
 	// returned, leaving a reservation that nobody can remove.
 	select {
 	case r := <-reply:
-		return r.added, r.gen, r.err
+		return r.added, r.gen, r.started, r.err
 	case <-e.stopped:
-		return false, runGen{}, e.closedErr()
+		return false, runGen{}, 0, e.closedErr()
 	}
 }
 

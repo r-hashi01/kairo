@@ -175,6 +175,26 @@ type TreeStore interface {
 // parent's tree (ADR 0065).
 var ErrParentUnavailable = errors.New("kairo: parent workflow is unavailable")
 
+// ErrResumeExpired: on kairod, a workflow that started more than kairod's
+// IdempotencyTTL ago is not resumed (not driven, and no new call made for
+// it): a call it made may have finished and its record gone, and would run
+// again (ADR 0105). The workflow is left running, stopped; it is not failed.
+// Run in suspend mode gives it with ErrSuspended (ErrStopped otherwise).
+var ErrResumeExpired = errors.New("kairo: the workflow started more than kairod's retention ago, and is not resumed")
+
+// ResumeExpiredError is ErrResumeExpired for a workflow: its run's id. It
+// names no call: which call's record is gone, if any, is not known.
+type ResumeExpiredError struct {
+	Workflow string
+}
+
+func (e *ResumeExpiredError) Error() string {
+	return fmt.Sprintf("kairo: workflow %s started more than kairod's retention (IdempotencyTTL) ago: it is not resumed, "+
+		"nor any new call made for it, so that no call whose record is gone runs again; it is not failed: cancel it to end it", e.Workflow)
+}
+
+func (e *ResumeExpiredError) Is(target error) bool { return target == ErrResumeExpired }
+
 var errChildrenUnsettled = errors.New("kairo: children changed while settling the workflow")
 
 // errStaleRun: work for an earlier run of an id, the id since used again

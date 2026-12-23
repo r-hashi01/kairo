@@ -132,9 +132,16 @@ type srWorld struct {
 	env          map[string]bool
 	fillers      int
 	childID      string
-	pOld         bool // P started before the retention passed (ADR 0049)
+	pOld         bool // P started before the retention passed (ADR 0049, 0105)
+	replay       *srReplay
 	broke        []string
 	last         string
+}
+
+// srReplay: P's replay, its submission of C held before kairod saw it.
+type srReplay struct {
+	release func()
+	result  chan Outcome
 }
 
 type srSub struct {
@@ -301,11 +308,81 @@ func (w *srWorld) observeP() {
 	}
 }
 
+// expectExpired: P not resumed, past kairod's retention (ADR 0105): its Run
+// tells both that it stopped and why, naming no call.
+func (w *srWorld) expectExpired(o Outcome) {
+	w.judge("the parent's resume", o, map[string]bool{"resume-expired": true})
+	if o.Kind == "resume-expired" && !o.Suspended {
+		w.violate("the parent's resume gave %s (%s), not as a stop", answer(o), o.Detail)
+	}
+}
+
+// replayed: P's replay's submission of C reaches kairod (run gives what
+// P's Run gave). C there answers as any child: its kept result to its own
+// replay (its function not run again), or refused when it is a run of its
+// own made by others. None there, P past its retention: it may be a call
+// P made before, its record gone: refused, nothing made (ADR 0105,
+// decision 3), and P stops. (P within its retention finds C: whatever P
+// made finished after P started, and is kept.)
+func (w *srWorld) replayed(before map[string]int, seen int, run func() Outcome) {
+	if !found(w.c) {
+		if !w.pOld {
+			w.violate("P, within its retention, finds no C")
+		}
+		o := run()
+		w.expectRan(before, nil)
+		took := Outcome{Kind: "none"}
+		if cs := w.d.ChildSeen(); len(cs) > seen {
+			took = cs[len(cs)-1]
+		} else {
+			w.violate("the replay gave the parent's function no child answer (the parent gave %+v)", o)
+		}
+		w.judge("the call of C, to the replay past the retention", took, map[string]bool{"resume-expired": true})
+		w.expectExpired(o)
+		w.p = "stuck"
+		w.observeP()
+		return
+	}
+	g := w.c.gen
+	own := g == w.subs[1].gen && w.c.in == "x" // the child P made, the same request
+	allowed := map[string]bool{"ok:" + w.keptC[g]: true}
+	if w.c.in != "x" {
+		allowed = map[string]bool{"refused:parent": true} // a run of its own there, made by others
+	}
+	o := run()
+	// Reused (its kept result, its function not run again), or refused.
+	w.expectRan(before, nil)
+	took := Outcome{Kind: "none"}
+	if cs := w.d.ChildSeen(); len(cs) > seen {
+		took = cs[len(cs)-1]
+	} else {
+		w.violate("the replay gave the parent's function no child result (the parent gave %+v)", o)
+	}
+	w.judge("the finished child, to the replay", took, allowed)
+	if took.Kind == "ok" && !own {
+		w.violate("the replay took a child that is not its own")
+	}
+	if w.c.in != "x" {
+		w.p = "stuck"
+		w.expectStop(o, took)
+	} else {
+		w.p = "done"
+		w.judge("the parent", o, map[string]bool{"ok:" + w.keptC[g]: true})
+	}
+	w.observeP()
+}
+
 // expectStop: the parent's drive stopped on the child's answer took (a
 // result lost, a refusal): its Run tells both that it stopped and why (o),
 // of the child's call.
 func (w *srWorld) expectStop(o, took Outcome) {
-	w.judge("the parent's run", o, map[string]bool{answer(took): true})
+	allowed := map[string]bool{answer(took): true}
+	if w.pOld {
+		// P past its retention: a resume after the stop is refused before
+		// it reaches anything (ADR 0105, decision 2)
+		allowed["resume-expired"] = true
+	}
+	w.judge("the parent's run", o, allowed)
 	if !o.Suspended {
 		w.violate("the parent's run gave %s (%s), not as a stop", answer(o), o.Detail)
 	}
@@ -330,7 +407,10 @@ func (w *srWorld) enabled(op []any) bool {
 	case "squat":
 		return w.scenario == "child" && w.p == "none" && !w.c.present && !w.env["other"]
 	case "signal":
-		return w.scenario == "child" && w.p == "waiting" && (w.pOld || found(w.c))
+		hold := op[1].(bool)
+		return w.scenario == "child" && w.p == "waiting" && (w.pOld || found(w.c)) && !(hold && w.held())
+	case "release-replay":
+		return w.scenario == "child" && w.p == "replaying"
 	case "elapse":
 		return !w.env["elapse"] && (w.w.st == "done" && !w.w.exp || w.c.st == "done" && !w.c.exp)
 	case "other", "raw":
@@ -370,7 +450,7 @@ func srOps() [][]any {
 	for _, hold := range []bool{false, true} {
 		ops = append(ops, []any{"start-p", hold})
 	}
-	ops = append(ops, []any{"signal"}, []any{"elapse"}, []any{"squat"})
+	ops = append(ops, []any{"signal", false}, []any{"signal", true}, []any{"release-replay"}, []any{"elapse"}, []any{"squat"})
 	for _, id := range []string{"w", "c"} {
 		ops = append(ops, []any{"other", id}, []any{"raw", id}, []any{"drive", id})
 	}
@@ -562,54 +642,58 @@ func (w *srWorld) do(op []any) bool {
 		w.observeP()
 		w.filler()
 	case "signal":
+		hold := op[1].(bool)
 		if w.pOld {
-			// P started more than the retention ago (ADR 0049): its resume
-			// is refused, its calls' records may be gone. Nothing of it runs
-			// again, its function included, and it stops, running.
+			// P started more than the retention ago: its drive is not
+			// handed (ADR 0105, decision 2). Nothing of it runs again, its
+			// function included, and it stops, running; Run tells both.
 			before, seen := w.ran(), len(w.d.ChildSeen())
 			o := w.d.Signal(w.ctx, "p", "go", "s")
 			w.expectRan(before, nil)
 			if cs := w.d.ChildSeen(); len(cs) > seen {
 				w.violate("the refused resume ran the parent's function again (it was given %+v)", cs[len(cs)-1])
 			}
-			w.judge("the parent's resume", o, map[string]bool{"lost:not-kept": true})
-			if o.Kind == "lost" && o.Call != "" {
-				w.violate("the refused resume names call %q: it is the workflow's, of no call", o.Call)
-			}
+			w.expectExpired(o)
 			w.p = "stuck"
 			w.observeP()
 			break
 		}
-		// The replay reaches the child of its own run: its kept result is
-		// given, its function not run again.
-		g := w.c.gen
-		own := g == w.subs[1].gen && w.c.in == "x" // the child P made, the same request
-		allowed := map[string]bool{"ok:" + w.keptC[g]: true}
-		if w.c.in != "x" {
-			allowed = map[string]bool{"refused:parent": true} // a run of its own there, made by others
+		if hold {
+			// The drive is taken; its replay's submission of C held before
+			// it reaches kairod (the retention may pass meanwhile).
+			rp := &srReplay{result: make(chan Outcome, 1)}
+			id := w.childID
+			held, release := w.k.proxy.holdBefore(func(b map[string]any) bool { return b["run_id"] == id && b["parent"] == "p" })
+			rp.release = release
+			go func() { rp.result <- w.d.Signal(w.ctx, "p", "go", "s") }()
+			select {
+			case <-held:
+			case o := <-rp.result:
+				// The replay gave back without submitting C again: what the
+				// truth expects of P waiting, within its retention, it did
+				// not do.
+				w.k.proxy.drop()
+				release()
+				w.violate("the parent's replay gave %s (%s) without submitting C again", answer(o), o.Detail)
+				w.p = "stuck"
+				break
+			}
+			if w.p == "stuck" {
+				break
+			}
+			w.replay, w.p = rp, "replaying"
+			break
 		}
-		before, seen := w.ran(), len(w.d.ChildSeen())
-		o := w.d.Signal(w.ctx, "p", "go", "s")
-		// Reused (its kept result, its function not run again), or refused.
-		w.expectRan(before, nil)
-		took := Outcome{Kind: "none"}
-		if cs := w.d.ChildSeen(); len(cs) > seen {
-			took = cs[len(cs)-1]
-		} else {
-			w.violate("the replay gave the parent's function no child result (the parent gave %+v)", o)
-		}
-		w.judge("the finished child, to the replay", took, allowed)
-		if took.Kind == "ok" && !own {
-			w.violate("the replay took a child that is not its own")
-		}
-		if w.c.in != "x" {
-			w.p = "stuck"
-			w.expectStop(o, took)
-		} else {
-			w.p = "done"
-			w.judge("the parent", o, map[string]bool{"ok:" + w.keptC[g]: true})
-		}
-		w.observeP()
+		w.replayed(w.ran(), len(w.d.ChildSeen()), func() Outcome { return w.d.Signal(w.ctx, "p", "go", "s") })
+	case "release-replay":
+		rp := w.replay
+		w.replay = nil
+		// Nothing of the replay ran C while its submission was held: what
+		// it does is counted from now.
+		w.replayed(w.ran(), len(w.d.ChildSeen()), func() Outcome {
+			rp.release()
+			return <-rp.result
+		})
 	case "squat":
 		// Before P ever calls C, another submitter makes a run of its own at
 		// C's id. The id is learnt as the SDK makes it, from a probe: a run
@@ -734,8 +818,11 @@ func (w *srWorld) settle() {
 			w.do([]any{"release", float64(s)})
 		}
 	}
+	if w.scenario == "child" && w.p == "replaying" {
+		w.do([]any{"release-replay"})
+	}
 	if w.scenario == "child" && w.p == "waiting" && (w.pOld || found(w.c)) {
-		w.do([]any{"signal"})
+		w.do([]any{"signal", false})
 	}
 	if w.scenario == "child" && w.p != "done" && w.p != "stuck" && w.p != "none" && w.p != "waiting" {
 		w.violate("the parent neither ended nor stopped on a result lost (%s)", w.p)

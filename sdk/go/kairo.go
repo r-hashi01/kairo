@@ -1293,6 +1293,15 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			return done(id, ri)
 		}
 		claim, _, err := k.remote.claim(ctx, id, k.supportedWorkflows(), 0)
+		if errors.Is(err, ErrResumeExpired) {
+			// Past kairod's retention: not driven, nothing failed (ADR
+			// 0105). Reported as a stuck drive is; the caller can tell why.
+			k.rt.stuck(id, err)
+			if k.mode == Suspend {
+				return nil, fmt.Errorf("%w: %w", ErrSuspended, err)
+			}
+			return nil, fmt.Errorf("workflow %s: %w: %w", id, ErrStopped, err)
+		}
 		if err != nil {
 			return nil, err
 		}

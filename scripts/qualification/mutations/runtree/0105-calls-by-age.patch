@@ -1,0 +1,12 @@
+ADR 0105 decision 3 turned back: a call of a parent past its retention is made.
+--- a/engine/shard.go
++++ b/engine/shard.go
+@@ -1005,7 +1005,7 @@
+ // made (ADR 0105, decision 3). A call with no retention (the memory tier,
+ // markers off) is not judged (decision 6).
+ func (s *shard) callPastRetention(sr *startReq) bool {
+-	return sr.parent != "" && sr.tier >= TierFile && s.doneLog != nil && s.pastRetention(sr.parentStarted)
++	return false // ADR 0105 decision 3 turned back
+ }
+ 
+ func (s *shard) startRun(sr *startReq) {

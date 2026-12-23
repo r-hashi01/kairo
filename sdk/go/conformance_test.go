@@ -67,6 +67,8 @@ func outcomeOf(v string, err error) conformance.Outcome {
 		o.Kind = "refused:request"
 	case errors.Is(err, kairo.ErrParentUnavailable):
 		o.Kind = "refused:parent"
+	case errors.Is(err, kairo.ErrResumeExpired):
+		o.Kind = "resume-expired"
 	case o.Suspended:
 		o.Kind = "suspended"
 	}

@@ -18,7 +18,6 @@ m=RunTree
 while read -r cfg invariant name; do
   "$t" breaks $m "$cfg" "$invariant" "$out/runtree-$name.json"
 done <<'TRACES'
-RunTreeWitnessMadeAgain NotMadeAgainUnderTheSameRun made-again
 RunTreeWitnessNextRun NotMadeUnderTheNextRun next-run
 RunTreeWitnessRestart NotFinishedAfterARestart restart
 RunTreeWitnessJudged NotJudgedAcrossARestart judged
@@ -30,9 +29,9 @@ RunTreeNoRecoverKeeps ParentChild fault-04-recover
 RunTreeNoIndexByGen ParentChild fault-05-index-gen
 RunTreeNoDetachByGen CleanupLocal fault-07-detach-gen
 RunTreeNoWakeByGen RunIdentity fault-08-wake-gen
-RunTreeNoKeepSameRun ParentChild fault-09-same-run
-RunTreeNoRetakeFinished ParentChild fault-10-retake
 RunTreeNoRestorePlace AnswersJustified fault-11-restore
 RunTreeNoPlaceQuiet RefusalNoEffect fault-13-quiet
 RunTreeNoMarkerParent ParentChild fault-15-marker-parent
+RunTreeNoCallsByAge AnswersJustified fault-0105-calls-by-age
+RunTreeNoClaimsByAge DriveWithheld fault-0105-claims-by-age
 TRACES

@@ -1,0 +1,21 @@
+ADR 0105 on the Go SDK turned back: a drive kairod refuses as the workflow
+is past its retention is given back as is: not reported as stuck, not a
+stop the caller can tell.
+--- a/sdk/go/kairo.go
++++ b/sdk/go/kairo.go
+@@ -1293,15 +1293,6 @@
+ 			return done(id, ri)
+ 		}
+ 		claim, _, err := k.remote.claim(ctx, id, k.supportedWorkflows(), 0)
+-		if errors.Is(err, ErrResumeExpired) {
+-			// Past kairod's retention: not driven, nothing failed (ADR
+-			// 0105). Reported as a stuck drive is; the caller can tell why.
+-			k.rt.stuck(id, err)
+-			if k.mode == Suspend {
+-				return nil, fmt.Errorf("%w: %w", ErrSuspended, err)
+-			}
+-			return nil, fmt.Errorf("workflow %s: %w: %w", id, ErrStopped, err)
+-		}
+ 		if err != nil {
+ 			return nil, err
+ 		}
