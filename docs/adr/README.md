@@ -110,5 +110,6 @@
 | [0103](0103-kairod-checks-a-resubmission-before-it-changes-the-run.md) | kairod は、既存の実行への再投入と到達を、その投入の中で開始時の依頼と照合し、一致したときだけその世代の実行を進める | 承認（2026-12-17） |
 | [0104](0104-a-graph-child-marker-records-that-it-is-a-graph-run.md) | 親を持つグラフの実行の終了マーカーは、グラフの実行であることを記録する | 承認（2026-12-17） |
 | [0105](0105-kairod-refuses-to-resume-a-workflow-past-its-retention.md) | kairod は、自分の時計と保持の期間で、期間を過ぎたワークフローの再開と、期間をまたいで記録が消えた呼び出しの作り直しを拒む | 承認（2026-12-22） |
+| [0106](0106-kairod-refuses-a-workflow-whose-start-time-is-not-recorded.md) | kairod は、開始時刻を記録から復元できないワークフローに、駆動を渡さず、新しい呼び出しを作らない | 提案 |
 
 0001〜0015 は v0 の実装時に下した判断を後からまとめて起票したもので、2026-10-01 に承認されました。
