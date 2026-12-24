@@ -510,7 +510,7 @@ func (a *API) claimWorkflow(w http.ResponseWriter, r *http.Request) {
 			if getErr == nil && driveMatch(req, ri) {
 				claim, ok, claimErr := a.E.ClaimWorkflow(ctx, req.RunID, req.Owner, time.Duration(req.LeaseMS)*time.Millisecond)
 				if errors.Is(claimErr, engine.ErrResumeExpired) {
-					a.claimMetric("direct", "refused", directAt)
+					a.claimMetric("direct", "failed", directAt) // of ADR 0076's outcomes
 					failResumeExpired(w, req.RunID, claimErr)
 					return
 				}
