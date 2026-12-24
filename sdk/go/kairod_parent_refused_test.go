@@ -16,9 +16,10 @@ import (
 // parent (the run of the call's id is not of this workflow's run) stops the
 // drive: the workflow is not failed for it, the call is not made again,
 // run.stuck reports it, and Run tells both that it stopped and why. Only
-// what the submission was told: a run of the id that took it after the
-// child's retention ended, and one there before the parent ever called,
-// give the same.
+// what the submission was told: a run of the id there before the parent
+// ever called is refused for the parent. One that took it after the
+// child's retention ended is not reached: the parent, past its own
+// retention by then, is not resumed (ADR 0105), with the same stop.
 func TestKairodChildRefusedForItsParentStops(t *testing.T) {
 	for _, tc := range []string{"after-retention", "before-the-call"} {
 		t.Run(tc, func(t *testing.T) {
@@ -105,8 +106,12 @@ func TestKairodChildRefusedForItsParentStops(t *testing.T) {
 			stuckBefore := stuck["wf"] // a drive on the signal stops there as well
 			mu.Unlock()
 			_, err = kairo.Run[string](ctx, k, "w", nil, kairo.WithID("wf"))
-			if !errors.Is(err, kairo.ErrSuspended) || !errors.Is(err, kairo.ErrParentUnavailable) {
-				t.Fatalf("Run gave %v: want it stopped (ErrSuspended), for its parent (ErrParentUnavailable)", err)
+			// After the child's retention, the parent is past its own too:
+			// its resume is refused first (ADR 0105), before its child's
+			// submission is.
+			why := map[string]error{"after-retention": kairo.ErrResumeExpired, "before-the-call": kairo.ErrParentUnavailable}[tc]
+			if !errors.Is(err, kairo.ErrSuspended) || !errors.Is(err, why) {
+				t.Fatalf("Run gave %v: want it stopped (ErrSuspended), for %v", err, why)
 			}
 			if ri := getRaw(t, target, "wf"); ri["status"] != "running" {
 				t.Fatalf("the workflow is %v: failed for its child refused", ri["status"])

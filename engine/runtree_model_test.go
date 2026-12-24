@@ -75,6 +75,7 @@ type rtTruth struct {
 	lane       bool
 	restarted  bool
 	cancelled  bool // P's run now was cancelled
+	pOld       bool // P's run now started before the retention passed (ADR 0105)
 	elapses    int
 	t          *rtRun
 	shadow     string // P's drive had no refused operation acted
@@ -107,6 +108,7 @@ var (
 	rtFinishOK   = rtAns{"ok", ""}
 	rtUnsettled  = rtAns{"refused", "unsettled"}
 	rtUnreadable = rtAns{"error", "other"}
+	rtExpired    = rtAns{"refused", "expired"}
 )
 
 // subAllowed is RunTree's SubAllowed: the answers the truth allows to q.
@@ -118,6 +120,10 @@ func (t *rtTruth) subAllowed(q *rtSub) map[rtAns]bool {
 			return map[rtAns]bool{rtLane: true}
 		case gone:
 			return map[rtAns]bool{rtParent: true}
+		case q.parent == "p" && t.pOld:
+			// made for P past its retention: it may be a call P made
+			// before, its record gone (ADR 0105)
+			return map[rtAns]bool{rtExpired: true}
 		}
 		return map[rtAns]bool{rtMade: true}
 	}
@@ -269,6 +275,8 @@ func rtAnswerOf(r rtAnswer) rtAns {
 		return rtRequest
 	case errors.Is(r.err, ErrRequestUnverifiable):
 		return rtUnverif
+	case errors.Is(r.err, ErrResumeExpired):
+		return rtExpired
 	case errors.Is(r.err, ErrLaneFailed), errors.Is(r.err, ErrUnconfirmed), errors.Is(r.err, errLaneRefused):
 		return rtLane
 	}
@@ -423,8 +431,14 @@ func (w *rtWorld) check(cleanup bool) {
 	tr := &w.truth
 	// Refusal without effect, run identity: P's drive is what its own
 	// children's finishes and its driver made it.
-	if got := w.drive(); got != tr.shadow {
-		w.violate("P's drive is %s, the operations not refused make it %s", got, tr.shadow)
+	// Past its retention, P's drive is handed to no driver (ADR 0105,
+	// decision 2): none shows.
+	wantDrive := tr.shadow
+	if tr.pOld && tr.pRunning {
+		wantDrive = "none"
+	}
+	if got := w.drive(); got != wantDrive {
+		w.violate("P's drive is %s, the operations not refused make it %s", got, wantDrive)
 	}
 	// The same record judged for the same conditions alike before and
 	// after a restart.
@@ -544,6 +558,7 @@ func (w *rtWorld) do(op []any) bool {
 		w.st.skew.Add(int64(25 * time.Hour))
 		tr.elapses++
 		tr.pexp = tr.pexp || !tr.pRunning
+		tr.pOld = tr.pOld || tr.pRunning // P, running, is past its retention from now on
 		if tr.t != nil && tr.t.st == "finished" {
 			tr.t.exp = true
 		}
@@ -557,11 +572,22 @@ func (w *rtWorld) do(op []any) bool {
 			w.violate("P's next run was not made")
 		}
 		tr.lastP++
-		tr.pGen, tr.pRunning, tr.pexp, tr.cancelled = tr.lastP, true, false, false
+		tr.pGen, tr.pRunning, tr.pexp, tr.cancelled, tr.pOld = tr.lastP, true, false, false, false
 		w.pGens[tr.pGen] = res.Generation
 		tr.shadow = "ready"
 	case "park":
 		cl, ok, err := w.e.ClaimWorkflow(ctx, w.p, "driver", time.Hour)
+		if tr.pOld {
+			// Past its retention: no driver takes it (ADR 0105, decision 2).
+			if ok {
+				w.violate("P's drive was handed past its retention")
+				_, _ = w.e.ReleaseWorkflow(ctx, w.p, "driver", cl.Token, false)
+				tr.shadow = "parked"
+			} else if !errors.Is(err, ErrResumeExpired) {
+				w.violate("P's drive past its retention refused with %v, not as expired", err)
+			}
+			break
+		}
 		if err != nil || !ok {
 			w.violate("P's drive could not be taken to park: %v %v", ok, err)
 			break
@@ -625,6 +651,7 @@ func (w *rtWorld) enabled(op []any) bool {
 	case "new-p":
 		return !tr.pRunning && tr.pexp && tr.lastP < 2
 	case "park":
+		// tried past its retention too: not handed then (ADR 0105)
 		return tr.pRunning && tr.shadow == "ready"
 	case "restart":
 		return !tr.restarted && !tr.lane && w.quiet()

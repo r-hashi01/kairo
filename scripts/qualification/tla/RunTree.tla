@@ -41,6 +41,18 @@
      RecoverKind    3'  recovery keeps a graph child's marker's record that
                         it is a graph run (judged the same after a restart)
    (Faults 6, 12 and 14 are the SDKs', in SdkResult.)
+   And kairod's rules of ADR 0105 (a workflow past its retention):
+     ClaimsByAge        P's drive is not handed once P is past its
+                        retention (decision 2): its driver takes none
+     CallsByAge         a submission naming P that would make a new run of
+                        c is refused once P is past its retention, judged
+                        as the run would be made (decision 3)
+   The truth does not use them: P is past its retention once the time
+   passed after it started (elapse while it runs, a fact of the time). The
+   retention is one, fixed (ADR 0105's premise), and every run here keeps
+   markers. With these rules, a run of c is not made again under P's run
+   once c's marker expired (faults 9 and 10's scenes by the retention):
+   those are checked by the engine's tests (docs/verification-model.ja.md).
 
    Operations. Environment: submit (a submission of c's id, with P named
    at its run now or no parent, request "a" or "b", an SDK call or a graph
@@ -60,6 +72,7 @@ EXTENDS KairoDomain, Naturals, FiniteSets
 
 CONSTANTS LaneChecks, ByRecordedGen, MarkerKind, RecoverKeeps, IndexByGen, DetachByGen,
           WakeByGen, KeepSameRun, RetakeFinished, RestorePlace, PlaceQuiet, MarkerParent, RecoverKind,
+          CallsByAge, ClaimsByAge,
           Judges   \* the configuration of judgments across a restart: judge on, the
                    \* operations it does not need (lane, sweep, P's next run, cancel,
                    \* park, runs of their own, the time passing) off
@@ -109,6 +122,10 @@ Init ==
 \* c's run that is there (running, or finished and kept).
 TFound == tRun # NoRun /\ ~(tRun.st = "finished" /\ tRun.exp)
 
+\* P's run now started before the retention passed (set by elapse while it
+\* runs; a next run of P starts within it).
+Old == "p-old" \in env
+
 \* What the truth allows as the answer to submission q. The parent run it
 \* names gone (ended, or another run of P there): the submission is refused,
 \* except that a child finished and kept may be answered by its record
@@ -126,6 +143,9 @@ SubAllowed(q) ==
     IN IF ~TFound THEN
            IF lane THEN {Answer("error", "lane")}
            ELSE IF gone THEN {Answer("refused", "parent")}
+           \* made for P past its retention: it may be a call P made before,
+           \* its record gone (ADR 0105)
+           ELSE IF q.parent = "p" /\ Old THEN {Answer("refused", "expired")}
            ELSE {Answer("ok", "made")}
        ELSE IF gone /\ tRun.st = "running" THEN {Answer("refused", "parent")}
        ELSE FoundAllowed(q) \cup (IF gone THEN {Answer("refused", "parent")} ELSE {})
@@ -303,7 +323,7 @@ Elapse ==
     /\ pexp' = (pexp \/ p.st = "ended")
     /\ mark' = IF mark = NoRun THEN mark ELSE [mark EXCEPT !.exp = TRUE]
     /\ tRun' = IF tRun # NoRun /\ tRun.st = "finished" THEN [tRun EXCEPT !.exp = TRUE] ELSE tRun
-    /\ env' = env \cup {IF "elapse" \in env THEN "elapse2" ELSE "elapse"}
+    /\ env' = env \cup {IF "elapse" \in env THEN "elapse2" ELSE "elapse"} \cup (IF p.st = "running" THEN {"p-old"} ELSE {})
     /\ op' = <<"elapse">>
     /\ UNCHANGED <<p, drive, live, idx, lane, parentFirst, subs, shadow, lastP, lastC, acts, responses, cleanups, verdicts>>
 
@@ -331,13 +351,14 @@ NewP ==
     /\ pexp' = FALSE
     /\ idx' = NoRef
     /\ drive' = "ready" /\ shadow' = "ready"
-    /\ env' = env \ {"cancel-p"}
+    /\ env' = env \ {"cancel-p", "p-old"}
     /\ op' = <<"new-p">>
     /\ UNCHANGED <<live, mark, lane, parentFirst, subs, tRun, lastC, acts, responses, cleanups, verdicts>>
 
 \* P's drive parks (its driver took it and let it go, waiting).
 Park ==
     /\ p.st = "running" /\ drive = "ready"
+    /\ ~(ClaimsByAge /\ Old) \* not handed past its retention
     /\ drive' = "parked"
     /\ shadow' = IF shadow = "ready" THEN "parked" ELSE shadow
     /\ op' = <<"park">>
@@ -349,14 +370,16 @@ Park ==
 Restart ==
     /\ "restart" \notin env /\ ~lane
     /\ \A s \in Subs : subs[s].pc # "held"
+    \* an expired marker is not recovered (recoverMarkers), nor its place
     /\ LET rec == IF live # NoRun /\ live.parent = "p" THEN Ref(live.pgen)
-                  ELSE IF mark # NoRun /\ mark.parent = "p" THEN [Ref(mark.pgen) EXCEPT !.done = TRUE]
+                  ELSE IF mark # NoRun /\ mark.parent = "p" /\ ~mark.exp THEN [Ref(mark.pgen) EXCEPT !.done = TRUE]
                   ELSE NoRef
        IN idx' = IF ~RecoverKeeps /\ ~parentFirst /\ p.st = "running" THEN NoRef ELSE rec
     /\ drive' = IF p.st = "running" THEN "ready" ELSE "none"
     /\ shadow' = IF p.st = "running" THEN "ready" ELSE "none"
     \* the markers recovered from the done log
-    /\ mark' = IF ~RecoverKind /\ mark # NoRun THEN [mark EXCEPT !.graph = FALSE] ELSE mark
+    /\ mark' = IF mark # NoRun /\ mark.exp THEN NoRun
+              ELSE IF ~RecoverKind /\ mark # NoRun THEN [mark EXCEPT !.graph = FALSE] ELSE mark
     /\ env' = env \cup {"restart"} \cup (IF p.st = "running" THEN {"restart-running"} ELSE {})
     /\ op' = <<"restart">>
     /\ UNCHANGED <<p, pexp, live, lane, parentFirst, subs, tRun, lastP, lastC, acts, responses, cleanups, verdicts>>
@@ -427,6 +450,13 @@ Rest(s) ==
                \* the shadow: a refused submission's wake is taken out
                /\ shadow' = IF woken /\ a.kind = "ok" /\ shadow = "parked" THEN "ready" ELSE shadow
                /\ UNCHANGED <<p, pexp, live, mark, lane, parentFirst, tRun, lastP, lastC, env, acts, cleanups>>
+       ELSE IF CallsByAge /\ q.parent = "p" /\ Old THEN
+            \* to be made for P past its retention: refused, nothing made;
+            \* the place the attach took is given back
+            /\ Respond(q, Answer("refused", "expired"))
+            /\ idx' = IF attached THEN Detach(i1, ag) ELSE i1
+            /\ UNCHANGED <<p, pexp, drive, live, mark, lane, parentFirst, tRun, shadow, lastP, lastC, env,
+                           acts, cleanups, verdicts>>
        ELSE MakeC(q, ag, i1)
 
 ----------------------------------------------------------------------------
@@ -476,20 +506,22 @@ AnswersJustified == Justified(responses)
 CleanupLocal == Local(cleanups)
 VerdictsStable == Stable(verdicts)
 
-Safety == ParentChild /\ RunIdentity /\ RefusalNoEffect /\ AnswersJustified /\ CleanupLocal /\ VerdictsStable
+\* P's drive is handed to no driver once P is past its retention (ADR 0105,
+\* decision 2): no park (a driver taking it) then.
+DriveWithheld == ~(op = <<"park">> /\ Old)
+
+Safety == ParentChild /\ RunIdentity /\ RefusalNoEffect /\ AnswersJustified /\ CleanupLocal /\ VerdictsStable /\ DriveWithheld
 
 \* P's run settles: it ends, or waits for what only outside can give (c's
 \* lane stopped for good: its child cannot finish).
 PStatus == IF p.st = "running" THEN "running" ELSE "completed"
-PWait == IF lane THEN "stopped" ELSE "none"
+PWait == IF lane THEN "stopped" ELSE IF ClaimsByAge /\ Old THEN "review" ELSE "none"
 Progress == [](p.st = "running" => <>(Settled(PStatus, PWait)))
 
 ----------------------------------------------------------------------------
 (* Witnesses: each is broken once what it names happened, giving a trace
    of it for the replay (the behaviours kairod must go through). *)
 
-\* c made again under the same run of P, once the earlier c expired.
-NotMadeAgainUnderTheSameRun == ~(lastC = 2 /\ live # NoRun /\ live.parent = "p" /\ live.pgen = 1 /\ p.gen = 1)
 \* P's next run makes c once both expired.
 NotMadeUnderTheNextRun == ~(p.gen = 2 /\ live # NoRun /\ live.parent = "p" /\ live.pgen = 2)
 \* P, running at a restart, finishes after it, once its child finished.

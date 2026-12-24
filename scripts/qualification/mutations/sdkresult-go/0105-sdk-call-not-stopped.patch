@@ -1,0 +1,14 @@
+ADR 0105 on the Go SDK turned back: a call refused as its workflow is past
+kairod's retention reaches the workflow function as an ordinary error: the
+workflow fails, instead of its drive stopping.
+--- a/sdk/go/identity.go
++++ b/sdk/go/identity.go
+@@ -66,7 +66,7 @@
+ // assumed of the run there. A submission from outside a workflow (Run)
+ // refused is that caller's, as before.
+ func callRefused(err error) bool {
+-	return refused(err) || errors.Is(err, ErrParentUnavailable) || errors.Is(err, ErrResumeExpired)
++	return refused(err) || errors.Is(err, ErrParentUnavailable)
+ }
+ 
+ // Kinds of request (ADR 0099): not the call ids' kinds.

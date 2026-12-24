@@ -92,7 +92,7 @@ func tierByte(m *startMeta) byte {
 	if m.Parent != "" {
 		b |= parentBit
 	}
-	if m.Workflow != "" {
+	if hasInfo(m) {
 		b |= infoBit
 	}
 	if m.CreationOrder > 0 {
@@ -101,11 +101,22 @@ func tierByte(m *startMeta) byte {
 	return b
 }
 
+// hasInfo says whether the record carries the info fields (infoBit): the
+// listing name and metadata (ADR 0068) and the start and update times. A
+// code workflow with no listing name (a child workflow) carries them once
+// it has a start time, so that a checkpoint keeps when it started after its
+// start event is retired (ADR 0105). The start record is written before the
+// start event is applied, so it does not carry one; a graph run's records
+// are unchanged.
+func hasInfo(m *startMeta) bool {
+	return m.Workflow != "" || (m.Plan == "kairo.workflow" && m.Created != 0)
+}
+
 func appendMeta(b []byte, m *startMeta) []byte {
 	if m.Parent != "" {
 		b = appendStr(b, m.Parent)
 	}
-	if m.Workflow != "" {
+	if hasInfo(m) {
 		b = appendStr(b, m.Workflow)
 		b = appendStr(b, string(m.Meta))
 		b = binary.AppendVarint(b, m.Created)

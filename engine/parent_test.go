@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/r-hashi01/kairo/task"
+	"github.com/r-hashi01/kairo/wal"
 )
 
 const workflowPlan = `{"name":"kairo.workflow","root":{"kind":"wait","id":"done","signal":"done"}}`
@@ -554,12 +555,22 @@ func TestChildOutlivingItsParentRunDoesNotWakeTheNextRun(t *testing.T) {
 
 // A run of the parent's id that goes on past its call's marker makes the
 // call again with the same id: the earlier call's cleanup leaves the new
-// one its child, listed and holding the parent's finish.
+// one its child, listed and holding the parent's finish. Outside ADR
+// 0105's guarantee: the call made again keeps no marker (the memory tier),
+// so it is made though the parent is past its retention (one that keeps
+// markers is not, decision 3); the index's handling of it is checked here.
 func TestCallMadeAgainUnderTheSameParentRunIsItsChild(t *testing.T) {
 	for _, place := range [][2]int{{0, 0}, {0, 1}, {1, 0}} {
 		t.Run(fmt.Sprintf("parent%d-child%d", place[0], place[1]), func(t *testing.T) {
 			st := newSharedStorage()
 			cfg := st.config()
+			file := cfg.Sinks
+			cfg.Sinks = func(tier Tier, shard int) (wal.Sink, error) {
+				if tier == TierMemory {
+					return st.sink(fmt.Sprintf("mem-%d", shard)), nil
+				}
+				return file(tier, shard)
+			}
 			cfg.Shards = 2
 			cfg.RecentRuns = 1
 			e := newEngine(t, cfg)
@@ -573,21 +584,21 @@ func TestCallMadeAgainUnderTheSameParentRunIsItsChild(t *testing.T) {
 			p, c := idOn(e, place[0], &n), idOn(e, place[1], &n)
 			ctx := context.Background()
 			g := mustSubmit(t, e, SubmitRequest{Plan: "kairo.workflow", RunID: p, Input: startRecord("parent", false)}).Generation
-			call := func() {
-				t.Helper()
-				if res := mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: p, ParentGen: g, Input: json.RawMessage(`{"in":1}`)}); res.Existing {
-					t.Fatal("the call was not made again")
-				}
-			}
-			call()
+			req := SubmitRequest{Plan: "kairo.call/act", RunID: c, Parent: p, ParentGen: g, Input: json.RawMessage(`{"in":1}`)}
+			first := mustSubmit(t, e, req)
 			e.Signal(c, "go", json.RawMessage("1"))
 			wait(t, e, c)
 			x := idOn(e, place[1], &n) // c is no longer among the recent runs
 			mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: x, Input: json.RawMessage(`{"in":1}`)})
 			e.Signal(x, "go", json.RawMessage("1"))
 			wait(t, e, x)
+			waitFor(t, func() bool { _, ok := e.marker(x); return ok })
 			st.skew.Store(int64(25 * time.Hour)) // c's marker expires
-			call()
+			memory := TierMemory
+			req.Tier, req.Tenant = &memory, "t"
+			if res, err := e.Submit(ctx, req); err != nil || res.Existing || res.Generation == first.Generation {
+				t.Fatalf("the call made again: %+v %v", res, err)
+			}
 			if kids, err := e.Children(ctx, p); err != nil || len(kids) != 1 || kids[0].RunID != c {
 				t.Fatalf("the parent's children: %+v %v", kids, err)
 			}
@@ -600,27 +611,51 @@ func TestCallMadeAgainUnderTheSameParentRunIsItsChild(t *testing.T) {
 
 // After a restart, a child that outlived the parent's earlier run is
 // recovered into the parent's index under that run; the parent's next run
-// makes a child of the same id once its marker expired: the new child is
-// the next run's, listed and holding its finish, and the earlier one's
-// cleanup does not take it away.
+// makes a child of the same id once its marker expired (not yet dropped):
+// the new child is the next run's, listed and holding its finish, and the
+// earlier one's cleanup does not take it away. Within ADR 0105's
+// guarantee: the next run started after the earlier child finished, and
+// is within its retention when it makes the call.
+//
+//	0h  the earlier run of the parent ends; its child goes on
+//	2h  the earlier child finishes
+//	25h the parent's next run starts; a restart (the child's marker kept)
+//	27h the earlier child's marker expired: the next run makes the call
 func TestChildMadeAgainAfterARestartIsTheNextRuns(t *testing.T) {
 	st := newSharedStorage()
 	cfg := st.config()
 	var skew atomic.Int64
-	e, _, g2 := outlivedTree(t, cfg, &skew)
+	cfg.RecentRuns = 1
+	cfg.Now = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	start := func() *Engine {
+		e := newEngine(t, cfg)
+		mustPlan(t, e, workflowPlan)
+		mustPlan(t, e, sdkCallPlan)
+		if err := e.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	e := start()
+	p := SubmitRequest{Plan: "kairo.workflow", RunID: "p", Input: startRecord("parent", false)}
+	g1 := mustSubmit(t, e, p).Generation
+	mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Parent: "p", ParentGen: g1, Input: json.RawMessage(`{"in":1}`)})
+	e.Cancel("p", "unguarded")
+	wait(t, e, "p")
+	waitFor(t, func() bool { _, ok := e.marker("p"); return ok })
+	skew.Store(int64(2 * time.Hour))
 	e.Signal("c", "go", json.RawMessage("1"))
 	wait(t, e, "c")
 	waitFor(t, func() bool { _, ok := e.marker("c"); return ok })
-	e.Close()
-	cfg.Now = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
-	e = newEngine(t, cfg)
-	mustPlan(t, e, workflowPlan)
-	mustPlan(t, e, sdkCallPlan)
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
+	skew.Store(int64(25 * time.Hour))
+	g2 := mustSubmit(t, e, p).Generation
+	if g2 == g1 {
+		t.Fatal("the parent's id was not made again")
 	}
+	e.Close()
+	e = start()
 	defer e.Close()
-	skew.Add(int64(25 * time.Hour)) // c's marker expires, not yet dropped: nothing finished since
+	skew.Store(int64(27 * time.Hour)) // c's marker expires, not yet dropped: nothing finished since
 	if res := mustSubmit(t, e, SubmitRequest{Plan: "kairo.call/act", RunID: "c", Parent: "p", ParentGen: g2, Input: json.RawMessage(`{"in":1}`)}); res.Existing {
 		t.Fatal("the call was not made again")
 	}

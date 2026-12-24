@@ -1,0 +1,12 @@
+ADR 0105 decision 2 turned back: a workflow past its retention is driven.
+--- a/engine/shard.go
++++ b/engine/shard.go
+@@ -997,7 +997,7 @@
+ // retention (IdempotencyTTL negative, the memory tier) is not judged
+ // (decision 6).
+ func (s *shard) resumeExpired(r *run) bool {
+-	return s.doneLog != nil && r.tier >= TierFile && r.plan != nil && r.plan.Name == "kairo.workflow" && s.pastRetention(r.created)
++	return false // ADR 0105 decision 2 turned back
+ }
+ 
+ // callPastRetention: sr, a call to be made as a new run of a tier that

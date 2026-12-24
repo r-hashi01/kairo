@@ -35,10 +35,11 @@ import (
 // Outcome is what an SDK gave back: a value, or the kind of error (lost: a
 // result lost, ResultLostError; refused:request, refused:parent: a
 // submission refused as made for another request, or under another
-// parent; suspended: the workflow waits; error: any other, with its
+// parent; resume-expired: a workflow past kairod's retention not resumed,
+// ADR 0105; suspended: the workflow waits; error: any other, with its
 // message in Detail).
 type Outcome struct {
-	Kind  string // ok, lost, refused:request, refused:parent, suspended, error
+	Kind  string // ok, lost, refused:request, refused:parent, resume-expired, suspended, error
 	Value string
 	// Of a result lost: why (not-kept: its run gone, its result no longer
 	// kept; replaced: another run of its id in its place), and the id of
@@ -129,6 +130,7 @@ type holdProxy struct {
 	t      *testing.T
 	mu     sync.Mutex
 	pick   func(body map[string]any) bool
+	before bool // hold the request before it reaches kairod, not its answer
 	held   chan struct{}
 	free   chan struct{}
 	posted []map[string]any
@@ -160,11 +162,21 @@ func newHoldProxy(t *testing.T, target string) *holdProxy {
 			_ = json.Unmarshal(b, &m)
 			hp.mu.Lock()
 			hp.posted = append(hp.posted, m)
+			before := false
+			var held, free chan struct{}
 			if hp.pick != nil && hp.pick(m) {
 				hp.pick = nil
-				r.Header.Set("X-Conformance-Hold", "1")
+				if hp.before {
+					before, held, free = true, hp.held, hp.free
+				} else {
+					r.Header.Set("X-Conformance-Hold", "1")
+				}
 			}
 			hp.mu.Unlock()
+			if before {
+				close(held)
+				<-free // kairod has not seen it yet
+			}
 		}
 		rp.ServeHTTP(w, r)
 	}))
@@ -177,14 +189,32 @@ func newHoldProxy(t *testing.T, target string) *holdProxy {
 // test ends too, however it ends: a test that failed holding it still
 // closes the proxy (whose Close waits for the held request).
 func (hp *holdProxy) hold(pick func(map[string]any) bool) (held <-chan struct{}, release func()) {
+	return hp.holdAt(pick, false)
+}
+
+// holdBefore holds the next submission pick takes before it reaches
+// kairod: held is closed once it is held; release lets it go on to kairod.
+func (hp *holdProxy) holdBefore(pick func(map[string]any) bool) (held <-chan struct{}, release func()) {
+	return hp.holdAt(pick, true)
+}
+
+func (hp *holdProxy) holdAt(pick func(map[string]any) bool, before bool) (held <-chan struct{}, release func()) {
 	hp.mu.Lock()
 	defer hp.mu.Unlock()
-	hp.pick = pick
+	hp.pick, hp.before = pick, before
 	hp.held, hp.free = make(chan struct{}), make(chan struct{})
 	free := hp.free
 	release = sync.OnceFunc(func() { close(free) })
 	hp.t.Cleanup(release) // before the proxy's Close (cleanups run last first)
 	return hp.held, release
+}
+
+// drop withdraws a hold nothing took (the request it waited for did not
+// come).
+func (hp *holdProxy) drop() {
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	hp.pick = nil
 }
 
 // last: the last submission pick takes, as it was posted.

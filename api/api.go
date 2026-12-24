@@ -124,6 +124,13 @@ func failRequestCheck(w http.ResponseWriter, err error) {
 	reply(w, http.StatusUnprocessableEntity, body)
 }
 
+// failResumeExpired answers a drive, or a call of a workflow, refused as
+// the workflow started more than kairod's IdempotencyTTL ago (ADR 0105):
+// 422, code resume_expired, and the workflow's run id. Nothing changed.
+func failResumeExpired(w http.ResponseWriter, workflow string, err error) {
+	reply(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "code": "resume_expired", "run_id": workflow})
+}
+
 func failRequest(w http.ResponseWriter, err error) {
 	code := http.StatusBadRequest
 	if errors.Is(err, errRequestBodyTooLarge) {
@@ -299,6 +306,8 @@ func (a *API) postRun(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, err)
 	case errors.Is(err, engine.ErrParentUnavailable):
 		fail(w, 409, err)
+	case errors.Is(err, engine.ErrResumeExpired):
+		failResumeExpired(w, req.Parent, err)
 	case errors.Is(err, engine.ErrRequestMismatch), errors.Is(err, engine.ErrRequestUnverifiable):
 		failRequestCheck(w, err)
 	case err != nil:
@@ -500,6 +509,11 @@ func (a *API) claimWorkflow(w http.ResponseWriter, r *http.Request) {
 			}
 			if getErr == nil && driveMatch(req, ri) {
 				claim, ok, claimErr := a.E.ClaimWorkflow(ctx, req.RunID, req.Owner, time.Duration(req.LeaseMS)*time.Millisecond)
+				if errors.Is(claimErr, engine.ErrResumeExpired) {
+					a.claimMetric("direct", "failed", directAt) // of ADR 0076's outcomes
+					failResumeExpired(w, req.RunID, claimErr)
+					return
+				}
 				if claimErr != nil {
 					if ctx.Err() != nil {
 						a.claimMetric("direct", "cancelled", directAt)
@@ -550,6 +564,9 @@ func (a *API) claimWorkflow(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			claim, ok, err := a.E.ClaimWorkflow(ctx, row.Run.RunID, req.Owner, time.Duration(req.LeaseMS)*time.Millisecond)
+			if errors.Is(err, engine.ErrResumeExpired) {
+				continue // past its retention since the scan: not to be driven (ADR 0105)
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					a.claimMetric("scan", "cancelled", scanAt)

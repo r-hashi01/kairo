@@ -207,6 +207,13 @@ type startReq struct {
 	parent        string
 	parentGen     runGen // of the parent run it is attached to (attach)
 	parentGenSent bool   // the submission named that generation (ADR 0103)
+	// parentStarted: when the parent run it is attached to started (ms):
+	// once that is more than IdempotencyTTL before the moment a new run
+	// would be made, none is (ADR 0105, decision 3).
+	parentStarted int64
+	// attached: attach added a place for it to its parent's children,
+	// given back if it is refused (ADR 0105).
+	attached      bool
 	workflow      string
 	meta          json.RawMessage
 	creationOrder int64
@@ -237,9 +244,10 @@ type startReply struct {
 }
 
 type attachReply struct {
-	added bool
-	gen   runGen // the parent run's
-	err   error
+	added   bool
+	gen     runGen // the parent run's
+	started int64  // when the parent run started (ms; ADR 0105)
+	err     error
 }
 
 type msgKind uint8
@@ -486,7 +494,7 @@ func (s *shard) handle(m *msg) {
 		if !existed {
 			cs[m.child] = childRef{parentGen: r.gen}
 		}
-		m.attachReply <- attachReply{added: !existed, gen: r.gen}
+		m.attachReply <- attachReply{added: !existed, gen: r.gen, started: r.created}
 	case mDetach:
 		if cs := s.children[m.runID]; cs != nil {
 			if c, ok := cs[m.child]; ok && c.parentGen == m.gen {
@@ -609,8 +617,8 @@ func (s *shard) handle(m *msg) {
 		out := make([]DriveCandidate, 0, len(s.drives))
 		for id, d := range s.drives {
 			r := s.runs[id]
-			if r == nil || r.done || r.unreached || s.laneRefuses(r) {
-				continue
+			if r == nil || r.done || r.unreached || s.laneRefuses(r) || s.resumeExpired(r) {
+				continue // not to be claimed (an expired one: ADR 0105)
 			}
 			if d.token != "" && d.until <= s.now {
 				d.token, d.owner, d.until = "", "", 0
@@ -629,6 +637,12 @@ func (s *shard) handle(m *msg) {
 		if r != nil && !r.done && s.laneRefuses(r) {
 			// Asked for by its id: say why it cannot be claimed (ADR 0093).
 			m.driveReply <- driveReply{err: errLaneRefused}
+			return
+		}
+		if r != nil && !r.done && s.resumeExpired(r) {
+			// Started more than IdempotencyTTL ago: not driven (ADR 0105,
+			// decision 2).
+			m.driveReply <- driveReply{err: fmt.Errorf("%w: workflow %s", ErrResumeExpired, r.id)}
 			return
 		}
 		if r == nil || r.done || r.unreached || d == nil || d.token != "" || d.ready <= d.seen {
@@ -974,6 +988,29 @@ func reviews(r *run) []Review {
 	return out
 }
 
+// pastRetention: a run started at started (ms) is more than
+// IdempotencyTTL old by this kairod's clock now (ADR 0105).
+func (s *shard) pastRetention(started int64) bool {
+	ttl := s.e.cfg.IdempotencyTTL
+	return ttl > 0 && started != 0 && started < s.now-ttl.Milliseconds()
+}
+
+// resumeExpired: r, a code workflow of a tier that keeps markers here, is
+// past its retention: it is not driven (ADR 0105, decision 2). One with no
+// retention (IdempotencyTTL negative, the memory tier) is not judged
+// (decision 6).
+func (s *shard) resumeExpired(r *run) bool {
+	return s.doneLog != nil && r.tier >= TierFile && r.plan != nil && r.plan.Name == "kairo.workflow" && s.pastRetention(r.created)
+}
+
+// callPastRetention: sr, a call to be made as a new run of a tier that
+// keeps markers here, is of a parent past its retention now: it is not
+// made (ADR 0105, decision 3). A call with no retention (the memory tier,
+// markers off) is not judged (decision 6).
+func (s *shard) callPastRetention(sr *startReq) bool {
+	return sr.parent != "" && sr.tier >= TierFile && s.doneLog != nil && s.pastRetention(sr.parentStarted)
+}
+
 func (s *shard) startRun(sr *startReq) {
 	if !sr.inboxObserved {
 		sr.inboxObserved = true
@@ -1048,6 +1085,21 @@ func (s *shard) startRun(sr *startReq) {
 			return
 		}
 		old.starts = append(old.starts, sr)
+		return
+	}
+	if s.callPastRetention(sr) {
+		// No run of the id, and its parent started more than
+		// IdempotencyTTL ago, judged now, as the run would be made: this
+		// call may be one the parent made before, finished, its record
+		// gone; it is not made (again) (ADR 0105, decision 3). The place
+		// attach took is given back here, as Submit may have stopped
+		// waiting (its context done) and not read this reply.
+		s.e.starts.Drop(sr.startTicket)
+		s.e.adm.Release(sr.tenant)
+		if sr.attached {
+			s.e.detach(sr.parent, sr.runID, sr.parentGen)
+		}
+		sr.reply <- startReply{err: fmt.Errorf("%w: workflow %s", ErrResumeExpired, sr.parent)}
 		return
 	}
 	r := &run{id: sr.runID, gen: sr.gen, parent: sr.parent, parentGen: sr.parentGen, workflow: sr.workflow, meta: sr.meta, creationOrder: sr.creationOrder, plan: sr.plan, tenant: sr.tenant, tier: sr.tier, keep: sr.keep, startTicket: sr.startTicket,

@@ -525,16 +525,18 @@ scripts/qualification/tlc-trace.sh holds KairoDomainCheck KairoDomainCheck
 - **進行性：** 保留した投入が再開され、c の作業が返り、P の完了が試し直されるという公平性のもとで、P の実行はいずれ終わるか、正当な待ち（c のレーンが止まった）に入ります（`Progress`）。
 
 ```sh
-scripts/qualification/tlc-runtree.sh                 # 検査し、17 本の軌跡を sdk/testdata/models/runtree/ に書く
+scripts/qualification/tlc-runtree.sh                 # 検査し、16 本の軌跡を sdk/testdata/models/runtree/ に書く
 go test -race -run '^TestRunTreeModel$' ./engine     # 軌跡と 300 の種の再生（通常のテストに含まれる）
-scripts/qualification/runtree-mutations.sh           # 13 件の故障をエンジンに戻し、検出を確かめる
+scripts/qualification/runtree-mutations.sh           # 11 件の故障と ADR 0105 の 2 規則をエンジンに戻し、検出を確かめる
+scripts/qualification/mutations.sh engine-tests      # 故障 9・10 を、エンジンの個別テストで確かめる（ADR 0105 の後）
 KAIRO_MODEL_TRACES=0 KAIRO_MODEL_SEEDS=3000 scripts/qualification/runtree-mutations.sh   # 無作為な列だけの検出力
 ```
 
-- **軌跡：** 規則がすべて今の状態では、安全性と進行性が成り立ちます（主の構成 1,269,022 状態、`Judges` の構成 26,730 状態）。13 件の故障は、それぞれ検出する性質の反例を出し、4 つの証拠（同じ親の実行での作り直し、親の次の実行での作り直し、再起動の時点で動いていた親の、再起動の後の完了、再起動の前後の同じ判定）とあわせて 17 本の軌跡にします。
+- **軌跡：** 規則がすべて今の状態では、安全性と進行性が成り立ちます（主の構成 1,401,322 状態、`Judges` の構成 26,730 状態）。11 件の故障と ADR 0105 の 2 規則は、それぞれ検出する性質の反例を出し、3 つの証拠（親の次の実行での作り直し、再起動の時点で動いていた親の、再起動の後の完了、再起動の前後の同じ判定）とあわせて 16 本の軌跡にします。故障 9・10 は、ADR 0105 の後、エンジンの個別テストで確かめます（`docs/verification-model.ja.md` の「ADR 0105 による検証の層の変更」）。
+- **ADR 0105：** 親の実行が保持の期間より古くなったら（`elapse` のときに動いていた親）、その駆動は渡さず（`ClaimsByAge`、性質 `DriveWithheld`）、新しい子を作らない（`CallsByAge`、許される答えは「再開の期限切れ」）。保持の期間は 1 つで固定し、すべての実行がマーカーを残す前提です。
 - **再生（`engine/runtree_model_test.go`）：** テストは、送った操作から真実を自分で持ち、エンジンの答え・`Children`・`FinishWorkflow`・`DriveCandidates` だけを観測します。投入の答えの正当性（許される答えは真実から求める）、P の子の一覧、P の駆動（拒否された操作を除いた影と一致するか）、後片付けの局所性、再起動の前後の判定の安定を判定し、最後に進行性（保留を再開し、P の完了を試し、子を終わらせて試し直す）を判定します。
 - **無作為な列：** 操作の種類を種ごとに半分ずつ選び（スウォーム）、有効な操作の種類から無作為に選びます。
-- **変異（`mutations/runtree/*.patch`）：** 13 件の故障を、エンジンへのパッチとして持ちます。`go test -overlay` で当てるので、作業ツリーは変わりません。
+- **変異（`mutations/runtree/*.patch`）：** 11 件の故障と ADR 0105 の 2 規則を、エンジンへのパッチとして持ちます（故障 9・10 は `mutations/engine-tests/`）。`go test -overlay` で当てるので、作業ツリーは変わりません。
 
 ## SDK が返す結果（`SdkResult.tla`、検証設計の段階 2）
 
@@ -546,9 +548,9 @@ KAIRO_MODEL_TRACES=0 KAIRO_MODEL_SEEDS=3000 scripts/qualification/runtree-mutati
 - **Go のドライバー：** `sdk/go/conformance_test.go`（`TestConformanceSdkResult`、通常のテストに含まれる。軌跡と 100 の種）。
 
 ```sh
-scripts/qualification/tlc-sdk-result.sh                        # 検査し、10 本の軌跡を sdk/testdata/models/sdkresult/ に書く
+scripts/qualification/tlc-sdk-result.sh                        # 検査し、13 本の軌跡を sdk/testdata/models/sdkresult/ に書く
 go test -race -run '^TestConformanceSdkResult$' ./sdk/go        # 軌跡と 100 の種の再生
-scripts/qualification/mutations.sh sdkresult-go                # 6 件の故障を Go の SDK に戻し、検出を確かめる
+scripts/qualification/mutations.sh sdkresult-go                # 6 件の故障と ADR 0105 の 4 件を戻し、検出を確かめる
 KAIRO_MODEL_TRACES=0 scripts/qualification/mutations.sh sdkresult-go   # 無作為な列だけの検出力
 ```
 

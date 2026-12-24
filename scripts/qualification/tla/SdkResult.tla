@@ -22,6 +22,20 @@
      FinishedChildTaken 14 a finished child reached by its parent's
                            replay gives its kept result (not taken for
                            a run another process drives)
+   and kairod's rules of ADR 0105 (a workflow resumed past its retention):
+     ClaimChecksAge        no drive is handed to a workflow started more
+                           than the retention ago
+     SubmitChecksAge       a parent's submission that would make a new run
+                           is refused once the parent started more than the
+                           retention ago (its calls' records may be gone)
+   The truth these are judged against does not use them: a parent is old
+   once the retention passed after it started (a fact of the time), and a
+   call of an old parent whose run is not there may be one made before.
+   The retention (IdempotencyTTL) is one, fixed for the whole behaviour:
+   the model checks ADR 0105 under its premise that the period does not
+   change while a workflow lives (a period extended lets a call whose
+   record went under the old one be made again, outside its guarantee),
+   and with markers kept (a positive period, a tier that keeps them).
 
    Two scenarios (Scenario), each small:
      "run"    submitters run workflow W (id "w", an echo: its result is
@@ -36,7 +50,7 @@
    told apart from the others'. *)
 EXTENDS KairoDomain, Naturals, FiniteSets
 
-CONSTANTS SubmitGenKept, ChildGenKept, FinishedChildTaken, Scenario
+CONSTANTS SubmitGenKept, ChildGenKept, FinishedChildTaken, ClaimChecksAge, SubmitChecksAge, Scenario
 
 Subs == {1, 2}
 MaxGen == 2
@@ -71,6 +85,14 @@ Init ==
     /\ op = <<"init", Scenario>>
 
 Found(r) == r.st # "none" /\ ~r.exp
+
+\* P started before the retention passed (a fact of the time, set by
+\* Elapse): its calls' records may be gone from now on.
+Old == "p-old" \in env
+
+\* The runs of C's id P's submissions made (their request "x"; the runs of
+\* its id made by others have "other").
+ByP == {g \in 1..MaxGen : keptC[g] = "x"}
 
 ----------------------------------------------------------------------------
 (* Scenario "run". *)
@@ -175,7 +197,7 @@ ChildAllowed(g) ==
 
 \* The parent's drive takes the result t of the child answered with g, and
 \* goes on: to wait for "go" (first), or to its end (after the signal).
-Took(g, t, replay) ==
+Took(g, t, replay, extra) ==
     LET a == CASE t.took = "result" -> Answer("ok", t.value)
                [] t.took = "lost" -> Answer("lost", LostWhy(c, g))
                [] t.took = "refused" -> Answer("refused", "parent")
@@ -183,7 +205,7 @@ Took(g, t, replay) ==
         ranNow == t.drove
     IN /\ c' = IF ranNow THEN [c EXCEPT !.st = "done"] ELSE c
        /\ effects' = IF ranNow THEN [effects EXCEPT ![c.gen] = @ + 1] ELSE effects
-       /\ responses' = responses \cup {[op |-> "child", kind |-> a.kind, reason |-> a.reason, allowed |-> ChildAllowed(g)]}
+       /\ responses' = responses \cup extra \cup {[op |-> "child", kind |-> a.kind, reason |-> a.reason, allowed |-> ChildAllowed(g)]}
        /\ returns' = IF t.took = "result"
                      THEN returns \cup {[op |-> "result", target |-> Run("c", g), applied |-> Run("c", t.from)]}
                      ELSE returns
@@ -239,32 +261,82 @@ ReleaseC ==
     /\ Scenario = "child"
     /\ subs[1].pc = "held" /\ p = "held"
     /\ subs' = [subs EXCEPT ![1].pc = "done"]
-    /\ Took(subs[1].gen, ChildTake(subs[1].gen), FALSE)
+    /\ Took(subs[1].gen, ChildTake(subs[1].gen), FALSE, {})
     /\ op' = <<"release", 1>>
     /\ UNCHANGED <<w, keptW, keptC, lastW, lastC, env>>
 
 \* "go" reaches P: its replay submits C again (kairod answers with the run of
 \* C's id there) and takes its result.
-SignalP ==
+\* What the truth allows when kairod is asked for P's drive (a claim): none
+\* once P is old (ADR 0105, decision 2).
+ClaimAllowed == IF Old THEN {Answer("expired", "")} ELSE {Answer("granted", "")}
+
+\* What the truth allows P's replay to get when its submission of C reaches
+\* kairod: C's run there answers as any child (ChildAllowed); none there,
+\* P old, it may be one made before, its record gone: it is not made again
+\* (ADR 0105, decision 3). (P within its retention finds C: whatever P
+\* made finished after P started, and is kept.)
+ReplayAllowed == IF Found(c) THEN ChildAllowed(c.gen)
+                 ELSE IF Old THEN {Answer("expired", "")} ELSE {}
+
+\* P's replay's submission of C reaches kairod (extra: the claim's response,
+\* when in the same step).
+ReplayC(extra) ==
+    IF Found(c)
+    THEN LET t == IF c.in # "x" THEN [took |-> "refused", value |-> "none", from |-> c.gen, drove |-> FALSE]
+                  ELSE ChildTake(c.gen)
+         IN /\ Took(c.gen, t, TRUE, extra)
+            /\ UNCHANGED <<keptC, lastC>>
+    ELSE IF SubmitChecksAge /\ Old
+    THEN \* refused: nothing made; P stops, running
+         /\ responses' = responses \cup extra \cup {[op |-> "child", kind |-> "expired", reason |-> "", allowed |-> ReplayAllowed]}
+         /\ p' = "stuck"
+         /\ UNCHANGED <<c, keptC, lastC, returns, reaches, effects>>
+    ELSE \* made anew, and driven: C's function runs (again)
+         LET g == lastC + 1
+         IN /\ lastC < MaxGen
+            /\ c' = [gen |-> g, st |-> "done", in |-> "x", exp |-> FALSE]
+            /\ lastC' = g /\ keptC' = [keptC EXCEPT ![g] = "x"]
+            /\ effects' = [effects EXCEPT ![g] = @ + 1]
+            /\ responses' = responses \cup extra \cup {[op |-> "child", kind |-> "ok", reason |-> "x", allowed |-> ReplayAllowed]}
+            /\ returns' = returns \cup {[op |-> "result", target |-> Run("c", g), applied |-> Run("c", g)]}
+            /\ p' = "done"
+            /\ UNCHANGED reaches
+
+\* P's signal comes: kairod is asked for P's drive. Granted, P's replay
+\* submits C again, at once or (hold) held before it reaches kairod.
+SignalP(hold) ==
     /\ Scenario = "child"
     /\ p = "waiting"
-    /\ Found(c)
-    /\ LET t == IF c.in # "x" THEN [took |-> "refused", value |-> "none", from |-> c.gen, drove |-> FALSE]
-                ELSE ChildTake(c.gen)
-       IN Took(c.gen, t, TRUE)
-    /\ op' = <<"signal">>
-    /\ UNCHANGED <<w, subs, keptW, keptC, lastW, lastC, env>>
+    /\ LET refused == ClaimChecksAge /\ Old
+           claim == {[op |-> "claim", kind |-> IF refused THEN "expired" ELSE "granted", reason |-> "", allowed |-> ClaimAllowed]}
+       IN IF refused
+          THEN /\ responses' = responses \cup claim
+               /\ p' = "stuck"
+               /\ UNCHANGED <<c, keptC, lastC, returns, reaches, effects>>
+          ELSE IF hold
+          THEN /\ responses' = responses \cup claim
+               /\ p' = "replaying"
+               /\ UNCHANGED <<c, keptC, lastC, returns, reaches, effects>>
+          ELSE ReplayC(claim)
+    /\ op' = <<"signal", hold>>
+    /\ UNCHANGED <<w, subs, keptW, lastW, env>>
 
-----------------------------------------------------------------------------
-(* Around both. *)
+\* The held submission of P's replay reaches kairod.
+ReleaseReplay ==
+    /\ Scenario = "child"
+    /\ p = "replaying"
+    /\ ReplayC({})
+    /\ op' = <<"release-replay">>
+    /\ UNCHANGED <<w, subs, keptW, lastW, env>>
 
-\* The retention of every finished run ends.
 Elapse ==
     /\ "elapse" \notin env
     /\ (w.st = "done" /\ ~w.exp) \/ (c.st = "done" /\ ~c.exp)
     /\ w' = IF w.st = "done" THEN [w EXCEPT !.exp = TRUE] ELSE w
     /\ c' = IF c.st = "done" THEN [c EXCEPT !.exp = TRUE] ELSE c
-    /\ env' = env \cup {"elapse"}
+    \* P, started, is older than the retention from now on (ADR 0049)
+    /\ env' = env \cup {"elapse"} \cup (IF p # "none" THEN {"p-old"} ELSE {})
     /\ op' = <<"elapse">>
     /\ UNCHANGED <<p, subs, keptW, keptC, lastW, lastC, returns, reaches, responses, effects>>
 
@@ -335,11 +407,12 @@ Next ==
     \/ \E s \in Subs, hold \in BOOLEAN : RunW(s, "first", hold)
     \/ \E s \in Subs : ReleaseW(s)
     \/ \E hold \in BOOLEAN : StartP(hold)
-    \/ ReleaseC \/ SignalP \/ Elapse \/ Squat
+    \/ ReleaseC \/ \E hold \in BOOLEAN : SignalP(hold)
+    \/ ReleaseReplay \/ Elapse \/ Squat
     \/ \E id \in {"w", "c"} : (Other(id) \/ Raw(id) \/ DriveOther(id))
 
 Spec == Init /\ [][Next]_vars
-Fairness == WF_vars(ReleaseC) /\ \A s \in Subs : WF_vars(ReleaseW(s))
+Fairness == WF_vars(ReleaseC) /\ WF_vars(ReleaseReplay) /\ \A s \in Subs : WF_vars(ReleaseW(s))
 FairSpec == Spec /\ Fairness
 
 ----------------------------------------------------------------------------
@@ -353,14 +426,19 @@ ResultReused == Reused(reaches)
 \* refused (a review), once the signal came; before it, it waits for it.
 PWait == CASE p = "waiting" -> "signal" [] p = "stuck" -> "review" [] OTHER -> "none"
 PStatus == IF p = "done" THEN "completed" ELSE "running"
-Progress == [](p = "held" => <>(Settled(PStatus, PWait)))
+Progress == [](p \in {"held", "replaying"} => <>(Settled(PStatus, PWait)))
+
+\* A call P made runs once: of the runs of C's id P's submissions made, at
+\* most one ran its function, once (no call made again, ADR 0049, 0105).
+CallOnce == \A g1, g2 \in ByP : effects[g1] <= 1 /\ (g1 # g2 => effects[g1] = 0 \/ effects[g2] = 0)
 
 \* Witnesses.
 NotReturnedAfterARerun == ~(\E r \in responses : r.op = "run" /\ r.kind = "lost" /\ r.reason = "replaced")
 NotLostTheRunUnkept == ~(\E r \in responses : r.op = "run" /\ r.kind = "lost" /\ r.reason = "not-kept")
 NotReplayedTheChild == ~(\E r \in reaches : r.finished /\ r.took = "result")
 NotLostTheChild == ~(\E r \in responses : r.op = "child" /\ r.kind = "lost" /\ r.reason = "replaced")
-NotRefusedTheReplay == "squat" \in env \/ ~(\E r \in responses : r.op = "child" /\ r.kind = "refused")
+NotRefusedAnOldResume == ~(\E r \in responses : r.op = "claim" /\ r.kind = "expired")
+NotRefusedAfterTheClaim == ~(\E r \in responses : r.op = "child" /\ r.kind = "expired")
 NotRefusedTheFirstCall == "squat" \notin env \/ ~(\E r \in responses : r.op = "child" /\ r.kind = "refused")
 NotLostTheChildUnkept == ~(\E r \in responses : r.op = "child" /\ r.kind = "lost" /\ r.reason = "not-kept")
 
