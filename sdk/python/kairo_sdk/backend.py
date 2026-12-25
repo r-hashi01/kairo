@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 from .client import Client, KairoError, KairoTransportError, finished
 from .embedded import ActionHandler, Embedded
-from .identity import RequestMismatchError, RequestUnverifiableError
+from .identity import RequestMismatchError, RequestUnverifiableError, ResumeExpiredError
 from .metrics import Metric, MetricEmitter, MetricSink, RUN_START_CONFIRMATION, RUN_START_RETRIES, RUN_START_UNCONFIRMED
 from .protocol import Result
 from .store import Store
@@ -75,6 +75,12 @@ class Backend(Protocol):
     async def resolve(self, run_id: str, output: Any, error: str | None = None) -> None: ...
     async def drain(self) -> None: ...
     async def close(self) -> None: ...
+
+
+def _resume_expired(e: KairoError) -> bool:
+    """kairod refused to resume a workflow past its retention, or to make a
+    call for it (ADR 0105)."""
+    return e.status == 422 and e.code == "resume_expired"
 
 
 class KairodOutdatedError(Exception):
@@ -234,6 +240,10 @@ class HttpBackend:
                         raise RequestMismatchError(e.run_id or run_id, e.differs or []) from None
                     if e.status == 422 and e.code == "request_unverifiable":
                         raise RequestUnverifiableError(e.run_id or run_id, e.reason or "") from None
+                    if _resume_expired(e):
+                        # A call of a workflow past kairod's retention: not
+                        # made (ADR 0105). The run named is the workflow's.
+                        raise ResumeExpiredError(e.run_id or parent or "") from None
                     if e.status not in (429, 504):
                         raise
                     minimum = e.retry_after
@@ -288,14 +298,19 @@ class HttpBackend:
         if self._draining:
             return None
         await self._connect()
-        out = await asyncio.to_thread(
-            self.client.claim_workflow,
-            owner=self.owner,
-            lease_ms=self.lease_ms,
-            workflows=workflows,
-            run_id=run_id,
-            timeout_ms=timeout_ms,
-        )
+        try:
+            out = await asyncio.to_thread(
+                self.client.claim_workflow,
+                owner=self.owner,
+                lease_ms=self.lease_ms,
+                workflows=workflows,
+                run_id=run_id,
+                timeout_ms=timeout_ms,
+            )
+        except KairoError as e:
+            if _resume_expired(e):
+                raise ResumeExpiredError(e.run_id or run_id) from None  # not driven (ADR 0105)
+            raise
         self.note_next(out.get("next_at"))
         claim = out.get("claim")
         if isinstance(claim, dict) and self._draining:
@@ -447,9 +462,6 @@ class EmbeddedBackend:
 
     async def register_plan(self, definition: dict[str, Any]) -> None:
         self.runtime.register_plan(definition)
-
-    #: Keeps a workflow's calls while it runs, however long (ADR 0054).
-    keeps_calls = True
 
     async def run(self, plan: str, input: Any, *, run_id: str, **kw: Any) -> dict[str, Any]:
         return await self.runtime.run(plan, input, run_id=run_id, **kw)

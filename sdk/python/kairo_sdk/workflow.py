@@ -34,6 +34,7 @@ import re
 import time
 import urllib.parse
 import uuid
+import warnings
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -51,6 +52,8 @@ from .identity import (
     RequestMismatchError,
     RequestRefusedError,
     RequestUnverifiableError,
+    ResultLostError,
+    ResumeExpiredError,
     call_request,
     json_once,
     new_request,
@@ -85,33 +88,6 @@ PLAN_WAIT = "kairo.wait/"
 PLAN_WORKFLOW = "kairo.workflow"
 NOW, RANDOM, SLEEP = "kairo.now", "kairo.random", "kairo.sleep"
 BUILTIN = (NOW, RANDOM, SLEEP)
-
-
-class ResultLostError(Exception):
-    """A result kairo no longer keeps. Either a workflow's own (of_call
-    False): the run a run() or result() waits for finished, but its result
-    is gone; embedded, its tree was removed before its result was taken,
-    another run of the id there now (ADR 0099): its result is not returned
-    for this one. Or one of a workflow's calls (of_call True): an action
-    call, a wait or a child workflow its replay reached finished, but its
-    result is gone. Then the workflow is not failed and the call is not made
-    again (it may have taken effect): the drive stops, as one that left its
-    record (ADR 0084), every later call and the drive's end report it, and
-    the workflow waits for an operator (cancel it, or resolve otherwise).
-
-    run_id: the run whose result is lost ("" when it is not known which:
-    the calls of a workflow kairod may no longer keep). workflow: of a
-    call's, the workflow that made it; None for a workflow's own."""
-
-    def __init__(self, message: str, run_id: str = "", workflow: str | None = None) -> None:
-        super().__init__(message)
-        self.run_id = run_id
-        self.workflow = workflow
-
-    @property
-    def of_call(self) -> bool:
-        """Whether the result lost is a call's (not a workflow's own)."""
-        return self.workflow is not None
 
 
 def _lost_workflow_result(id: str, why: str) -> ResultLostError:
@@ -196,6 +172,24 @@ class _SuspendedResultLost(Suspended, ResultLostError):
         ResultLostError.__init__(self, str(cause), cause.run_id, cause.workflow)
 
 
+class _SuspendedResumeExpired(Suspended, ResumeExpiredError):
+    """Suspend mode: the drive stopped as the workflow, or a child workflow
+    it reached, is past kairod's retention (ADR 0105). Both a Suspended and
+    the ResumeExpiredError it stopped for."""
+
+    def __init__(self, cause: ResumeExpiredError) -> None:
+        ResumeExpiredError.__init__(self, cause.workflow or "")
+
+
+def _resume_expired_of(e: BaseException | None) -> ResumeExpiredError | None:
+    """The ResumeExpiredError e is, or was raised from (None: none)."""
+    while e is not None:
+        if isinstance(e, ResumeExpiredError):
+            return ResumeExpiredError(e.workflow or "")
+        e = e.__cause__
+    return None
+
+
 def _drive_stop_of(e: BaseException | None) -> Exception | None:
     """What stopped a drive for good, in e or its causes: a refused request
     (ADR 0099), a call-id rule version this SDK does not know (ADR 0101), or
@@ -234,6 +228,8 @@ def _suspended_for(cause: Exception) -> Suspended:
         return _SuspendedMismatch(cause)
     if isinstance(cause, CallIdRuleError):
         return _SuspendedCallIdRule(cause)
+    if isinstance(cause, ResumeExpiredError):  # a ResultLostError too
+        return _SuspendedResumeExpired(cause)
     if isinstance(cause, ResultLostError):
         return _SuspendedResultLost(cause)
     assert isinstance(cause, RequestUnverifiableError)
@@ -802,7 +798,7 @@ class Kairo:
         worker: str | tuple[str, int] | None = None,
         token: str = "",
         tenant: str = "default",
-        idempotency_ttl: float = 24 * 3600,
+        idempotency_ttl: float | None = None,
         concurrency: int | None = None,
         destination_limits: Callable[[str], DestinationLimits] | None = None,
         request_timeout: float = 90.0,
@@ -820,7 +816,11 @@ class Kairo:
         observe: Observer | None = None,
         metrics: MetricSink | None = None,
     ) -> None:
-        """concurrency: steps at once in this process, on kairod's worker or
+        """idempotency_ttl: deprecated, no effect: kairod itself refuses, by
+        its own -idempotency-ttl and clock, to resume a workflow past its
+        retention (ResumeExpiredError, ADR 0105).
+
+        concurrency: steps at once in this process, on kairod's worker or
         in the embedded runtime (ADR 0059; kairo.now, kairo.random and
         kairo.sleep are not counted). Steps over it wait, leased, for a slot.
         Default: no limit.
@@ -859,7 +859,8 @@ class Kairo:
         )
         if isinstance(self.backend, HttpBackend) and self._metrics is not None:
             self.backend.metrics = self._metrics
-        self._ttl = idempotency_ttl
+        if idempotency_ttl is not None:
+            warnings.warn("kairo: idempotency_ttl has no effect: kairod judges by its own -idempotency-ttl (ADR 0105)", DeprecationWarning, stacklevel=2)
         self._concurrency = concurrency
         self._destination_limits = destination_limits
         self._actions: dict[str, _Action] = {}
@@ -2122,7 +2123,15 @@ class Kairo:
             _of_kairod_gen(id, info, gen)
             if finished(info):
                 return _done(id, info)
-            claim = await remote.claim(self._supported_workflows(), id, 0 if self.suspend else 60_000)
+            try:
+                claim = await remote.claim(self._supported_workflows(), id, 0 if self.suspend else 60_000)
+            except ResumeExpiredError as e:
+                # Past kairod's retention: not driven, nothing failed (ADR
+                # 0105). Reported as a stuck drive is; the caller can tell why.
+                self._report_stuck(id, e)
+                if self.suspend:
+                    raise _suspended_for(e) from e
+                raise StoppedError(f"workflow {id}: stopped: {e}") from e
             if claim is None:
                 raise _DrivenElsewhere(f"workflow {id} is driven by another process")
             if gen and (claim["run"].get("generation") or "") != gen:
@@ -2594,12 +2603,9 @@ class Kairo:
             # given up, as one that left its record (ADR 0063, 0084).
             self._report_stuck(id, e)
             raise WorkflowRetryError(str(e)) from e
-        # (The embedded runtime keeps the calls while the workflow runs, ADR 0054.)
-        if started.get("existing") and not getattr(self.backend, "keeps_calls", False):
-            at = int((info.get("vars") or {}).get("started_at") or 0)
-            if at and self._now() - at > self._ttl * 1000:
-                raise ResultLostError(f"workflow {id} started more than {self._ttl}s ago: its calls' records may be gone; "
-                                      "it is not driven, nor failed for it", "", id)
+        # (Whether its calls' records may be gone is kairod's to judge, by its
+        # own retention and clock, as it gives the drive and makes each call:
+        # ADR 0105. The embedded runtime keeps them while it runs, ADR 0054.)
         # Set when the workflow stops being driven here: cancelled in kairo
         # (its run, or a workflow above it), or the process closes. Only when
         # cancelled are its calls cancelled; otherwise the workflow goes on
@@ -3386,6 +3392,14 @@ class Context:
             # The child reached has a call-id rule version unknown here (ADR
             # 0101): it is not driven, and neither is this one.
             raise self._refuse(e) from None
+        except (ResumeExpiredError, StoppedError) as e:
+            # The child not made, or not driven, past kairod's retention (ADR
+            # 0105): this workflow, older than it, stops too, even if it
+            # catches it. Not the child's result lost.
+            expired = _resume_expired_of(e)
+            if expired is None:
+                raise
+            raise self._refuse(expired) from None
         except ResultLostError as e:
             # The child's result is lost: it is not run again, and this
             # workflow is not failed for it.
