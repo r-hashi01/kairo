@@ -660,6 +660,7 @@ func Workflow[I, O any](k *Kairo, name string, fn func(ctx *Context, in I) (O, e
 				return nil, fmt.Errorf("workflow %s: its input: %w", name, err)
 			}
 		}
+		ctx.calls.start()
 		return fn(ctx, in)
 	}
 }
@@ -1903,10 +1904,11 @@ type leavable struct{}
 var errFunctionExited = RetryWorkflow(errors.New("kairo: the workflow's function ended its goroutine"))
 
 // callOrLeave is callWorkflow, except that a function of a leavable drive is
-// left behind once the process closes: it may never return. The drive then
-// ends as one stopped, once the calls the function has under way in the SDK
-// ended; the function makes no more, and what it returns is dropped. So it
-// runs on a goroutine of its own, as long as it is driven.
+// left behind once the process closes: it may never return. Close waits for
+// its start and its calls, not for what it does between them. The drive then
+// ends, as one suspended if the function's last call was, else as one
+// stopped; the function makes no more calls, and what it returns is dropped.
+// So it runs on a goroutine of its own, as long as it is driven.
 func (k *Kairo) callOrLeave(fn workflowFn, c *Context, in json.RawMessage) (any, error) {
 	if c.Value(leavable{}) == nil {
 		return callWorkflow(fn, c, in)
@@ -1915,19 +1917,30 @@ func (k *Kairo) callOrLeave(fn workflowFn, c *Context, in json.RawMessage) (any,
 		value any
 		err   error
 	}
-	c.calls = &callsUnderWay{}
+	c.calls = newCallsUnderWay()
 	returned := make(chan outcome, 1)
 	go func() {
 		o := outcome{err: errFunctionExited} // unless it returns, or panics
-		defer func() { returned <- o }()
+		defer func() {
+			c.calls.start() // if it did not get to
+			returned <- o
+		}()
 		o.value, o.err = callWorkflow(fn, c, in)
 	}()
 	select {
 	case o := <-returned:
 		return o.value, o.err
 	case <-k.bgCtx.Done():
-		c.calls.leave()
+		select {
+		case o := <-returned: // before the process closed, or as it did
+			return o.value, o.err
+		default:
+		}
+		suspended := c.calls.leave()
 		<-c.Done() // it ends with bgCtx, but after it: what stopped the drive is told by it
+		if suspended {
+			return nil, ErrSuspended
+		}
 		return nil, ErrStopped
 	}
 }
@@ -1989,10 +2002,6 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 		}
 		return c.replay.call(c, runID, kind, name, q, in)
 	}
-	if !c.calls.begin() {
-		return nil, fmt.Errorf("call %s: %w", runID, ErrStopped)
-	}
-	defer c.calls.end()
 	action, isCall := strings.CutPrefix(plan, planCall)
 	if err := c.keepsToRecord(runID, isCall && k.actionHasEffect(action)); err != nil {
 		return nil, err
@@ -2885,8 +2894,8 @@ func (k *Kairo) Drain(ctx context.Context) (retErr error) {
 // running here have stopped: not to be called by one of them, nor by what
 // observes them. An action's handler, and in wait mode a workflow function,
 // that does not return though its context ended holds it. In suspend mode a
-// workflow function is not waited for, only the calls it has under way: the
-// calls it makes later answer ErrStopped, and what it returns is dropped.
+// workflow function is not waited for, only the calls it has under way: left
+// behind, its later calls answer ErrStopped, and what it returns is dropped.
 // A Run under way elsewhere is stopped, not waited for.
 func (k *Kairo) Close() error {
 	k.mu.Lock()
