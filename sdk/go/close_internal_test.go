@@ -294,6 +294,60 @@ func TestCloseBeforeAWaitingStepsIntent(t *testing.T) {
 	}
 }
 
+// The same while Close still waits for a workflow function to return, and
+// the steps running here record their outcomes: the step that did not start
+// has none, and does not fail its call.
+func TestCloseWithAWorkflowStillReturning(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemStore()
+	gate := newIntentGate(mem)
+	gate.before = true
+	var runs atomic.Int32
+	k, err := Open(ctx, Options{Store: gate, Mode: Wait, Owner: "k", DestinationLimits: func(string) (DestinationLimits, error) {
+		gate.armed.Store(true)
+		return DestinationLimits{}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	Action(k, "pay", Real, func(*TaskContext, any) (string, error) { runs.Add(1); return "", nil })
+	stopped, leave := make(chan struct{}), make(chan struct{})
+	Workflow(k, "w", func(ctx *Context, _ any) (string, error) {
+		out, err := Call[string](ctx, "pay", nil)
+		close(stopped)
+		<-leave
+		return out, err
+	})
+	if err := k.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.Submit(ctx, "w", nil, WithID("w")); err != nil {
+		t.Fatal(err)
+	}
+	within(t, "pay was never admitted", gate.entered)
+	closed := inBackground(func() { k.Close() })
+	within(t, "the workflow was not stopped", stopped)
+	for deadline := time.Now().Add(10 * time.Second); !k.rt.isStopping(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("Close did not stop the runtime")
+		}
+	}
+	close(gate.release)
+	within(t, "the step did not end", inBackground(k.rt.idle))
+	if k.rt.isClosed() {
+		t.Fatal("the runtime closed before its workflow returned")
+	}
+	calls, err := k.Children(ctx, "w")
+	if err != nil || len(calls) != 1 || calls[0].Status != "running" || runs.Load() != 0 || intentRecorded(t, mem, "w") {
+		t.Fatalf("the call: %+v, %v; pay ran %d times", calls, err, runs.Load())
+	}
+	close(leave)
+	within(t, "Close did not return", closed)
+	if out, n := finishElsewhere(t, mem); out != "paid" || n != 1 {
+		t.Fatalf("the next process: %q, pay ran %d times", out, n)
+	}
+}
+
 // A workflow run once the process has closed starts nothing: the next
 // process runs it, with nothing to review.
 func TestRunAfterClose(t *testing.T) {
