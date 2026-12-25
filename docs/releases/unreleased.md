@@ -12,9 +12,10 @@
 v0.6.1 以前の kairod で始まった次のワークフローは、更新の後に、期間内でも再開できなくなることがあります。
 
 - **子のワークフロー**（Go・TypeScript・Python のどの SDK で作ったものも）。子が止まると、親も結果を待ったまま進みません。
+- **v0.4.x の SDK で始めたワークフロー**（親も子も）。v0.4.x の SDK は、kairod に、一覧用の名前も親も送りません。
 - **HTTP の API で、親も `workflow`（一覧用の名前）も付けずに投入した `kairo.workflow` の実行。**
 
-親のない、名前の付いたワークフロー（SDK の `run` で始めたもの）は、開始時刻を失いません。ただし、上の子を待っていれば止まります。埋め込みのランタイムと、グラフの実行は対象外です。
+親のない、名前の付いたワークフロー（v0.5.0 以降の SDK の `run` で始めたもの）は、開始時刻を失いません。ただし、上の子を待っていれば止まります。埋め込みのランタイムと、グラフの実行は対象外です。
 
 対象のうち、どれが実際に開始時刻を失うかは、更新の前には分かりません。`created_at` が返っても、それは kairod のメモリの値で、記録に残っているとは限らないためです。そこで、動いている子は、すべて対象になりうるものとして扱ってください。
 
@@ -28,13 +29,15 @@ KAIROD=${KAIROD:-http://127.0.0.1:8420}
 
 # 実行の一覧（JSON）のうち、終わっていないワークフローを表示し、その子をたどる
 walk() {
-	local run id children
+	local rows run id children
+	rows=$(jq -nc 'input | .[] | select(.plan == "kairo.workflow" and (.status == "running" or .status == "blocked")) | {run_id, parent, workflow, status}' <<<"$1")
 	while read -r run; do
+		[ -n "$run" ] || continue
 		echo "$run"
 		id=$(jq -r '.run_id | @uri' <<<"$run")
 		children=$(curl -sSf "$KAIROD/v1/runs/$id/children")
 		walk "$children"
-	done < <(jq -c '.[] | select(.plan == "kairo.workflow" and (.status == "running" or .status == "blocked")) | {run_id, parent, workflow, status}' <<<"$1")
+	done <<<"$rows"
 }
 
 for status in running blocked; do
@@ -47,7 +50,11 @@ echo "確認が終わりました"
 - 1 行が 1 つのワークフローです。**`parent` が `null` でない行（子）が、対象になりうるものです。** `parent` が `null` の行だけなら、そのワークフローは終わらせなくてもかまいません。
 - `確認が終わりました` が出なければ、途中で失敗しています。対象がないとは判断しないでください。
 
-**3. 親も名前も付けずに HTTP で投入した実行を、投入した側で確かめます。** この実行は、どの一覧にも出ません。ID は投入した側だけが知っています。`status` が `running` か `blocked` なら、対象になりうるものです。
+**3. 2 の結果に出ない実行を、投入した側で確かめます。** 次の実行は、動いていても 2 の結果に出ません。ID は投入した側だけが知っています。`status` が `running` か `blocked` なら、対象になりうるものです。
+
+- v0.4.x の SDK で始めたワークフロー。
+- 親も名前も付けずに、HTTP で投入した実行。
+- `limits.max_duration` などの上限を付けて HTTP で投入した親が、上限で先に終わったときの、残った子。
 
 ```bash
 curl -sS "$KAIROD/v1/runs/<ID を URL エンコードしたもの>" | jq '{run_id, status}'

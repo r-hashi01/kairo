@@ -199,7 +199,8 @@ type Config struct {
 	// be read with them; tampering makes Start fail.
 	Keys seal.Keys
 
-	// Now is the clock (tests may override).
+	// Now is the clock (tests may override). It must not read the Unix
+	// epoch itself: a start time of 0 means not recorded (ADR 0106).
 	Now func() time.Time
 	// Random supplies cryptographically secure bytes for generated RunIDs
 	// and workflow fencing tokens. Nil uses crypto/rand.Reader. Tests may
