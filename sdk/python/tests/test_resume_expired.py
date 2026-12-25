@@ -181,6 +181,8 @@ class ResumeExpiredTest(unittest.TestCase):
                 self.assertIsInstance(again, ResumeExpiredError)
             # The workflow refused: p, or its child, whose own drive is.
             self.assertEqual(why.workflow, call if crosses and not gone else "p")
+            # With kairod's reason: which of its cases it is (ADR 0106).
+            self.assertIn("it started more than IdempotencyTTL ago", str(why))
             self.assertIn(("p", str(why)), self.stuck)
             # Not failed: an operator can cancel it.
             await k.cancel("p")

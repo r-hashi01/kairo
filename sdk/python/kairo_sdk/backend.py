@@ -243,7 +243,7 @@ class HttpBackend:
                     if _resume_expired(e):
                         # A call of a workflow past kairod's retention: not
                         # made (ADR 0105). The run named is the workflow's.
-                        raise ResumeExpiredError(e.run_id or parent or "") from None
+                        raise ResumeExpiredError(e.run_id or parent or "", str(e)) from None
                     if e.status not in (429, 504):
                         raise
                     minimum = e.retry_after
@@ -309,7 +309,7 @@ class HttpBackend:
             )
         except KairoError as e:
             if _resume_expired(e):
-                raise ResumeExpiredError(e.run_id or run_id) from None  # not driven (ADR 0105)
+                raise ResumeExpiredError(e.run_id or run_id, str(e)) from None  # not driven (ADR 0105)
             raise
         self.note_next(out.get("next_at"))
         claim = out.get("claim")

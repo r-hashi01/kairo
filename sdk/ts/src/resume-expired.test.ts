@@ -142,6 +142,8 @@ describe('kairod: a workflow past its retention is not resumed (ADR 0105)', { sk
 							assert.ok(why, `no ResumeExpiredError in ${again}`);
 							// The workflow refused: p, or its child, whose own drive is.
 							assert.equal(why.workflowId, when === 'crosses after the claim' && !gone ? call : 'p');
+							// With kairod's reason: which of its cases it is (ADR 0106).
+							assert.match(why.message, /it started more than IdempotencyTTL ago/);
 							for (let e: unknown = again; e instanceof Error; e = e.cause) assert.ok(!(e instanceof ResultLostError), `a result lost: ${e}`);
 							assert.ok(stuck.some(([run, error]) => run === 'p' && error === why.message), `run.stuck of p: ${JSON.stringify(stuck)}`);
 							assert.deepEqual(warned.filter((m) => m.includes('retrying')), [], 'a stopped drive is not retried');

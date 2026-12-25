@@ -175,22 +175,28 @@ type TreeStore interface {
 // parent's tree (ADR 0065).
 var ErrParentUnavailable = errors.New("kairo: parent workflow is unavailable")
 
-// ErrResumeExpired: on kairod, a workflow that started more than kairod's
-// IdempotencyTTL ago is not resumed (not driven, and no new call made for
-// it): a call it made may have finished and its record gone, and would run
-// again (ADR 0105). The workflow is left running, stopped; it is not failed.
+// ErrResumeExpired: on kairod, a workflow not known to have started within
+// kairod's IdempotencyTTL is not resumed (not driven, and no new call made
+// for it): a call it made may have finished and its record gone, and would
+// run again. It started earlier (ADR 0105), or kairod's records hold no
+// start time for it (ADR 0106); the error says which. The workflow is left running, stopped; it is not failed.
 // Run in suspend mode gives it with ErrSuspended (ErrStopped otherwise).
-var ErrResumeExpired = errors.New("kairo: the workflow started more than kairod's retention ago, and is not resumed")
+var ErrResumeExpired = errors.New("kairo: the workflow is not known to have started within kairod's retention, and is not resumed")
 
 // ResumeExpiredError is ErrResumeExpired for a workflow: its run's id. It
 // names no call: which call's record is gone, if any, is not known.
 type ResumeExpiredError struct {
 	Workflow string
+	why      string // kairod's answer: which of the cases it is
 }
 
 func (e *ResumeExpiredError) Error() string {
-	return fmt.Sprintf("kairo: workflow %s started more than kairod's retention (IdempotencyTTL) ago: it is not resumed, "+
+	s := fmt.Sprintf("kairo: workflow %s is not known to have started within kairod's retention (IdempotencyTTL): it is not resumed, "+
 		"nor any new call made for it, so that no call whose record is gone runs again; it is not failed: cancel it to end it", e.Workflow)
+	if e.why != "" {
+		s += " (kairod: " + e.why + ")"
+	}
+	return s
 }
 
 func (e *ResumeExpiredError) Is(target error) bool { return target == ErrResumeExpired }

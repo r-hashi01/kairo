@@ -100,11 +100,12 @@ class ResultLostError(Exception):
 
 
 class ResumeExpiredError(ResultLostError):
-    """On kairod: workflow started more than kairod's retention
-    (-idempotency-ttl) ago, by kairod's own clock, and is not resumed:
+    """On kairod: workflow is not known to have started within kairod's
+    retention (-idempotency-ttl), by kairod's own clock, and is not resumed:
     neither driven, nor any new call made for it, as a call whose record is
-    gone would be made, and act, again (ADR 0105). It is not failed: it stays
-    running, until it is cancelled.
+    gone would be made, and act, again. It started earlier (ADR 0105), or
+    kairod's records hold no start time for it (ADR 0106); the message says
+    which. It is not failed: it stays running, until it is cancelled.
 
     A ResultLostError, as this SDK raised here before kairod judged it; but
     which call's record is gone, if any, is not known: run_id is ""."""
@@ -112,14 +113,15 @@ class ResumeExpiredError(ResultLostError):
     #: The same kind in every SDK.
     kind = "resume_expired"
 
-    def __init__(self, workflow: str) -> None:
+    def __init__(self, workflow: str, why: str = "") -> None:
         super().__init__(
-            f"kairo: workflow {workflow} started more than kairod's retention (IdempotencyTTL) ago: it is not resumed, "
+            f"kairo: workflow {workflow} is not known to have started within kairod's retention (IdempotencyTTL): it is not resumed, "
             "nor any new call made for it, so that no call whose record is gone runs again; "
-            "it is not failed: cancel it to end it (ADR 0105)",
+            "it is not failed: cancel it to end it (ADR 0105)" + (f" (kairod: {why})" if why else ""),
             "",
             workflow,
         )
+        self._why = why  # kairod's answer, which says which of the cases it is
 
 
 def refusal_of(e: BaseException | None) -> RequestRefusedError | None:

@@ -210,7 +210,7 @@ export class HttpBackend implements Backend {
 						throw new RequestUnverifiableError(e.runId ?? opts.runId, e.reason ?? '');
 					// A call of a workflow past kairod's retention: not made (ADR
 					// 0105). The run named is the workflow's.
-					if (resumeExpired(e)) throw new ResumeExpiredError(e.runId ?? opts.parent ?? '');
+					if (resumeExpired(e)) throw new ResumeExpiredError(e.runId ?? opts.parent ?? '', e.message);
 					if (!(e instanceof KairoTransportError) && !(e instanceof KairoError && (e.status === 504 || e.status === 429))) throw e;
 					let cause = 'transport';
 					if (e instanceof KairoError) cause = e.status === 429 ? 'overloaded' : 'unconfirmed';
@@ -288,7 +288,7 @@ export class HttpBackend implements Backend {
 		if (this.draining) return undefined;
 		await this.connect();
 		const out = await this.client.claimWorkflow({ owner: this.owner, leaseMs: this.leaseMs, workflows, runId, timeoutMs }).catch((e) => {
-			if (resumeExpired(e)) throw new ResumeExpiredError(e.runId ?? runId ?? ''); // not driven (ADR 0105)
+			if (resumeExpired(e)) throw new ResumeExpiredError(e.runId ?? runId ?? '', e.message); // not driven (ADR 0105)
 			throw e;
 		});
 		this.noteNext(out.next_at);

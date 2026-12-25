@@ -178,14 +178,14 @@ class _SuspendedResumeExpired(Suspended, ResumeExpiredError):
     the ResumeExpiredError it stopped for."""
 
     def __init__(self, cause: ResumeExpiredError) -> None:
-        ResumeExpiredError.__init__(self, cause.workflow or "")
+        ResumeExpiredError.__init__(self, cause.workflow or "", cause._why)
 
 
 def _resume_expired_of(e: BaseException | None) -> ResumeExpiredError | None:
     """The ResumeExpiredError e is, or was raised from (None: none)."""
     while e is not None:
         if isinstance(e, ResumeExpiredError):
-            return ResumeExpiredError(e.workflow or "")
+            return ResumeExpiredError(e.workflow or "", e._why)
         e = e.__cause__
     return None
 
