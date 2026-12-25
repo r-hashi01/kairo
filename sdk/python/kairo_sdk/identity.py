@@ -72,6 +72,56 @@ class RequestUnverifiableError(RequestRefusedError):
         self.reason = reason
 
 
+class ResultLostError(Exception):
+    """A result kairo no longer keeps. Either a workflow's own (of_call
+    False): the run a run() or result() waits for finished, but its result
+    is gone; embedded, its tree was removed before its result was taken,
+    another run of the id there now (ADR 0099): its result is not returned
+    for this one. Or one of a workflow's calls (of_call True): an action
+    call, a wait or a child workflow its replay reached finished, but its
+    result is gone. Then the workflow is not failed and the call is not made
+    again (it may have taken effect): the drive stops, as one that left its
+    record (ADR 0084), every later call and the drive's end report it, and
+    the workflow waits for an operator (cancel it, or resolve otherwise).
+
+    run_id: the run whose result is lost ("" when it is not known which:
+    ResumeExpiredError). workflow: of a
+    call's, the workflow that made it; None for a workflow's own."""
+
+    def __init__(self, message: str, run_id: str = "", workflow: str | None = None) -> None:
+        super().__init__(message)
+        self.run_id = run_id
+        self.workflow = workflow
+
+    @property
+    def of_call(self) -> bool:
+        """Whether the result lost is a call's (not a workflow's own)."""
+        return self.workflow is not None
+
+
+class ResumeExpiredError(ResultLostError):
+    """On kairod: workflow started more than kairod's retention
+    (-idempotency-ttl) ago, by kairod's own clock, and is not resumed:
+    neither driven, nor any new call made for it, as a call whose record is
+    gone would be made, and act, again (ADR 0105). It is not failed: it stays
+    running, until it is cancelled.
+
+    A ResultLostError, as this SDK raised here before kairod judged it; but
+    which call's record is gone, if any, is not known: run_id is ""."""
+
+    #: The same kind in every SDK.
+    kind = "resume_expired"
+
+    def __init__(self, workflow: str) -> None:
+        super().__init__(
+            f"kairo: workflow {workflow} started more than kairod's retention (IdempotencyTTL) ago: it is not resumed, "
+            "nor any new call made for it, so that no call whose record is gone runs again; "
+            "it is not failed: cancel it to end it (ADR 0105)",
+            "",
+            workflow,
+        )
+
+
 def refusal_of(e: BaseException | None) -> RequestRefusedError | None:
     """The refusal e is, or was caused by (None: none)."""
     seen: set[int] = set()
