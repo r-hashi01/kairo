@@ -441,3 +441,91 @@ func TestAWorkflowFunctionThatEndsItsGoroutine(t *testing.T) {
 		t.Fatalf("the workflow: %+v, %v", w, err)
 	}
 }
+
+// A drive that Close stops ends as the call it has under way answers. At a
+// wait not settled the workflow is suspended: the next process does not
+// replay it before the wait settles. In Parallel a branch beside the wait may
+// have more to do, which would wait for it: the next process replays it at
+// once.
+func TestCloseWhileAWorkflowReachesAWait(t *testing.T) {
+	for _, c := range []struct {
+		where  string
+		drives int32 // by the next process, before the wait settles
+	}{{"the workflow", 0}, {"a child workflow", 0}, {"a branch of Parallel", 1}} {
+		t.Run(c.where, func(t *testing.T) {
+			ctx := context.Background()
+			gate := newIntentGate(NewMemStore())
+			gate.before = true // the transaction that records the wait
+			never := make(chan struct{})
+			defer close(never)
+			open := func(owner string, s Store, reach, beside func()) *Kairo {
+				k, err := Open(ctx, Options{Store: s, Mode: Suspend, Owner: owner})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wait := func(ctx *Context) (string, error) { reach(); return WaitFor[string](ctx, "go") }
+				Workflow(k, "sub", func(ctx *Context, _ any) (string, error) { return wait(ctx) })
+				Workflow(k, "w", func(ctx *Context, _ any) (out string, err error) {
+					if _, err := WaitFor[string](ctx, "first"); err != nil {
+						return "", err
+					}
+					switch c.where {
+					case "a child workflow":
+						return Child[string](ctx, "sub", nil)
+					case "a branch of Parallel":
+						err = Parallel(ctx,
+							func(ctx *Context) (err error) { out, err = wait(ctx); return err },
+							func(*Context) error { beside(); return nil })
+						return out, err
+					}
+					return wait(ctx)
+				})
+				if err := k.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return k
+			}
+			k := open("k", gate, func() { gate.armed.Store(true) }, func() { <-never })
+			if _, err := k.Submit(ctx, "w", nil, WithID("w")); err != nil {
+				t.Fatal(err)
+			}
+			go func() { _ = k.Signal(ctx, "w", "first", "x") }()
+			within(t, "the wait was not reached", gate.entered)
+			closed := inBackground(func() { k.Close() })
+			within(t, "Close did not stop the drive", k.bgCtx.Done())
+			close(gate.release)
+			within(t, "Close did not return", closed)
+
+			var drives atomic.Int32
+			next := open("next", gate.Store, func() { drives.Add(1) }, func() {})
+			defer next.Close()
+			if _, _, err := next.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if n := drives.Load(); n != c.drives {
+				t.Fatalf("the next process replayed the workflow %d times before its wait settled: want %d", n, c.drives)
+			}
+			if err := next.Signal(ctx, waiting(t, next), "go", "yes"); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := Await[string](ctx, next, "w"); err != nil || out != "yes" {
+				t.Fatalf("the workflow, its wait settled: %q, %v", out, err)
+			}
+		})
+	}
+}
+
+// waiting is the workflow that waits for the signal go: w, or its child.
+func waiting(t *testing.T, k *Kairo) string {
+	t.Helper()
+	calls, err := k.Children(context.Background(), "w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range calls {
+		if r.Plan == planWorkflow {
+			return r.RunID
+		}
+	}
+	return "w"
+}
