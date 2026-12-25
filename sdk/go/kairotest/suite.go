@@ -69,6 +69,8 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 		"CloseWaitsForRedrives":              testCloseWaitsForRedrives,
 		"CloseLeavesACutOffStepForReview":    testCloseLeavesACutOffStepForReview,
 		"CloseWithACallStoppedForReview":     testCloseWithACallStoppedForReview,
+		"CloseLeavesAFunctionBehind":         testCloseLeavesAFunctionBehind,
+		"CloseWaitsForACallUnderWay":         testCloseWaitsForACallUnderWay,
 		"UnreachedChildIsCancelled":          testUnreachedChildIsCancelled,
 		"UnreachedChildIsNotDriven":          testUnreachedChildIsNotDriven,
 		"Progress":                           testProgress,
@@ -3412,6 +3414,200 @@ func testCloseWithACallStoppedForReview(t *testing.T, open Opener) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// endless is a process of workflow w, which waits for a signal and then has
+// body do the rest: itself, in a child workflow, or in a branch of Parallel.
+func endless(t *testing.T, o kairo.Options, where string, second func(*kairo.TaskContext) (string, error), body func(*kairo.Context) (string, error)) *kairo.Kairo {
+	t.Helper()
+	k, err := kairo.Open(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kairo.Action(k, "second", kairo.Real, func(t *kairo.TaskContext, _ any) (string, error) { return second(t) })
+	kairo.Workflow(k, "sub", func(ctx *kairo.Context, _ any) (string, error) { return body(ctx) })
+	kairo.Workflow(k, "other", func(ctx *kairo.Context, _ any) (string, error) { return kairo.Call[string](ctx, "second", nil) })
+	kairo.Workflow(k, "w", func(ctx *kairo.Context, _ any) (out string, err error) {
+		if _, err := kairo.WaitFor[string](ctx, "go"); err != nil {
+			return "", err
+		}
+		switch where {
+		case "a child workflow":
+			return kairo.Child[string](ctx, "sub", nil)
+		case "a branch of Parallel":
+			err = kairo.Parallel(ctx, func(ctx *kairo.Context) (err error) { out, err = body(ctx); return err })
+			return out, err
+		}
+		return body(ctx)
+	})
+	if err := k.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// Close, in suspend mode, returns though a workflow function driven on in
+// the background never does. Nothing is written after it, whatever the
+// function goes on to do; no outcome of it is recorded; and the next process
+// takes the workflow up at once.
+func testCloseLeavesAFunctionBehind(t *testing.T, open Opener) {
+	for i, c := range []struct {
+		where string
+		end   func() (string, error)
+	}{
+		{"the workflow", func() (string, error) { return "left", nil }},
+		{"the workflow", func() (string, error) { return "", errors.New("left") }},
+		{"the workflow", func() (string, error) { panic("left") }},
+		{"a child workflow", func() (string, error) { return "left", nil }},
+		{"a branch of Parallel", func() (string, error) { return "left", nil }},
+	} {
+		id := fmt.Sprintf("left-%d", i)
+		t.Run(id+", in "+c.where, func(t *testing.T) {
+			ctx := context.Background()
+			j := newJournal(open())
+			runs := &counts{m: map[string]int{}}
+			second := func(*kairo.TaskContext) (string, error) { runs.add("second"); return "2", nil }
+			entered, goOn, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var letGo sync.Once
+			release := func() { letGo.Do(func() { close(goOn) }) }
+			defer release()
+			after := map[string]error{} // what each call answered, once Close had returned
+			a := endless(t, kairo.Options{Store: j, Mode: kairo.Suspend, Owner: id + "a"}, c.where, second, func(ctx *kairo.Context) (string, error) {
+				defer close(ended)
+				close(entered)
+				<-goOn // whatever its context says
+				_, after["Call"] = kairo.Call[string](ctx, "second", nil)
+				_, after["WaitFor"] = kairo.WaitFor[string](ctx, "more")
+				_, after["Child"] = kairo.Child[string](ctx, "other", nil)
+				after["Sleep"] = ctx.Sleep(time.Hour)
+				after["Parallel"] = kairo.Parallel(ctx, func(ctx *kairo.Context) error {
+					_, err := kairo.Call[string](ctx, "second", nil)
+					return err
+				})
+				return c.end()
+			})
+			if _, err := a.Submit(ctx, "w", nil, kairo.WithID(id)); err != nil {
+				t.Fatal(err)
+			}
+			go func() { _ = a.Signal(ctx, id, "go", "yes") }() // waits for what it drives on
+			reaches(t, "the function, in the background", entered)
+			reaches(t, "the end of Close, a function that never returns", closing(a, j))
+			release()
+			reaches(t, "the end of the function left behind", ended)
+			for call, err := range after {
+				if !errors.Is(err, kairo.ErrStopped) {
+					t.Errorf("%s, by a function left behind: %v; want ErrStopped", call, err)
+				}
+			}
+
+			b := endless(t, kairo.Options{Store: open(), Mode: kairo.Suspend, Owner: id + "b"}, c.where, second,
+				func(ctx *kairo.Context) (string, error) { return kairo.Call[string](ctx, "second", nil) })
+			defer b.Close()
+			if w, err := b.Get(ctx, id); err != nil || w.Status != "running" {
+				t.Fatalf("the workflow whose function was left behind: %+v, %v", w, err)
+			}
+			finishes(t, b, id, runs, func() {})
+			if late := j.writesAfter("closed"); len(late) > 0 {
+				t.Errorf("written after Close returned: %q", late)
+			}
+		})
+	}
+}
+
+// finishes has k go on with workflow id, taken over from a process that
+// closed: it completes, second run once and nothing stopped for review.
+func finishes(t *testing.T, k *kairo.Kairo, id string, runs *counts, again func()) {
+	t.Helper()
+	ctx := context.Background()
+	waitUntilOr(t, func() bool {
+		if _, _, err := k.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if blocked := blockedCalls(t, k, id); len(blocked) > 0 {
+			t.Fatalf("stopped for review: %v; second ran %d times", blocked, runs.get("second"))
+		}
+		again()
+		w, err := k.Get(ctx, id)
+		return err == nil && w.Finished()
+	}, func() string { return fmt.Sprintf("%s not finished; second ran %d times", id, runs.get("second")) })
+	if out, err := kairo.Await[string](ctx, k, id); err != nil || out != "2" || runs.get("second") != 1 {
+		t.Fatalf("%s: %q, %v; second ran %d times", id, out, err, runs.get("second"))
+	}
+}
+
+// heldRun is a journal that holds, once armed, the next transaction of a
+// run, under way, until let go.
+type heldRun struct {
+	*journal
+	armedRun atomic.Bool
+}
+
+func (h *heldRun) WithRun(ctx context.Context, id string, fn func(*kairo.RunRow) (*kairo.Changes, error)) error {
+	return h.journal.WithRun(ctx, id, func(row *kairo.RunRow) (*kairo.Changes, error) {
+		if h.armedRun.Load() {
+			h.once.Do(func() {
+				close(h.held)
+				select {
+				case <-ctx.Done():
+					close(h.cancelled)
+					<-h.letGo
+				case <-h.letGo:
+				}
+			})
+		}
+		return fn(row)
+	})
+}
+
+// Close waits for what a workflow function it leaves behind has under way in
+// the SDK: a call being recorded as Close begins is over when it returns.
+func testCloseWaitsForACallUnderWay(t *testing.T, open Opener) {
+	ctx := context.Background()
+	h := &heldRun{journal: newJournal(open())}
+	var letGo, letEnd sync.Once
+	release := func() { letGo.Do(func() { close(h.letGo) }) }
+	defer release()
+	goOn, ended := make(chan struct{}), make(chan struct{})
+	end := func() { letEnd.Do(func() { close(goOn) }) }
+	defer end()
+	var skew atomic.Int64
+	now := func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	runs := &counts{m: map[string]int{}}
+	second := func(*kairo.TaskContext) (string, error) { runs.add("second"); return "2", nil }
+	a := endless(t, kairo.Options{Store: h, Mode: kairo.Suspend, Owner: "a", Now: now}, "the workflow", second, func(ctx *kairo.Context) (string, error) {
+		defer close(ended)
+		h.armedRun.Store(true)
+		_, _ = kairo.Call[string](ctx, "second", nil)
+		<-goOn
+		return kairo.Call[string](ctx, "second", nil)
+	})
+	if _, err := a.Submit(ctx, "w", nil, kairo.WithID("under-way")); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = a.Signal(ctx, "under-way", "go", "yes") }() // waits for what it drives on
+	reaches(t, "the transaction of the call", h.held)
+	closed := closing(a, h.journal)
+	select {
+	case <-h.cancelled:
+	case <-closed:
+		t.Error("Close returned with a call of a workflow function under way")
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close neither stopped the workflow function nor returned")
+	}
+	release()
+	reaches(t, "the end of Close, a function that never returns", closed)
+	end()
+	reaches(t, "the end of the function left behind", ended)
+
+	// The next process, once the leases have expired.
+	skew.Store(int64(time.Hour))
+	b := endless(t, kairo.Options{Store: open(), Mode: kairo.Suspend, Owner: "b", Now: now}, "the workflow", second,
+		func(ctx *kairo.Context) (string, error) { return kairo.Call[string](ctx, "second", nil) })
+	defer b.Close()
+	finishes(t, b, "under-way", runs, func() { skew.Add(int64(time.Hour)) })
+	if late := h.writesAfter("closed"); len(late) > 0 {
+		t.Errorf("written after Close returned: %q", late)
 	}
 }
 
