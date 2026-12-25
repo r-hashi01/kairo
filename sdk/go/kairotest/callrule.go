@@ -110,6 +110,11 @@ func plant(t *testing.T, s kairo.Store, tree []kairo.TreeRun, id, start, parent,
 	if cs, ok := s.(*checkedStore); ok {
 		s = cs.Store
 	}
+	// As kairo.Open does before it writes: a SQLite store waits for another
+	// connection's lock only once initialized (its busy_timeout, issue #251).
+	if err := s.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	tmpl := tree[0].Run.ID
 	rootGen := "planted-" + id
 	for i, r := range tree {
