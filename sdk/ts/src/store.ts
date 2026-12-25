@@ -204,7 +204,7 @@ export interface Store {
 	 * transaction per tree; at most limit trees. Returns how many.
 	 */
 	removeFinished(cutoff: number, limit: number): Promise<number>;
-	/** Extends owner's leases to until. */
+	/** Extends owner's leases to until; one that ends later (taken since this was sent) keeps its end. */
 	renewLeases(owner: string, until: number): Promise<void>;
 	/**
 	 * Hands a step's lease to l.owner until l.until (ADR 0052: the step runs
@@ -604,7 +604,7 @@ export class SQLiteStore implements Store {
 			endLease: this.db.prepare(`DELETE FROM ${p}lease WHERE run = ? AND act = ? AND COALESCE(generation, '') = ?`),
 			clearLeases: this.db.prepare(`DELETE FROM ${p}lease WHERE run = ?`),
 			expired: this.db.prepare(`SELECT run, act, attempt, owner, until, COALESCE(generation, '') AS generation FROM ${p}lease WHERE until < ? ORDER BY until LIMIT ?`),
-			renew: this.db.prepare(`UPDATE ${p}lease SET until = ? WHERE owner = ?`),
+			renew: this.db.prepare(`UPDATE ${p}lease SET until = ? WHERE owner = ? AND until < ?`),
 			expire: this.db.prepare(`UPDATE ${p}lease SET until = ? WHERE owner = ?`),
 			leaseOwners: this.db.prepare(`SELECT DISTINCT owner FROM ${p}lease WHERE until >= ? AND owner <> ''`),
 			nextTimer: this.db.prepare(`SELECT MIN(at) AS t FROM ${p}timer`),
@@ -799,7 +799,7 @@ export class SQLiteStore implements Store {
 	}
 
 	async renewLeases(owner: string, until: number): Promise<void> {
-		this.q.renew.run(until, owner);
+		this.q.renew.run(until, owner, until);
 	}
 
 	async nextWake(): Promise<number | null> {
@@ -1212,7 +1212,7 @@ export class PostgresStore implements Store {
 	}
 
 	async renewLeases(owner: string, until: number): Promise<void> {
-		await this.pool.query(`UPDATE ${this.p}lease SET until = $1 WHERE owner = $2`, [until, owner]);
+		await this.pool.query(`UPDATE ${this.p}lease SET until = $1 WHERE owner = $2 AND until < $1`, [until, owner]);
 	}
 
 	async expireLeases(owner: string, now: number): Promise<void> {
