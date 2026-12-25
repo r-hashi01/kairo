@@ -52,6 +52,93 @@ type Context struct {
 	// stopped, so its first call is read even if a branch beside it stopped
 	// the evaluation first (see replayDrive.call).
 	replayPass atomic.Bool
+	// calls are those the function has under way, if Close may leave it
+	// behind (callOrLeave); nil otherwise.
+	calls *callsUnderWay
+}
+
+// callsUnderWay counts the calls a workflow function has under way in the
+// SDK, all its branches together, and its start, so that Close can wait for
+// those and not for the function.
+type callsUnderWay struct {
+	mu      sync.Mutex
+	started bool
+	n       int
+	none    sync.Cond // n is 0
+	// leaving: the function is left behind once none is under way, or one
+	// fails. left: it was, and makes no more.
+	leaving, left bool
+	// suspended: the last call answered ErrSuspended, outside Parallel (a
+	// branch beside it may have more to do): the function has gone as far as
+	// it can, and what it waits for drives it on.
+	suspended bool
+}
+
+func newCallsUnderWay() *callsUnderWay {
+	u := &callsUnderWay{n: 1}
+	u.none.L = &u.mu
+	return u
+}
+
+// start is the end of the function's start: what follows is the user's.
+func (u *callsUnderWay) start() {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if !u.started {
+		u.started = true
+		u.done()
+	}
+}
+
+// done is one less under way; u.mu is held.
+func (u *callsUnderWay) done() {
+	if u.n--; u.n == 0 {
+		u.none.Signal()
+	}
+}
+
+// begin counts a call, until end: false, and nothing counted, once the
+// function is left behind.
+func (u *callsUnderWay) begin() bool {
+	if u == nil {
+		return true
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.left {
+		return false
+	}
+	u.n++
+	u.suspended = false
+	return true
+}
+
+// end is the end of a call made in lane, answered err.
+func (u *callsUnderWay) end(lane string, err error) {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.suspended = lane == "" && errors.Is(err, ErrSuspended)
+	u.left = u.left || u.leaving && err != nil
+	u.done()
+}
+
+// leave returns once no call is under way, with no more to come: whether
+// the function is suspended.
+func (u *callsUnderWay) leave() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.leaving = true
+	for u.n > 0 {
+		u.none.Wait()
+	}
+	u.left = true
+	return u.suspended
 }
 
 // keepsToRecord notes that the drive makes call id, and, for a call with
@@ -192,7 +279,12 @@ func callKind(action, destination string) string {
 }
 
 // Call runs action with in, once, however often the workflow runs again.
-func Call[O any](ctx *Context, action string, in any, opts ...CallOption) (O, error) {
+func Call[O any](ctx *Context, action string, in any, opts ...CallOption) (_ O, err error) {
+	if !ctx.calls.begin() {
+		var zero O
+		return zero, fmt.Errorf("call of %s: %w", action, ErrStopped)
+	}
+	defer func() { ctx.calls.end(ctx.lane, err) }()
 	var o callOpts
 	for _, option := range opts {
 		option(&o)
@@ -227,8 +319,12 @@ type waitOpts struct{ timeout time.Duration }
 func WaitTimeout(d time.Duration) WaitOption { return func(o *waitOpts) { o.timeout = d } }
 
 // WaitFor waits for signal name (Kairo.Signal) and returns its payload.
-func WaitFor[P any](ctx *Context, name string, opts ...WaitOption) (P, error) {
+func WaitFor[P any](ctx *Context, name string, opts ...WaitOption) (_ P, err error) {
 	var zero P
+	if !ctx.calls.begin() {
+		return zero, fmt.Errorf("wait for %s: %w", name, ErrStopped)
+	}
+	defer func() { ctx.calls.end(ctx.lane, err) }()
 	var o waitOpts
 	for _, f := range opts {
 		f(&o)
@@ -273,8 +369,12 @@ func (c *Context) Random() (float64, error) { return Call[float64](c, builtinRan
 
 // Child runs workflow name as a child of this one: cancelled with it, kept
 // and removed with it (ADR 0054).
-func Child[O any](ctx *Context, name string, in any) (O, error) {
+func Child[O any](ctx *Context, name string, in any) (_ O, err error) {
 	var zero O
+	if !ctx.calls.begin() {
+		return zero, fmt.Errorf("workflow %s: %w", name, ErrStopped)
+	}
+	defer func() { ctx.calls.end(ctx.lane, err) }()
 	raw, err := json.Marshal(in)
 	if err != nil {
 		return zero, err
@@ -335,7 +435,7 @@ func Parallel(ctx *Context, fns ...func(ctx *Context) error) error {
 		if ctx.lane != "" {
 			lane = ctx.lane + "." + lane
 		}
-		branch := &Context{Context: ctx.Context, k: ctx.k, id: ctx.id, gen: ctx.gen, kairodGen: ctx.kairodGen, replay: ctx.replay, lane: lane, seen: map[string]int{}, cancelled: ctx.cancelled, root: root, div: ctx.div}
+		branch := &Context{Context: ctx.Context, k: ctx.k, id: ctx.id, gen: ctx.gen, kairodGen: ctx.kairodGen, replay: ctx.replay, lane: lane, seen: map[string]int{}, cancelled: ctx.cancelled, root: root, div: ctx.div, calls: ctx.calls}
 		if replayPass {
 			branch.replayPass.Store(true)
 		}
