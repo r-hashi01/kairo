@@ -17,9 +17,9 @@ description: engine/shard.go の実の命令の保留や WAL の ack を変更�
 
 ## 対象と限界
 
-同期確認コミット e2c4def3aa6fbe12eee1ca3598d21d72f3f79d9a。ADR 0004・0085 と engine/shard.go の admitted（record 後に hold する前提）、hold、holdAt、ack、release の入口を確認する。次の差分があれば未コミット分も含め再照合する。
+同期確認コミット 20ded516a6818de6672cbb3ec0f76adf7a9f85b4。ADR 0004・0085 と engine/shard.go の admitted（record 後に hold する前提）、hold、holdAt、ack、release の入口を確認する。次の差分があれば未コミット分も含め再照合する。
 
-    git diff e2c4def3aa6fbe12eee1ca3598d21d72f3f79d9a -- engine/shard.go
+    git diff 20ded516a6818de6672cbb3ec0f76adf7a9f85b4 -- engine/shard.go
 
 単一シャードの TierFile ログを空から開始する。正数は別々の実行の意図の LSN、0 は保留を伴わない別の記録、負数は絶対値までの成功 ack。最大 5 記録と、書き込み済み範囲で単調増加する全 ack（まとめて確定する場合を含む）を全順序で列挙する。シャードが各メッセージを処理し終えた時点ごとに、入力列から求めた確定済みの実行と LSN の列を、実際の解放列と比較する。
 
