@@ -40,7 +40,7 @@ doctor() {
 
 work=
 ev=
-verdict=0
+verdict=0 ended=0
 
 bg() { # bg <log> <args...>: start app.ts in the background, record its pid
 	local log=$1; shift
@@ -128,6 +128,8 @@ finish() {
 		rm -rf "$work"
 	fi
 	if [ -n "$ev" ]; then
+		# Cut short (killed, timed out): what it did not check did not pass.
+		[ "$ended" = 1 ] || { echo "FAIL  the journey ran to its end" | tee -a "$ev/journey.log"; verdict=1; }
 		[ "$verdict" = 0 ] && echo "RESULT: PASS" | tee -a "$ev/journey.log" || echo "RESULT: FAIL" | tee -a "$ev/journey.log"
 		echo "evidence: $ev"
 	fi
@@ -154,6 +156,7 @@ journey() {
 		exit 1
 	}
 	"j_${name//-/_}"
+	ended=1
 	exit "$verdict"
 }
 
@@ -218,19 +221,25 @@ j_unknown_outcome() {
 	wait_for 30 "refund-payment to start (markers/o-unk.started)" [ -f "$work/markers/o-unk.started" ] || { verdict=1; return; }
 	crash "$p1"
 	past_lease
-	step "process 2: run o-unk again"
-	fg "$ev/run-2.log" run "$work" o-unk 50 0
+	step "process 2: run o-unk again; it waits for the review"
+	local p2
+	p2=$(bg "$ev/run-2.log" run "$work" o-unk 50 0)
+	wait_for 30 "refund-payment to stop for review (run.settled status=blocked)" \
+		grep -q '"plan":"kairo.call/refund-payment".*"status":"blocked"' "$ev/run-2.log" || { verdict=1; return; }
 	check "process 2 did not run refund-payment again (markers: $(markers))" [ "$(count_done o-unk)" = 0 ]
-	check "refund-payment stopped for review: run.settled status=blocked observed" \
-		grep -q '"plan":"kairo.call/refund-payment".*"status":"blocked"' "$ev/run-2.log"
 	inspect o-unk after-blocked
+	check "stored: workflow running, refund-payment blocked" \
+		[ "$(root_status "$ev/inspect-after-blocked.json" | cut -d' ' -f1) $(call_status "$ev/inspect-after-blocked.json" refund-payment | cut -d' ' -f1)" = "running blocked" ]
+	check "process 2 has not returned" not has_event "$ev/run-2.log" result
 	local call
 	call=$(call_status "$ev/inspect-after-blocked.json" refund-payment | cut -d' ' -f2)
-	step "operator: resolve $call as taken effect (README: k.resolve settles a call stopped for review)"
+	step "operator, process 3: resolve $call as taken effect (README: k.resolve settles a call stopped for review)"
 	fg "$ev/resolve.log" resolve "$work" "$call"
 	check "resolve accepted" has_event "$ev/resolve.log" resolved
+	wait_for 30 "process 2 to return" gone "$p2" || { verdict=1; return; }
+	check "process 2 returns the resolved output" [ "$(result_of "$ev/run-2.log")" = '{"approved": false, "refunded": "resolved-by-operator"}' ]
 	inspect o-unk final
-	check "after resolve, the workflow completed with the resolved output (stored: $(root_status "$ev/inspect-final.json"))" \
+	check "stored: the workflow completed with the resolved output (stored: $(root_status "$ev/inspect-final.json"))" \
 		grep -q '"ok": true' <(root_status "$ev/inspect-final.json" | cut -d' ' -f2-)
 	check "refund-payment still never ran a second time (markers: $(markers))" [ "$(count_done o-unk)" = 0 ]
 }
