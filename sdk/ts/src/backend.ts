@@ -7,7 +7,7 @@ import { Embedded, type ActionHandler, type EmbeddedOptions, type RunStart } fro
 import type { Result } from './protocol.ts';
 import { Worker, type Address } from './worker.ts';
 import { ChildrenUnsettledError, ParentUnavailableError } from './store.ts';
-import { RequestMismatchError, RequestUnverifiableError } from './identity.ts';
+import { RequestMismatchError, RequestUnverifiableError, ResumeExpiredError } from './identity.ts';
 import { MetricEmitter, MetricName, type MetricSink } from './metrics.ts';
 
 export interface Backend {
@@ -19,8 +19,6 @@ export interface Backend {
 	/** workflow and meta identify root code workflows; drive and then are embedded-only; parentGen is the runtime's generation of the parent run (ADR 0097, 0103). */
 	/** generation: of the run made or found: the embedded runtime's (ADR 0097; "" for one made before generations), or kairod's (ADR 0103). */
 	run(plan: string, input: unknown, opts: RunStart): Promise<{ run_id: string; existing: boolean; generation?: string }>;
-	/** Keeps a workflow's calls while it runs, however long (the embedded runtime, ADR 0054). */
-	readonly keepsCalls?: boolean;
 	/** Throws KairoError 404 for a run that does not exist. With input: the run's input too (ADR 0060). */
 	get(runId: string, opts?: { input?: boolean }): Promise<RunInfo>;
 	wait(runId: string, signal?: AbortSignal): Promise<RunInfo>;
@@ -210,6 +208,9 @@ export class HttpBackend implements Backend {
 						throw new RequestMismatchError(e.runId ?? opts.runId, e.differs ?? []);
 					if (e instanceof KairoError && e.status === 422 && e.code === 'request_unverifiable')
 						throw new RequestUnverifiableError(e.runId ?? opts.runId, e.reason ?? '');
+					// A call of a workflow past kairod's retention: not made (ADR
+					// 0105). The run named is the workflow's.
+					if (resumeExpired(e)) throw new ResumeExpiredError(e.runId ?? opts.parent ?? '');
 					if (!(e instanceof KairoTransportError) && !(e instanceof KairoError && (e.status === 504 || e.status === 429))) throw e;
 					let cause = 'transport';
 					if (e instanceof KairoError) cause = e.status === 429 ? 'overloaded' : 'unconfirmed';
@@ -286,7 +287,10 @@ export class HttpBackend implements Backend {
 	async claimWorkflow(workflows: Record<string, string[]>, runId?: string, timeoutMs = 0): Promise<DriveClaim | undefined> {
 		if (this.draining) return undefined;
 		await this.connect();
-		const out = await this.client.claimWorkflow({ owner: this.owner, leaseMs: this.leaseMs, workflows, runId, timeoutMs });
+		const out = await this.client.claimWorkflow({ owner: this.owner, leaseMs: this.leaseMs, workflows, runId, timeoutMs }).catch((e) => {
+			if (resumeExpired(e)) throw new ResumeExpiredError(e.runId ?? runId ?? ''); // not driven (ADR 0105)
+			throw e;
+		});
 		this.noteNext(out.next_at);
 		if (out.claim && this.draining) {
 			await this.releaseWorkflow(out.claim, true);
@@ -398,6 +402,11 @@ export class HttpBackend implements Backend {
 	}
 }
 
+/** kairod refused to resume a workflow past its retention, or to make a call for it (ADR 0105). */
+function resumeExpired(e: unknown): e is KairoError {
+	return e instanceof KairoError && e.status === 422 && e.code === 'resume_expired';
+}
+
 function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
 	if (signal.aborted) return Promise.reject(signal.reason ?? new Error('aborted'));
 	return new Promise((resolve, reject) => {
@@ -441,8 +450,6 @@ export class EmbeddedBackend implements Backend {
 	async registerPlan(definition: { name: string; [k: string]: unknown }): Promise<void> {
 		this.runtime.registerPlan(definition);
 	}
-
-	readonly keepsCalls = true;
 
 	run(plan: string, input: unknown, opts: RunStart) {
 		return this.runtime.run(plan, input, opts);

@@ -6,7 +6,7 @@
 
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 
-import { HttpBackend, type Backend } from './backend.ts';
+import { HttpBackend, type Backend, type DriveClaim } from './backend.ts';
 import { BodyTooLargeError, SignatureError, checkURL, normalizeMaxBody, post, readBody, sign, verify } from './http.ts';
 import { KairoError, finished, type EffectName, type NodeSpec, type RunInfo } from './client.ts';
 import { EffectWeakenedError, Embedded, generationsOf, info as rowInfo, newToken, ParentGenNeededError, type RunStart } from './embedded.ts';
@@ -24,6 +24,7 @@ import {
 	verifyRequest,
 	type RequestMismatchError,
 	type RequestUnverifiableError,
+	ResumeExpiredError,
 	type CallIdRule,
 	type RunRequest,
 } from './identity.ts';
@@ -145,7 +146,11 @@ export interface KairoOptions {
 	worker?: Address;
 	token?: string;
 	tenant?: string;
-	/** kairod's -idempotency-ttl: a workflow older than this is not resumed. */
+	/**
+	 * @deprecated No effect: kairod itself refuses, by its own
+	 * -idempotency-ttl and clock, to resume a workflow past its retention
+	 * (ResumeExpiredError, ADR 0105).
+	 */
 	idempotencyTTL?: number;
 	/**
 	 * Steps at once in this process: on kairod's worker, or in the embedded
@@ -264,11 +269,17 @@ function lostCall(runId: string, workflowId: string, why: string, cause?: unknow
  * What stops a drive, as one that left its record does (ADR 0084), and
  * fails nothing: a call or child reached that was made for another request
  * (ADR 0099), a child of a call-id rule unknown here (ADR 0101), a call's
- * result lost (ADR 0099). The drive is pinned to it (Divergence.fix). e
- * itself, not its causes.
+ * result lost (ADR 0099), the workflow past kairod's retention (ADR 0105).
+ * The drive is pinned to it (Divergence.fix). e itself, not its causes.
  */
-function stopsDrive(e: unknown): e is RequestMismatchError | RequestUnverifiableError | CallIdRuleError | ResultLostError {
-	return refused(e) || e instanceof CallIdRuleError || (e instanceof ResultLostError && e.lost === 'call');
+function stopsDrive(e: unknown): e is RequestMismatchError | RequestUnverifiableError | CallIdRuleError | ResultLostError | ResumeExpiredError {
+	return refused(e) || e instanceof CallIdRuleError || e instanceof ResumeExpiredError || (e instanceof ResultLostError && e.lost === 'call');
+}
+
+/** The ResumeExpiredError e is, or one of its causes is (undefined: none). */
+function resumeExpiredOf(e: unknown): ResumeExpiredError | undefined {
+	for (let i = 0; i < 64 && e instanceof Error; i++, e = e.cause) if (e instanceof ResumeExpiredError) return e;
+	return undefined;
 }
 
 /** What of e, or of its causes, stopsDrive (undefined: none). */
@@ -1814,7 +1825,17 @@ export class Kairo {
 			this.ofKairodGen(id, info, gen);
 			if (finished(info)) return done(id, info);
 		}
-		let claim = remote ? await remote.claimWorkflow(this.supportedWorkflows(), id, this.suspend ? 0 : 60_000) : undefined;
+		let claim: DriveClaim | undefined;
+		try {
+			claim = remote ? await remote.claimWorkflow(this.supportedWorkflows(), id, this.suspend ? 0 : 60_000) : undefined;
+		} catch (e) {
+			// Past kairod's retention: not driven, nothing failed (ADR 0105).
+			// Reported as a stuck drive is; the caller can tell why (the cause).
+			if (!(e instanceof ResumeExpiredError)) throw e;
+			this.reportStuck(id, e);
+			if (this.suspend) throw new Suspended(`workflow ${id}: suspended: ${e.message}`, { cause: e });
+			throw new StoppedError(`workflow ${id}: stopped: ${e.message}`, { cause: e });
+		}
 		if (remote && !claim) throw new DrivenElsewhere(`workflow ${id} is driven by another process`);
 		if (remote && claim && gen && (claim.run.generation ?? '') !== gen) {
 			// Not the run kairod made or checked the request with: handed back.
@@ -2263,15 +2284,9 @@ export class Kairo {
 			if (byParent) throw e;
 			throw new WorkflowRetryError(e.message, { cause: e });
 		}
-		if (started.existing && !this.backend.keepsCalls) {
-			// Resuming: the calls' records must still be there (ADR 0049).
-			// (The embedded runtime keeps them while the workflow runs, ADR 0054.)
-			const at = Number((info.vars as { started_at?: number } | undefined)?.started_at ?? 0);
-			const ttl = this.opts.idempotencyTTL ?? 24 * 3600 * 1000;
-			if (at > 0 && this.clock() - at > ttl) {
-				throw lostWorkflow(id, `it started more than ${ttl}ms ago: its calls' records may be gone`);
-			}
-		}
+		// (Whether its calls' records may be gone is kairod's to judge, by its
+		// own retention and clock, as it gives the drive and makes each call:
+		// ADR 0105. The embedded runtime keeps them while it runs, ADR 0054.)
 		// Closing: close has stopped the drives already, and would not stop
 		// this one (issue #116). The workflow goes on where it is driven next.
 		if (this.closing) throw new StoppedError(`workflow ${id}: not driven here any more`);
@@ -2560,8 +2575,9 @@ export class Kairo {
 			} catch (e) {
 				// A call this replay reached was made for another request: neither
 				// it goes on nor its result is used, and the drive stops with it,
-				// as one that left its record (ADR 0084, 0099).
-				if (refused(e) && ctx.div) throw ctx.div.fix(e);
+				// as one that left its record (ADR 0084, 0099). Or the workflow is
+				// past kairod's retention: the call is not made (ADR 0105).
+				if ((refused(e) || e instanceof ResumeExpiredError) && ctx.div) throw ctx.div.fix(e);
 				throw e;
 			}
 			// One made before is resumed only if made under this run; and only
@@ -2655,6 +2671,11 @@ export class Kairo {
 		try {
 			return await this.childWorkflowReached(name, text, id, ctx);
 		} catch (e) {
+			// The child not made, or not driven, past kairod's retention (ADR
+			// 0105): this workflow, older than it, stops too, even if it
+			// catches it. Its own drive tells it as what it stopped for.
+			const expired = resumeExpiredOf(e);
+			if (expired && ctx.div) throw ctx.div.fix(expired);
 			// The child's result lost is a call's result lost (ADR 0099).
 			const err =
 				e instanceof ResultLostError && e.lost === 'workflow' && e.runId === id
