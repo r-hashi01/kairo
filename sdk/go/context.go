@@ -52,6 +52,46 @@ type Context struct {
 	// stopped, so its first call is read even if a branch beside it stopped
 	// the evaluation first (see replayDrive.call).
 	replayPass atomic.Bool
+	// calls are those the function has under way, if Close may leave it
+	// behind (callOrLeave); nil otherwise.
+	calls *callsUnderWay
+}
+
+// callsUnderWay counts the calls a workflow function has under way in the
+// SDK, all its branches together, so that Close can wait for those and not
+// for the function. Once it is left behind, it makes no more.
+type callsUnderWay struct {
+	mu   sync.Mutex
+	left bool
+	n    sync.WaitGroup
+}
+
+// begin counts a call, until end: false, and nothing counted, once the
+// function is left behind.
+func (u *callsUnderWay) begin() bool {
+	if u == nil {
+		return true
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if !u.left {
+		u.n.Add(1)
+	}
+	return !u.left
+}
+
+func (u *callsUnderWay) end() {
+	if u != nil {
+		u.n.Done()
+	}
+}
+
+// leave refuses the calls to come, and returns once those under way ended.
+func (u *callsUnderWay) leave() {
+	u.mu.Lock()
+	u.left = true
+	u.mu.Unlock()
+	u.n.Wait()
 }
 
 // keepsToRecord notes that the drive makes call id, and, for a call with
@@ -284,6 +324,10 @@ func Child[O any](ctx *Context, name string, in any) (O, error) {
 		return zero, err
 	}
 	id := ctx.next("kairo.workflow/"+name, canon)
+	if !ctx.calls.begin() {
+		return zero, fmt.Errorf("workflow %s: %w", id, ErrStopped)
+	}
+	defer ctx.calls.end()
 	var out json.RawMessage
 	if ctx.replay != nil {
 		var q *request
@@ -335,7 +379,7 @@ func Parallel(ctx *Context, fns ...func(ctx *Context) error) error {
 		if ctx.lane != "" {
 			lane = ctx.lane + "." + lane
 		}
-		branch := &Context{Context: ctx.Context, k: ctx.k, id: ctx.id, gen: ctx.gen, kairodGen: ctx.kairodGen, replay: ctx.replay, lane: lane, seen: map[string]int{}, cancelled: ctx.cancelled, root: root, div: ctx.div}
+		branch := &Context{Context: ctx.Context, k: ctx.k, id: ctx.id, gen: ctx.gen, kairodGen: ctx.kairodGen, replay: ctx.replay, lane: lane, seen: map[string]int{}, cancelled: ctx.cancelled, root: root, div: ctx.div, calls: ctx.calls}
 		if replayPass {
 			branch.replayPass.Store(true)
 		}
