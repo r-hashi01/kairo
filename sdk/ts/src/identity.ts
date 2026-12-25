@@ -53,6 +53,28 @@ export function refused(e: unknown): e is RequestMismatchError | RequestUnverifi
 	return e instanceof RequestMismatchError || e instanceof RequestUnverifiableError;
 }
 
+/**
+ * On kairod: workflow workflowId started more than kairod's retention
+ * (-idempotency-ttl) ago, by kairod's own clock, and is not resumed: neither
+ * driven, nor any new call made for it, as a call whose record is gone would
+ * be made, and act, again (ADR 0105). It is not failed: it stays running,
+ * until it is cancelled. Which call's record is gone, if any, is not known.
+ * Not a ResultLostError: no result was lost for certain.
+ */
+export class ResumeExpiredError extends Error {
+	override name = 'ResumeExpiredError';
+	/** The same kind in every SDK. */
+	readonly kind = 'resume_expired' as const;
+	readonly workflowId: string;
+	constructor(workflowId: string) {
+		super(
+			`kairo: workflow ${workflowId} started more than kairod's retention (IdempotencyTTL) ago: it is not resumed, ` +
+				'nor any new call made for it, so that no call whose record is gone runs again; it is not failed: cancel it to end it (ADR 0105)',
+		);
+		this.workflowId = workflowId;
+	}
+}
+
 /** The refusal e is, or one of its causes is (undefined: none). */
 export function refusalOf(e: unknown): RequestMismatchError | RequestUnverifiableError | undefined {
 	for (let i = 0; i < 64 && e instanceof Error; i++, e = e.cause) if (refused(e)) return e;

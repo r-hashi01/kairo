@@ -77,7 +77,8 @@ export class KairoError extends Error {
 	/**
 	 * A submission kairod checked against the run of its id and refused
 	 * (ADR 0103): "request_mismatch" or "request_unverifiable", the run,
-	 * and what differs or why.
+	 * and what differs or why. Or "resume_expired": a workflow past kairod's
+	 * retention, the run, not driven, or a call of it not made (ADR 0105).
 	 */
 	readonly code?: string;
 	readonly runId?: string;

@@ -128,6 +128,8 @@ A workflow's call ids are made with one rule from its start to its end (ADR 0101
 - **`lost: 'workflow'`:** the result of the workflow asked for (`run`, `result`). The run the request made or joined finished and was removed, or kairod no longer keeps its result. No other run's result is given for it.
 - **`lost: 'call'`:** the result of call `runId` (an action call, a child workflow, a wait) that workflow `workflowId` made. The workflow is not failed for it, and the call is not made again, even if the workflow catches the error: the drive stops as a replay that left its record does, is reported as `run.stuck` (with both ids and why), and is replayed again a lease period later. Nothing makes the call again automatically.
 
+`ResumeExpiredError` (kairod only, ADR 0105): workflow `workflowId` started more than kairod's retention (`-idempotency-ttl`, 24 hours by default) ago. The records of its finished calls may be gone, so kairod refuses to resume it or to make a new call for it: nothing acts twice. kairod judges this by its own setting and clock; the SDK's `idempotencyTTL` option is deprecated and has no effect. The workflow is not failed: it stays `running`, reported as `run.stuck`, until you cancel it. `run` throws `Suspended` (suspend mode) or `StoppedError` (wait mode) whose `cause` is the error. It is not a `ResultLostError`. Give kairod a retention longer than your longest workflow, and finish the running workflows before you change it.
+
 To recover from a lost call's result, find out from the system the call acted on whether it took effect. Then cancel the workflow (`k.cancel(workflowId)`) and, if the work is still to be done, start it again under a new id.
 
 ### The run viewer
