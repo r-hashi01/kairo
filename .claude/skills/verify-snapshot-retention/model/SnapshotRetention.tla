@@ -24,17 +24,18 @@ EXTENDS Naturals, Sequences
 CONSTANT MaxLSN \* bound on the log's length (a TLC state constraint)
 
 VARIABLES
-    log,       \* the shard's log, LSN i = log[i]: [k |-> "s"|"e"|"d"|"o"|"c", snap |-> Nat]
+    log,       \* the shard's log, LSN i = log[i]: [k |-> "s"|"e"|"d"|"o"|"c"|"x", snap |-> Nat]
                \* s = the run's start record, e = its event, d = the event that
-               \* finished it, o = another run's record, c = its checkpoint record
+               \* finished it, o = another run's record, c = its checkpoint record,
+               \* x = its cleanup record (ADR 0090)
     synced,    \* WAL: records 1..synced are on disk (fsync done)
     durable,   \* shardLog.durable: what the shard has been told by ack()
     retired,   \* shardLog.retired: records below it may be gone (Retire)
-    held,      \* shardLog.held: <<[lsn, kind |-> "cp"|"done"|"evict", snap]>>
+    held,      \* shardLog.held: <<[lsn, kind |-> "cp"|"done"|"evict"|"clean", snap]>>
     r,         \* the *run (fields as in engine/shard.go)
     io,        \* snapshot put in flight: [data, lsn, done] or NoIO
-    file,      \* snaps "snap/<id>": the LSN its state covers, 0 = absent
-    del        \* finishJob's delete: "none" | "running" | "deleted"
+    file,      \* snaps snapKey(id, gen): the LSN its state covers, 0 = absent
+    del        \* cleanupRun's delete: "none" | "deleted" (running: r.cleaned)
 
 NoIO == [data |-> 0, lsn |-> 0, done |-> FALSE]
 
@@ -59,6 +60,8 @@ Init ==
             pinned |-> FALSE,   \* in s.pins
             marker |-> FALSE,   \* finish() waits for the done marker (addMarker)
             finishJob |-> FALSE,
+            cleanup |-> FALSE,  \* mCleanup is in the inbox
+            cleaned |-> FALSE,  \* the cleanup record is durable: hCleanup released
             writing |-> FALSE,
             compactCP |-> FALSE,
             lastLSN |-> 1, startLSN |-> 1,
@@ -86,8 +89,9 @@ Rel(h, rr) ==
                                !.pendFirst = IF same THEN 0 ELSE @]
       [] h.kind = "done" ->
             \* finish(): out of s.runs; s.pins keeps its records; the
-            \* delete starts once the done marker is durable.
+            \* cleanup starts once the done marker is durable.
             [rr EXCEPT !.finished = TRUE, !.pinned = TRUE, !.marker = TRUE]
+      [] h.kind = "clean" -> [rr EXCEPT !.cleaned = TRUE] \* the delete may start
       [] h.kind = "evict" -> rr \* maybeEvict again: the Evict action
 
 RECURSIVE ReleaseAll(_, _)
@@ -216,11 +220,10 @@ SnapStored ==
     /\ io /= NoIO /\ io.done
     /\ LET r1 == [r EXCEPT !.writing = FALSE]
        IN IF r1.done
-          THEN \* Deleting only now orders the delete after the write.
-               /\ r' = [r1 EXCEPT !.finishJob = FALSE]
-               /\ del' = IF r1.finishJob THEN "running" ELSE del
+          THEN \* Cleaning up only now orders the delete after the write.
+               /\ r' = [r1 EXCEPT !.finishJob = FALSE, !.cleanup = r1.finishJob]
                /\ io' = NoIO
-               /\ UNCHANGED <<log, held>>
+               /\ UNCHANGED <<log, held, del>>
           ELSE LET n == Len(log) + 1
                    r2 == [r1 EXCEPT !.compactCP = FALSE]
                    x == HoldAt([lsn |-> n, kind |-> "cp", snap |-> io.lsn], r2)
@@ -241,16 +244,28 @@ SnapStored ==
 MarkerDurable ==
     /\ Quiet
     /\ r.marker
-    /\ r' = [r EXCEPT !.marker = FALSE, !.finishJob = r.writing]
-    /\ del' = IF r.writing THEN del ELSE "running"
-    /\ UNCHANGED <<log, synced, durable, retired, held, io, file>>
+    /\ r' = [r EXCEPT !.marker = FALSE, !.finishJob = r.writing, !.cleanup = ~r.writing]
+    /\ UNCHANGED <<log, synced, durable, retired, held, io, file, del>>
 
-(* finishJob: snaps.Delete("snap/<id>") completes.                       *)
+(* mCleanup -> cleanupRun(): log the cleanup record; the delete waits    *)
+(* until it is durable (ADR 0090).                                       *)
+Cleanup ==
+    /\ Quiet
+    /\ r.cleanup
+    /\ LET n == Len(log) + 1
+           x == HoldAt([lsn |-> n, kind |-> "clean", snap |-> 0],
+                       [r EXCEPT !.cleanup = FALSE, !.lastLSN = n])
+       IN /\ log' = Append(log, [k |-> "x", snap |-> 0])
+          /\ held' = x[1] /\ r' = x[2]
+    /\ UNCHANGED <<synced, durable, retired, io, file, del>>
+
+(* release(hCleanup) -> doIO(del): deleteSnap completes.                 *)
 DeleteDone ==
-    /\ del = "running"
+    /\ r.cleaned
     /\ file' = 0
     /\ del' = "deleted"
-    /\ UNCHANGED <<log, synced, durable, retired, held, r, io>>
+    /\ r' = [r EXCEPT !.cleaned = FALSE]
+    /\ UNCHANGED <<log, synced, durable, retired, held, io>>
 
 (* mSnapDeleted: out of s.pins. *)
 SnapDeleted ==
@@ -262,7 +277,7 @@ SnapDeleted ==
 
 Next == \/ Event \/ Other \/ Sync \/ Ack \/ CheckpointLive \/ Relog \/ Compact
         \/ Evict \/ Load \/ PutDone \/ SnapStored \/ MarkerDurable
-        \/ DeleteDone \/ SnapDeleted
+        \/ Cleanup \/ DeleteDone \/ SnapDeleted
 
 Spec == Init /\ [][Next]_vars
 
@@ -280,16 +295,22 @@ HasStart(k, c) == \E i \in 1..k : Kept(i, k, c) /\ log[i].k = "s"
 CpLSN(k, c) == LET cs == {log[i].snap : i \in {j \in 1..k : Kept(j, k, c) /\ log[j].k = "c"}}
             IN IF cs = {} THEN 0 ELSE CHOOSE m \in cs : \A x \in cs : x <= m
 DoneBy(k) == \E i \in 1..k : log[i].k = "d"
+(* cleanedUp(): a cleanup record after the latest checkpoint record.    *)
+CleanedUp(k, c) == \E i \in 1..k : /\ Kept(i, k, c) /\ log[i].k = "x"
+                                  /\ \A j \in (i + 1)..k : log[j].k /= "c"
 
 (* recover(): the run comes back with every event up to k (from the     *)
 (* snapshot and the records after it), or, if it had finished by k,      *)
-(* reads as finished. It is never refused as tampered.                   *)
+(* reads as finished. Start is never stopped: neither as tampered (the   *)
+(* snapshot older than the checkpoint) nor as a lost state (stateErr: no *)
+(* start record, no snapshot, and no cleanup record saying why).         *)
 RecoversAt(k, c) ==
     LET snap == file /= 0
-    IN /\ k >= 1 /\ ~Found(k, c) => DoneBy(k)
-       /\ Found(k, c) /\ snap => file >= CpLSN(k, c)
-       /\ Found(k, c) /\ ~snap /\ ~HasStart(k, c) => DoneBy(k)
-       /\ Found(k, c) /\ snap =>
+        found == Found(k, c) /\ ~CleanedUp(k, c)
+    IN /\ k >= 1 /\ ~found => DoneBy(k)
+       /\ found /\ snap => file >= CpLSN(k, c)
+       /\ found /\ ~snap => HasStart(k, c)
+       /\ found /\ snap =>
             \A i \in (file + 1)..k : Own(i) => Kept(i, k, c)
 
 Recoverable == \A k \in synced..Len(log), c \in 1..retired : RecoversAt(k, c)

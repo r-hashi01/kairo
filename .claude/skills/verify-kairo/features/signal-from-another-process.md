@@ -26,4 +26,4 @@ Preconditions:
 ## Gotchas
 
 - 保存状態の待ちは `status: "running"` です（`waiting` ではない）。`kairo.wait/<名前>` の子で判断します。
-- **TS の `SQLiteStore` は SQLite のロック待ち（`busy_timeout`）を設定していません（2026-11-25 時点。Go は 5000ms、Python は既定で 5 秒。Issue #78、修正は PR #81）。** 同じファイルを複数のプロセスが同時に開いたり書いたりすると、`WorkflowRetryError: kairo store: database is locked` で落ちることがあります。初版の手順は待ちの検出のために第三のプロセスでデータベースを繰り返し開き、プロセス 1 が起動時にこれで落ちました。今の手順は、プロセス 1 自身の観測イベントで待ちを検出します。`signal` や `inspect` の時点でこのエラーが出たら、手順の不具合ではなく、利用者の道筋で起きる競合として報告します。
+- TS の `SQLiteStore` は、ほかのプロセスのロックを待ちます（#78、修正済み）。`signal` や `inspect` の時点で `database is locked` が出たら、手順の不具合ではなく、後退として報告します。待ちの検出にプロセス 1 自身の観測イベントを使うのは、利用者のアプリにない競合を足さないためです。

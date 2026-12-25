@@ -51,9 +51,9 @@ kairo の利用者が触るのは、自分のアプリに埋め込んだ SDK で
 | `happy` | 1 回の実行が結果を返し、実の作用が 1 回だけ起き、保存状態も completed になる | [run-a-workflow](features/run-a-workflow.md) |
 | `crash-resume` | 実の作用のあと、耐久タイマーの途中で SIGKILL。同じ ID で再実行すると再開し、作用は 1 回のまま | [resume-after-crash](features/resume-after-crash.md) |
 | `signal` | `waitFor('approve')` で待つワークフローに、別プロセスが `k.signal` を送ると続きが走る | [signal-from-another-process](features/signal-from-another-process.md) |
-| `unknown-outcome` | 実の作用の最中に SIGKILL。再実行すると作用は再実行されず `blocked` で止まり、`k.resolve` で決着できる | [unknown-outcome-review](features/unknown-outcome-review.md) |
+| `unknown-outcome` | 実の作用の最中に SIGKILL。再実行したプロセスは作用を再実行せず、`blocked` の確認を待つ。別プロセスの `k.resolve` で決着し、待っていた `k.run` が返る | [unknown-outcome-review](features/unknown-outcome-review.md) |
 
-各チェックは `PASS` / `FAIL` の 1 行で出ます。1 つでも `FAIL` があれば `RESULT: FAIL` で終了コード 1 です。手順を通すためにチェックを緩めたり、待ち時間を伸ばしたりしないでください。失敗は失敗として報告します。
+各チェックは `PASS` / `FAIL` の 1 行で出ます。1 つでも `FAIL` があれば `RESULT: FAIL` で終了コード 1 です。途中で止められた手順も、確かめていないことが残るので `RESULT: FAIL` になります。手順を通すためにチェックを緩めたり、待ち時間を伸ばしたりしないでください。失敗は失敗として報告します。
 
 機能マップ（[`features/README.md`](features/README.md)）がこのスキルの保守対象です。変更が触れる機能の手順は全部流します。都合のよい 1 つだけで「確かめた」としないでください。
 
@@ -88,6 +88,6 @@ kairo の利用者が触るのは、自分のアプリに埋め込んだ SDK で
 - **kairod**（常駐デーモン。HTTP API とワーカーソケット）：利用者向けの既定の道筋ではありませんが、使う人もいます。既存の `scripts/qualify-kairod.sh`（Go・Python・TS のドライバを同時につなぐ）と `scripts/fault-kairod.sh`（SIGKILL と再起動をまたぐ）で駆動します。説明は `scripts/qualification/README.md` にあります。どちらも重いので、流す前に利用者に確認してください。
 - **Python・Go の SDK**：このスキルの手順は TS だけです。同じ形の検証を足すなら、`app.ts` と同じ役割の見本を書き、機能マップに手順を足します。
 
-## 2026-11-25 時点の結果（main 0290018）
+## 2026-12-25 時点の結果（main 035914c）
 
-`happy` と `signal` は通り、`crash-resume` と `unknown-outcome` は失敗します。理由は各機能ファイルの Gotchas にあり、修正は Issue #79（PR #82）と #80（PR #85）で進めています。`signal` の手順で起こり得る `database is locked` は #78（PR #81）です。修正がマージされたら、手順を流し直して、ここと Gotchas を書き換えてください。
+4 つの手順はすべて通ります。以前に失敗していた `crash-resume`（#79）と `unknown-outcome`（#80）、`signal` で起こり得た `database is locked`（#78）は、修正済みです。

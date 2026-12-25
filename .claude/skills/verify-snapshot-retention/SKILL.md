@@ -7,7 +7,7 @@ description: Model-check kairo's invariant 8 (snapshots hold only durable state;
 
 ## 何を確かめるか
 
-**性質（1 文）：** ファイル層の実行について、プロセスがどの時点で死んでも、復元（`engine/recover.go`）は耐久化したイベントをすべて含む状態で実行を戻すか、終わっていた実行なら終わったものとして扱い、改ざん扱いで止まることもない。
+**性質（1 文）：** ファイル層の実行について、プロセスがどの時点で死んでも、復元（`engine/recover.go`）は耐久化したイベントをすべて含む状態で実行を戻すか、終わっていた実行なら終わったものとして扱い、改ざんや状態の消失として起動が止まることもない。
 
 **破れたときの害（1 文）：** 再起動後に、イベントが抜けた状態で実行が進むか、終わったはずの実行が生き返り、実の作用をもう一度出しかねない（不変条件 8、ADR 0016）。
 
@@ -68,14 +68,15 @@ description: Model-check kairo's invariant 8 (snapshots hold only durable state;
 | `Pin` | `run.pin` |
 | `Evict` | `maybeEvict`（`hEvict` の保留、`startSnapshot`、`writeSnapshot`） |
 | `Load` | `load` → `loaded`（`r.snap` からか、`snap/<id>` から） |
-| `PutDone` / `SnapStored` | `snaps.Put` の完了 / `mSnapStored`（終わった実行なら `finishJob`、そうでなければ `checkpointRecord`、退避中なら `onDisk` か再書き込み） |
-| `MarkerDurable` | `finish` の `addMarker` → `start`（書き込み中なら `finishJob` に回す） |
-| `DeleteDone` / `SnapDeleted` | `finishJob` の `snaps.Delete` / `mSnapDeleted`（`s.pins` から外す） |
-| `Kept`・`Found`・`CpLSN`・`RecoversAt` | `recover`（`engine/recover.go`）：開始記録かチェックポイント記録で実行を見つけ、`snapLSN` 最大のチェックポイント、`from < cpLSN` の改ざん検査、`startLSN == 0 && !haveSnap` を終わった扱い、`from` より後のイベントの適用 |
+| `PutDone` / `SnapStored` | `snaps.Put` の完了 / `mSnapStored`（終わった実行なら `finishJob` で `mCleanup`、そうでなければ `checkpointRecord`、退避中なら `onDisk` か再書き込み） |
+| `MarkerDurable` | `finish` の `addMarker` → `start`（書き込み中なら `finishJob` に回し、そうでなければ `mCleanup` を送る） |
+| `Cleanup` | `mCleanup` → `cleanupRun`（後片付けの記録を書き、`hCleanup` で耐久化を待つ。ADR 0090） |
+| `DeleteDone` / `SnapDeleted` | `release` の `hCleanup` → `deleteSnap` / `mSnapDeleted`（`s.pins` から外す） |
+| `Kept`・`Found`・`CpLSN`・`CleanedUp`・`RecoversAt` | `recover`（`engine/recover.go`）：開始記録かチェックポイント記録で実行を見つけ、`snapLSN` 最大のチェックポイント、`from < cpLSN` の改ざん検査、`cleanedUp`（最後のチェックポイントより後に後片付けの記録がある）を終わった扱い、`stateErr`（開始記録もスナップショットも後片付けの記録もなければ、状態の消失として起動を止める）、`from` より後のイベントの適用 |
 
 `stale.sh` が見るファイル：`engine/shard.go`、`engine/recover.go`、`engine/engine.go`、`wal/`。
 
-sync commit: `0290018dbe5b8dd29f9f24b6fdfc832b2454bc97`（2026-11-25、main。確かめたのは同じ中身の 2d2c2e9）
+sync commit: `035914c1087c38e15ef22d689c228f0e2cc112b8`（2026-12-25、main）
 
 ## 範囲
 
@@ -88,7 +89,20 @@ sync commit: `0290018dbe5b8dd29f9f24b6fdfc832b2454bc97`（2026-11-25、main。�
 - `Retire(bound)` は、`bound` 未満の記録を古いセグメントから消すだけで、`bound` 以上は消さない。消える位置はそれより前の任意の位置（モデルの c）。
 - 生き残るログは前方部分（fsync 済みより後ろも、前から順に残り得る）。
 
-**対象外：** 購読（`Config.Feeds`）の bound、ログ書き込みの失敗（`l.failed`）、スナップショットの読み込みと書き込みの失敗、`compactStale` と `CompactEvery` の起動条件（いつでも走り得るとしているので、振る舞いは増えるだけ）、復元のあとの続き（`recover` が作る `s.pins`）、終了ログ（`done-NNN.*.wal`、ADR 0027）とマーカーの耐久化そのもの、同じ ID の再投入、SQL の保存先、メモリ層。
+**対象外：** 購読（`Config.Feeds`）の bound、ログ書き込みの失敗（`l.failed`）、スナップショットの読み込みと書き込みの失敗、`compactStale` と `CompactEvery` の起動条件（いつでも走り得るとしているので、振る舞いは増えるだけ）、復元のあとの続き（`recover` が作る `s.pins`）、終了ログ（`done-NNN.*.wal`、ADR 0027）とマーカーの耐久化そのもの、出力の中身への置き換え（`notify`）と結果の書き込み待ち（`storing`）、同じ ID の再投入と世代の列（`run.queued`、ADR 0092。スナップショットのキーは世代ごとに別）、止まったレーン（ADR 0093）、諦めた世代と `s.abandoned`（ADR 0094、0095。不変条件 8 の例外）、`s.ownLog`、後片付けの記録より前の版が書いたチェックポイント（ADR 0090 の決定項 3）、SQL の保存先、メモリ層。
+
+## 確かめた記録（2026-12-25）
+
+- 同期コミットのコードを写したモデル（後片付けの記録を足した版）は、MaxLSN 8 で 6,513,871 状態をすべて調べて違反なし（約 50 秒）。
+- 壊した変種（MaxLSN 7）で失敗すること：
+  - 後片付けの記録が耐久化する前にスナップショットを消す → `Recoverable` 違反。
+  - 後片付けの記録を書かない → `Recoverable` 違反。
+  - `maybeCompact` から `s.pins` を外す → `Recoverable` 違反。
+  - `checkpointLive` から耐久化の検査を外す → `SnapshotDurable` 違反。
+  - `mSnapStored` で `m.lsn == r.lastLSN` を見ない → `LoadSeesLatest` 違反。
+  - `release(hCheckpoint)` の保守的な `snap + 1` を `h.lsn` にする → `Recoverable` 違反。
+- 後片付けを終え、その記録より前のログまで退役した状態に届くことも、届かないとする不変式が破れることで確かめました。
+- `stale.sh` は 2026-12-25 まで、差分が多いとパイプの途中で切れ、「変更なし」（終了コード 0）と答えていました。そのため、同期コミットから 1 か月分のずれに気づけませんでした。
 
 ## 確かめた記録（2026-11-25）
 
