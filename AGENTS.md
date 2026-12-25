@@ -129,7 +129,9 @@ make check | race | bench | quick
   - `PreToolUse`（Edit/Write）：`core/` への禁止パターン、ランタイムデータの編集を拒否します。`go.mod` への依存追加は確認を求めます。
   - `PostToolUse`（Edit/Write）：gofmt を実行し、パッケージに go vet をかけます。`core/` を変えたら純粋性テストも走らせます。
   - `Stop`：`scripts/check.sh --quick` が通らないと終了させません。Go のソースが前回の成功時から変わっていなければ省略します。
-- スキル：`/verify`（全検証）、`/bench`（性能予算）、`/core-change`（コアを変えるときのチェックリスト）、`/adr`（ADR の起票）
+- 共通スキルは `.agents/skills/` で管理します。`.claude/skills` は同じ場所へのシンボリックリンクです。Codex では `$verify`、Claude Code では `/verify` のように呼び出します。
+  - `/verify`（全検証）、`/bench`（性能予算）、`/core-change`（コアを変えるときのチェックリスト）、`/adr`（ADR の起票）
+  - `/verify-output-commit` は不変条件 4（実の命令の解放順序）を Go 実装で有界全探索する
   - `/verify-kairo`：TS の SDK の埋め込み実行を、利用者のアプリと同じく別々のプロセスで動かし、SIGKILL をまたいで確かめる（再開、作用 1 回、別プロセスからのシグナル、結果不明の確認）
   - `/verify-snapshot-retention`：不変条件 8（スナップショットとログの退役）を TLA+ でモデル検査する。対象のコードを変えたら `scripts/stale.sh` で確かめる
 - サブエージェント：`invariant-reviewer`（差分を、不変条件と ADR の観点でレビューする。読み取り専用）

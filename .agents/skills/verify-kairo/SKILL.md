@@ -35,7 +35,7 @@ kairo の利用者が触るのは、自分のアプリに埋め込んだ SDK で
 何かおかしいと思ったら、最初にこれを流します。読み取りだけです。
 
 ```sh
-.claude/skills/verify-kairo/scripts/kv.sh doctor
+.agents/skills/verify-kairo/scripts/kv.sh doctor
 ```
 
 `go`・`node`（22 以上、`node:sqlite` が使える）・`python3` があること、ここが kairo のチェックアウトであること、コミットと未コミットの数、前回の作業ディレクトリが残っていないかを表示し、最後に `doctor: ok` を出します。
@@ -43,7 +43,7 @@ kairo の利用者が触るのは、自分のアプリに埋め込んだ SDK で
 ## Drive
 
 ```sh
-.claude/skills/verify-kairo/scripts/kv.sh journey <name>
+.agents/skills/verify-kairo/scripts/kv.sh journey <name>
 ```
 
 | name | 確かめること | 機能マップ |
@@ -78,7 +78,7 @@ kairo の利用者が触るのは、自分のアプリに埋め込んだ SDK で
 `kv.sh journey` は終わるとき（失敗や中断でも）、自分が起こした pid だけを止め、`kairo.db` と `markers/` を証拠のディレクトリへ写してから作業ディレクトリを消します。途中で殺されて残ったものは、次で消します。
 
 ```sh
-.claude/skills/verify-kairo/scripts/kv.sh cleanup
+.agents/skills/verify-kairo/scripts/kv.sh cleanup
 ```
 
 これは `/tmp/kairo-verify-work.*` だけを対象にし、各ディレクトリの `pids` に記録した pid だけを止めます。プロセス名で kill しないでください。証拠（`/tmp/kairo-verify/`）は消しません。

@@ -23,9 +23,9 @@ description: Model-check kairo's invariant 8 (snapshots hold only durable state;
 ## 実行のしかた
 
 ```sh
-.claude/skills/verify-snapshot-retention/scripts/stale.sh        # 対象のコードが同期コミットから変わったか
-.claude/skills/verify-snapshot-retention/scripts/check.sh        # モデル検査（MaxLSN 8、M 系の Mac で約 50 秒）
-.claude/skills/verify-snapshot-retention/scripts/check.sh -maxlsn 6   # 早く見るだけ（約 3 秒）
+.agents/skills/verify-snapshot-retention/scripts/stale.sh        # 対象のコードが同期コミットから変わったか
+.agents/skills/verify-snapshot-retention/scripts/check.sh        # モデル検査（MaxLSN 8、M 系の Mac で約 50 秒）
+.agents/skills/verify-snapshot-retention/scripts/check.sh -maxlsn 6   # 早く見るだけ（約 3 秒）
 ```
 
 - `check.sh` は TLC v1.7.4 の `tla2tools.jar` を `~/.cache/kairo-tla/` に取得し（初回のみ。SHA-256 を固定して確かめる）、Homebrew の `openjdk@21`（`brew install openjdk@21`）か `JAVA` で動かします。JDK がなければ、ダイジェストを固定した `eclipse-temurin` の JRE イメージで Docker から動かします。

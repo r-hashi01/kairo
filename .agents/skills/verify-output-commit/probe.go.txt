@@ -1,0 +1,67 @@
+package engine
+
+import (
+	"testing"
+	"time"
+)
+
+func TestOutputCommitBounded(t *testing.T) {
+	const bound = 5
+	var cases int
+	// Positive events append intents, zero appends an unrelated record,
+	// negative events acknowledge a prefix of this log.
+	var explore func([]int, int, int)
+	explore = func(trace []int, last, ack int) {
+		cases++
+		e := &Engine{}
+		e.cfg.Now = time.Now
+		e.cfg.CompactEvery = -1
+		s := &shard{e: e}
+		l := &shardLog{tier: TierFile}
+		s.logs[TierFile] = l
+		observed = nil
+		var intents []*run
+		var positions []int
+		durable := 0
+		for _, op := range trace {
+			if op < 0 {
+				durable = -op
+				s.ack(TierFile, uint64(durable), nil)
+			} else {
+				l.lsn++
+				if op > 0 {
+					r := &run{lastLSN: uint64(op)}
+					intents = append(intents, r)
+					positions = append(positions, op)
+					s.hold(l, r, hAdmitted, nil)
+				}
+			}
+		}
+		n := 0
+		for _, pos := range positions {
+			if pos <= durable {
+				n++
+			}
+		}
+		if len(observed) != n {
+			t.Fatalf("trace=%v durable=%d released=%d want=%d", trace, durable, len(observed), n)
+		}
+		for i, h := range observed {
+			if h.run != intents[i] || h.lsn != uint64(positions[i]) {
+				t.Fatalf("trace=%v wrong release at index %d", trace, i)
+			}
+		}
+		if last < bound {
+			explore(append(trace, last+1), last+1, ack)
+			explore(append(trace, 0), last+1, ack)
+		}
+		for next := ack + 1; next <= last; next++ {
+			explore(append(trace, -next), last, next)
+		}
+	}
+	explore(nil, 0, 0)
+	if cases != 14253 {
+		t.Fatalf("unexpected coverage: %d", cases)
+	}
+	t.Logf("%d prefixes through %d records", cases, bound)
+}
