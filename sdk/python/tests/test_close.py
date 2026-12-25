@@ -8,6 +8,7 @@ PostgreSQL. Needs go (to build kairo.wasm from this repository) and wasmtime."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import sqlite3
@@ -15,7 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -128,6 +129,52 @@ class Journal:
 
             return recoverable
         return v
+
+
+class Losing:
+    """A pool that loses, once, the answer to the COMMIT of a transaction
+    that recorded a real step's intent: the transaction is committed, or
+    rolled back. asks: how often it then cannot be asked what became of it."""
+
+    def __init__(self, pool: Any, *, committed: bool, asks: int = 0) -> None:
+        self._pool, self.committed, self.asks, self.lost = pool, committed, asks, False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._pool, name)
+
+    @contextlib.asynccontextmanager
+    async def connection(self) -> AsyncIterator[Any]:
+        async with self._pool.connection() as conn:
+            yield LosingConnection(self, conn)
+
+
+class LosingConnection:
+    def __init__(self, losing: Losing, conn: Any) -> None:
+        self._losing, self._conn, self._intent = losing, conn, False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    async def execute(self, q: str, params: tuple[Any, ...] = ()) -> Any:
+        if "txid_status" in q and self._losing.asks:
+            self._losing.asks -= 1
+            raise ConnectionError("not to be reached")
+        self._intent = self._intent or any(isinstance(p, str) and '"kind": "intent"' in p for p in params)
+        return await self._conn.execute(q, params)
+
+    @contextlib.asynccontextmanager
+    async def transaction(self) -> AsyncIterator[None]:
+        import psycopg
+
+        lose = False
+        async with self._conn.transaction():
+            yield
+            lose = self._intent and not self._losing.lost
+            if lose and not self._losing.committed:
+                raise psycopg.Rollback
+        if lose:
+            self._losing.lost = True
+            raise ConnectionError("the answer was lost")
 
 
 class Renewing:
@@ -744,6 +791,40 @@ class ClosePostgresTest(CloseCases, unittest.TestCase):
                 await pool.close()
 
         asyncio.run(main())
+
+    def test_the_answer_to_the_commit_of_an_intent_is_lost(self) -> None:
+        """The database is asked what became of it: committed, the step has
+        its handler started; rolled back, it does not, and is run later."""
+        from kairo_sdk.store import PostgresStore
+
+        for what, committed, asks, limit in (("committed", True, 0, 0), ("committed, not told at once", True, 2, 0),
+                                             ("committed on its own (ADR 0085)", True, 0, 1), ("rolled back", False, 0, 0)):
+
+            async def body(open_store, committed=committed, asks=asks, limit=limit) -> None:
+                plain, first, runs = open_store(), Handler(), []
+                losing = Losing(plain.pool, committed=committed, asks=asks)
+                losing.lost = bool(limit)  # armed below
+                k = await self.process(PostgresStore(losing, prefix=plain.p), "suspend",
+                                       lambda x, ctx: first(x, ctx) if x == "first" else runs.append(x) or "paid", limit=limit)
+                one = None
+                if limit:
+                    one = asyncio.ensure_future(k.run("w", "first", id="w1"))
+                    await within(asyncio.to_thread(first.started.wait, 10))
+                    losing.lost = False
+                ran = asyncio.ensure_future(k.run("w", "second", id="w2"))
+                if one is not None:
+                    while not await k.children("w2"):
+                        await asyncio.sleep(0)
+                    first.go.set()
+                    await within(one)
+                await within(asyncio.gather(ran, return_exceptions=True))
+                self.assertTrue(losing.lost, "no answer was lost")
+                await within(k.close())
+                self.assertEqual(len(runs), 1 if committed else 0, "handlers started")
+                self.assertEqual(await self.finish_elsewhere(open_store(), "w2"), ("completed", 0 if committed else 1))
+
+            with self.subTest(what=what):
+                self.with_stores(body)
 
 
 if __name__ == "__main__":
