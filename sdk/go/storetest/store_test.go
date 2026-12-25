@@ -333,3 +333,111 @@ func TestPostgresCommitIsNotCutOff(t *testing.T) {
 		t.Fatalf("told %v, with %d timers of the transaction there: want it committed, and told so", err, len(due))
 	}
 }
+
+// commitLost is a connection to PostgreSQL that is cut, once, at the COMMIT
+// of a transaction that recorded a real step's intent: once the server has
+// answered it, or, with unsent, before it is sent.
+type commitLost struct {
+	net.Conn
+	unsent bool
+	lost   *atomic.Bool
+	intent bool
+	cut    atomic.Bool
+}
+
+func (c *commitLost) Write(b []byte) (int, error) {
+	c.intent = c.intent || bytes.Contains(b, []byte(`"kind":"intent"`))
+	if c.intent && bytes.Contains(bytes.ToLower(b), []byte("commit")) && c.lost.CompareAndSwap(false, true) {
+		if c.unsent {
+			c.Conn.Close()
+			return 0, net.ErrClosed
+		}
+		c.cut.Store(true)
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *commitLost) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if c.cut.Load() {
+		c.Conn.Close()
+		return 0, net.ErrClosed
+	}
+	return n, err
+}
+
+// A transaction whose COMMIT was not answered is told as what became of it:
+// committed, the real step whose intent it recorded has its handler started;
+// not committed, it has not, and the next process starts it (issue #277).
+func TestPostgresCommitAnswerLost(t *testing.T) {
+	dsn := os.Getenv("KAIRO_SDK_PG_DSN")
+	if dsn == "" {
+		t.Skip("KAIRO_SDK_PG_DSN not set")
+	}
+	for name, unsent := range map[string]bool{"committed": false, "not committed": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			prefix := fmt.Sprintf("kgo%d_%d_", os.Getpid(), pgSeq.Add(1))
+			var lost atomic.Bool
+			var runs atomic.Int32
+			process := func(lose bool, now func() time.Time) *kairo.Kairo {
+				conf, err := pgx.ParseConfig(dsn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if dial := conf.DialFunc; lose {
+					conf.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+						c, err := dial(ctx, network, addr)
+						return &commitLost{Conn: c, unsent: unsent, lost: &lost}, err
+					}
+				}
+				db := stdlib.OpenDB(*conf)
+				t.Cleanup(func() { db.Close() })
+				s, err := kairo.NewSQLStore(db, kairo.Postgres, prefix)
+				if err != nil {
+					t.Fatal(err)
+				}
+				k, err := kairo.Open(ctx, kairo.Options{Store: s, Mode: kairo.Suspend, Now: now})
+				if err != nil {
+					t.Fatal(err)
+				}
+				kairo.Action(k, "pay", kairo.Real, func(*kairo.TaskContext, any) (string, error) { runs.Add(1); return "paid", nil })
+				kairo.Workflow(k, "w", func(ctx *kairo.Context, _ any) (string, error) { return kairo.Call[string](ctx, "pay", nil) })
+				if err := k.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return k
+			}
+			t.Cleanup(func() {
+				db, err := sql.Open("pgx", dsn)
+				if err != nil {
+					return
+				}
+				defer db.Close()
+				for _, tbl := range []string{"run", "event", "timer", "lease", "rate", "counter"} {
+					db.ExecContext(ctx, "DROP TABLE IF EXISTS "+prefix+tbl)
+				}
+			})
+			a := process(true, nil)
+			_, err := kairo.Run[string](ctx, a, "w", nil, kairo.WithID("w"))
+			a.Close()
+			if !lost.Load() {
+				t.Fatal("no COMMIT of an intent was seen")
+			}
+			if want := map[bool]int32{false: 1, true: 0}[unsent]; runs.Load() != want {
+				t.Fatalf("the handler started %d times, want %d (Run: %v)", runs.Load(), want, err)
+			}
+			b := process(false, func() time.Time { return time.Now().Add(time.Hour) })
+			defer b.Close()
+			for range 10 {
+				if _, _, err := b.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls, err := b.Children(ctx, "w")
+			if err != nil || len(calls) != 1 || calls[0].Status != "completed" || runs.Load() != 1 {
+				t.Fatalf("the call in the next process: %+v, %v; the handler started %d times", calls, err, runs.Load())
+			}
+		})
+	}
+}

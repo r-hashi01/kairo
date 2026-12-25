@@ -332,7 +332,9 @@ type execer interface {
 
 func (s *SQLStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*Changes, error)) error {
 	p := s.p
-	return s.tx(ctx, func(ex execer) error {
+	var txid int64 // PostgreSQL: the transaction's, once it has written the run
+	ending := false
+	err := s.tx(ctx, func(ex execer) error {
 		lock := ""
 		if s.dialect == Postgres {
 			lock = " FOR UPDATE"
@@ -450,11 +452,18 @@ func (s *SQLStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*Ch
 			// once; the loser's transaction fails and rolls back. The input
 			// digest and its form are written when it is made only: an
 			// update does not set them (ADR 0099).
-			if _, err := ex.ExecContext(ctx, s.q(`INSERT INTO `+p+`run (`+runCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			put := s.q(`INSERT INTO ` + p + `run (` + runCols + `) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT (id) DO UPDATE SET state = excluded.state, status = excluded.status, output = excluded.output,
-				error = excluded.error, seq = excluded.seq, updated_at = excluded.updated_at, generation = excluded.generation`),
-				r.ID, r.Plan, r.Hash, r.State, nullable(r.Input), r.Status, nullable(r.Output), nullStr(r.Error), seq, r.CreationOrder, r.CreatedAt, r.UpdatedAt, nullStr(r.Parent),
-				nullStr(r.Workflow), nullable(r.Meta), nullStr(r.Generation), nullStr(r.ParentGeneration), r.InputDigestVersion, nullStr(r.InputDigest)); err != nil {
+				error = excluded.error, seq = excluded.seq, updated_at = excluded.updated_at, generation = excluded.generation`)
+			args := []any{r.ID, r.Plan, r.Hash, r.State, nullable(r.Input), r.Status, nullable(r.Output), nullStr(r.Error), seq, r.CreationOrder, r.CreatedAt, r.UpdatedAt, nullStr(r.Parent),
+				nullStr(r.Workflow), nullable(r.Meta), nullStr(r.Generation), nullStr(r.ParentGeneration), r.InputDigestVersion, nullStr(r.InputDigest)}
+			var err error
+			if s.dialect == Postgres {
+				err = ex.QueryRowContext(ctx, put+` RETURNING txid_current()`, args...).Scan(&txid)
+			} else {
+				_, err = ex.ExecContext(ctx, put, args...)
+			}
+			if err != nil {
 				return err
 			}
 			if ch.AdoptGeneration && r.Generation != "" {
@@ -520,8 +529,33 @@ func (s *SQLStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*Ch
 				return err
 			}
 		}
+		ending = true
 		return nil
 	})
+	if err != nil && ending && txid != 0 && s.committed(txid) {
+		return nil
+	}
+	return err
+}
+
+// committed tells whether transaction txid, the answer to whose COMMIT was
+// lost (a connection cut), was committed all the same. Taken for failed, a
+// real step whose intent it recorded would never start (issue #277). False
+// if the database does not tell in a few seconds.
+func (s *SQLStore) committed(txid int64) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		var status sql.NullString
+		if err := s.db.QueryRowContext(ctx, `SELECT txid_status($1)`, txid).Scan(&status); err == nil && (status.String == "committed" || status.String == "aborted") {
+			return status.String == "committed"
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(100 * time.Millisecond): // under way still, or not to be reached
+		}
+	}
 }
 
 type sharedRateRow struct {
