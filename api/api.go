@@ -125,8 +125,9 @@ func failRequestCheck(w http.ResponseWriter, err error) {
 }
 
 // failResumeExpired answers a drive, or a call of a workflow, refused as
-// the workflow started more than kairod's IdempotencyTTL ago (ADR 0105):
-// 422, code resume_expired, and the workflow's run id. Nothing changed.
+// the workflow is not known to have started within kairod's IdempotencyTTL
+// (ADR 0105, 0106): 422, code resume_expired, and the workflow's run id;
+// error says why. Nothing changed.
 func failResumeExpired(w http.ResponseWriter, workflow string, err error) {
 	reply(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "code": "resume_expired", "run_id": workflow})
 }

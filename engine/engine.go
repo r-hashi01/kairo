@@ -353,11 +353,13 @@ var (
 	ErrClosed            = errors.New("engine: closed")
 	ErrParentUnavailable = errors.New("engine: parent unavailable")
 	ErrChildrenUnsettled = errors.New("engine: children unsettled")
-	// ErrResumeExpired: a code workflow that started more than
-	// IdempotencyTTL ago is not driven, and makes no new call: a call it
-	// made may have finished and its record gone, and would be made again
-	// (ADR 0105). Its run is left as it is, running.
-	ErrResumeExpired = errors.New("engine: the workflow started more than IdempotencyTTL ago: it is not resumed")
+	// ErrResumeExpired: a code workflow not known to have started within
+	// IdempotencyTTL is not driven, and makes no new call: a call it made
+	// may have finished and its record gone, and would be made again. It
+	// started earlier (ADR 0105), or its records hold no start time, as a
+	// kairod before ADR 0105 could leave them (ADR 0106): the error says
+	// which. Its run is left as it is, running.
+	ErrResumeExpired = errors.New("engine: the workflow is not known to have started within IdempotencyTTL: it is not resumed")
 	// ErrFenced: another engine took over this engine's storage (ADR 0091),
 	// and this engine stopped. A request that was in flight may or may not
 	// have been recorded: ask the new owner (submit again with the same

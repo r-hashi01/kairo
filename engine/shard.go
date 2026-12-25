@@ -207,9 +207,10 @@ type startReq struct {
 	parent        string
 	parentGen     runGen // of the parent run it is attached to (attach)
 	parentGenSent bool   // the submission named that generation (ADR 0103)
-	// parentStarted: when the parent run it is attached to started (ms):
-	// once that is more than IdempotencyTTL before the moment a new run
-	// would be made, none is (ADR 0105, decision 3).
+	// parentStarted: when the parent run it is attached to, a code
+	// workflow (attach takes no other), started (ms; 0: not recorded). If
+	// that is not within IdempotencyTTL of the moment a new run would be
+	// made, none is (ADR 0105, decision 3; ADR 0106).
 	parentStarted int64
 	// attached: attach added a place for it to its parent's children,
 	// given back if it is refused (ADR 0105).
@@ -246,7 +247,7 @@ type startReply struct {
 type attachReply struct {
 	added   bool
 	gen     runGen // the parent run's
-	started int64  // when the parent run started (ms; ADR 0105)
+	started int64  // when the parent run started (ms; 0: not recorded; ADR 0105, 0106)
 	err     error
 }
 
@@ -640,9 +641,9 @@ func (s *shard) handle(m *msg) {
 			return
 		}
 		if r != nil && !r.done && s.resumeExpired(r) {
-			// Started more than IdempotencyTTL ago: not driven (ADR 0105,
-			// decision 2).
-			m.driveReply <- driveReply{err: fmt.Errorf("%w: workflow %s", ErrResumeExpired, r.id)}
+			// Not known to have started within IdempotencyTTL: not driven
+			// (ADR 0105, decision 2; ADR 0106).
+			m.driveReply <- driveReply{err: resumeExpiredError(r.id, r.created)}
 			return
 		}
 		if r == nil || r.done || r.unreached || d == nil || d.token != "" || d.ready <= d.seen {
@@ -988,11 +989,23 @@ func reviews(r *run) []Review {
 	return out
 }
 
-// pastRetention: a run started at started (ms) is more than
-// IdempotencyTTL old by this kairod's clock now (ADR 0105).
+// pastRetention: a workflow started at started (ms) is not known to have
+// started within IdempotencyTTL of this kairod's clock now: it started
+// earlier (ADR 0105), or its records hold no start time (0), which is never
+// taken as within (ADR 0106).
 func (s *shard) pastRetention(started int64) bool {
 	ttl := s.e.cfg.IdempotencyTTL
-	return ttl > 0 && started != 0 && started < s.now-ttl.Milliseconds()
+	return ttl > 0 && (started == 0 || started < s.now-ttl.Milliseconds())
+}
+
+// resumeExpiredError is ErrResumeExpired for workflow, started at started
+// (ms; 0: not recorded): it says which of the two pastRetention found.
+func resumeExpiredError(workflow string, started int64) error {
+	why := "it started more than IdempotencyTTL ago"
+	if started == 0 {
+		why = "its records hold no start time (ADR 0106)"
+	}
+	return fmt.Errorf("%w: workflow %s: %s", ErrResumeExpired, workflow, why)
 }
 
 // resumeExpired: r, a code workflow of a tier that keeps markers here, is
@@ -1088,8 +1101,8 @@ func (s *shard) startRun(sr *startReq) {
 		return
 	}
 	if s.callPastRetention(sr) {
-		// No run of the id, and its parent started more than
-		// IdempotencyTTL ago, judged now, as the run would be made: this
+		// No run of the id, and its parent is not known to have started
+		// within IdempotencyTTL, judged now, as the run would be made: this
 		// call may be one the parent made before, finished, its record
 		// gone; it is not made (again) (ADR 0105, decision 3). The place
 		// attach took is given back here, as Submit may have stopped
@@ -1099,7 +1112,7 @@ func (s *shard) startRun(sr *startReq) {
 		if sr.attached {
 			s.e.detach(sr.parent, sr.runID, sr.parentGen)
 		}
-		sr.reply <- startReply{err: fmt.Errorf("%w: workflow %s", ErrResumeExpired, sr.parent)}
+		sr.reply <- startReply{err: resumeExpiredError(sr.parent, sr.parentStarted)}
 		return
 	}
 	r := &run{id: sr.runID, gen: sr.gen, parent: sr.parent, parentGen: sr.parentGen, workflow: sr.workflow, meta: sr.meta, creationOrder: sr.creationOrder, plan: sr.plan, tenant: sr.tenant, tier: sr.tier, keep: sr.keep, startTicket: sr.startTicket,
