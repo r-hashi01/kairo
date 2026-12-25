@@ -4,10 +4,12 @@
 package storetest
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,7 +18,8 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 
 	kairo "github.com/r-hashi01/kairo/sdk/go"
@@ -258,5 +261,75 @@ func TestSQLiteTransactionEndsWithItsContext(t *testing.T) {
 		case <-time.After(4 * time.Second): // under the store's busy timeout (5s)
 			t.Fatalf("after %d: another process waits for a lock left held", i)
 		}
+	}
+}
+
+// commitSent tells when a connection to PostgreSQL has sent a COMMIT.
+type commitSent struct {
+	net.Conn
+	sent func()
+}
+
+func (c commitSent) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if bytes.Contains(bytes.ToLower(b), []byte("commit")) {
+		c.sent()
+	}
+	return n, err
+}
+
+// A transaction whose context ends once its COMMIT is sent is committed,
+// and is told as committed: the runtime takes one told as failed for one
+// that changed nothing, and a real step's intent would stay recorded with
+// its handler never started (issue #273).
+func TestPostgresCommitIsNotCutOff(t *testing.T) {
+	dsn := os.Getenv("KAIRO_SDK_PG_DSN")
+	if dsn == "" {
+		t.Skip("KAIRO_SDK_PG_DSN not set")
+	}
+	conf, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var armed atomic.Bool
+	dial := conf.DialFunc
+	conf.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		return commitSent{c, func() {
+			if armed.Load() {
+				cancel()
+			}
+		}}, err
+	}
+	db := stdlib.OpenDB(*conf)
+	defer db.Close()
+	prefix := fmt.Sprintf("kgo%d_%d_", os.Getpid(), pgSeq.Add(1))
+	defer func() {
+		for _, tbl := range []string{"run", "event", "timer", "lease", "rate"} {
+			db.ExecContext(context.Background(), "DROP TABLE IF EXISTS "+prefix+tbl)
+		}
+	}()
+	s, err := kairo.NewSQLStore(db, kairo.Postgres, prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	armed.Store(true)
+	err = s.WithRun(ctx, "r", func(*kairo.RunRow) (*kairo.Changes, error) {
+		return &kairo.Changes{SetTimers: []kairo.TimerRow{{Run: "r", Timer: 1, Act: 1, At: 1}}}, nil
+	})
+	if ctx.Err() == nil {
+		t.Fatal("no COMMIT was seen")
+	}
+	due, derr := s.DueTimers(context.Background(), 2, 10)
+	if derr != nil {
+		t.Fatal(derr)
+	}
+	if err != nil || len(due) != 1 {
+		t.Fatalf("told %v, with %d timers of the transaction there: want it committed, and told so", err, len(due))
 	}
 }
