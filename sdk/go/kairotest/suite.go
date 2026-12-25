@@ -66,6 +66,9 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 		"ParallelTwice":                      testParallelTwice,
 		"WaitInAParallelBranch":              testWaitInAParallelBranch,
 		"DrainKeepsTheOutcome":               testDrainKeepsTheOutcome,
+		"CloseWaitsForRedrives":              testCloseWaitsForRedrives,
+		"CloseLeavesACutOffStepForReview":    testCloseLeavesACutOffStepForReview,
+		"CloseWithACallStoppedForReview":     testCloseWithACallStoppedForReview,
 		"UnreachedChildIsCancelled":          testUnreachedChildIsCancelled,
 		"UnreachedChildIsNotDriven":          testUnreachedChildIsNotDriven,
 		"Progress":                           testProgress,
@@ -3129,6 +3132,286 @@ func testDrainKeepsTheOutcome(t *testing.T, open Opener) {
 	// Each step once for each workflow: none run again, none to review.
 	if runs.get("pay") != 2 || runs.get("mail") != 2 {
 		t.Fatalf("pay %d, mail %d", runs.get("pay"), runs.get("mail"))
+	}
+}
+
+// journal is a store that keeps the order of its writes, as they end, and
+// of what the test marks. Once armed, it holds the first claim of a drive
+// lease until let go.
+type journal struct {
+	kairo.Store
+	mu      sync.Mutex
+	entries []string
+
+	armed     atomic.Bool
+	once      sync.Once
+	held      chan struct{} // closed: a claim is held
+	cancelled chan struct{} // closed: the held claim's context ended
+	letGo     chan struct{}
+}
+
+func newJournal(s kairo.Store) *journal {
+	return &journal{Store: s, held: make(chan struct{}), cancelled: make(chan struct{}), letGo: make(chan struct{})}
+}
+
+func (j *journal) mark(entry string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.entries = append(j.entries, entry)
+}
+
+// writesAfter are the writes that ended after entry was marked.
+func (j *journal) writesAfter(entry string) (writes []string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, e := range j.entries[slices.Index(j.entries, entry)+1:] {
+		if strings.HasPrefix(e, "write: ") {
+			writes = append(writes, e)
+		}
+	}
+	return writes
+}
+
+func (j *journal) WithRun(ctx context.Context, id string, fn func(*kairo.RunRow) (*kairo.Changes, error)) error {
+	defer j.mark("write: run " + id)
+	return j.Store.WithRun(ctx, id, fn)
+}
+
+func (j *journal) ClaimDrive(ctx context.Context, l kairo.LeaseRow, now int64) (bool, error) {
+	defer j.mark("write: claim of " + l.Run)
+	if j.armed.Load() {
+		j.once.Do(func() {
+			close(j.held)
+			select {
+			case <-ctx.Done():
+				close(j.cancelled)
+				<-j.letGo
+			case <-j.letGo:
+			}
+		})
+	}
+	return j.Store.ClaimDrive(ctx, l, now)
+}
+
+func (j *journal) EndDrive(ctx context.Context, l kairo.LeaseRow, now int64, resume bool) error {
+	defer j.mark("write: end of the drive of " + l.Run)
+	return j.Store.EndDrive(ctx, l, now, resume)
+}
+
+func (j *journal) HandOver(ctx context.Context, l kairo.LeaseRow) error {
+	defer j.mark("write: hand over of " + l.Run)
+	return j.Store.HandOver(ctx, l)
+}
+
+// approval is a process of workflow w (the real action first, a signal, and
+// the real action second, whose handler is given) and of direct (second).
+func approval(t *testing.T, o kairo.Options, second func(*kairo.TaskContext) (string, error)) *kairo.Kairo {
+	t.Helper()
+	k, err := kairo.Open(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kairo.Action(k, "first", kairo.Real, func(*kairo.TaskContext, any) (string, error) { return "1", nil })
+	kairo.Action(k, "second", kairo.Real, func(t *kairo.TaskContext, _ any) (string, error) { return second(t) })
+	kairo.Workflow(k, "w", func(ctx *kairo.Context, _ any) (string, error) {
+		if _, err := kairo.Call[string](ctx, "first", nil); err != nil {
+			return "", err
+		}
+		if _, err := kairo.WaitFor[string](ctx, "go"); err != nil {
+			return "", err
+		}
+		return kairo.Call[string](ctx, "second", nil)
+	})
+	kairo.Workflow(k, "direct", func(ctx *kairo.Context, _ any) (string, error) { return kairo.Call[string](ctx, "second", nil) })
+	if err := k.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// blockedCalls are the calls of workflow id stopped for review.
+func blockedCalls(t *testing.T, k *kairo.Kairo, id string) []string {
+	t.Helper()
+	calls, err := k.Children(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blocked []string
+	for _, c := range calls {
+		if c.Status == "blocked" {
+			blocked = append(blocked, c.RunID)
+		}
+	}
+	return blocked
+}
+
+// closing closes k: closed once it has returned, marked in j.
+func closing(k *kairo.Kairo, j *journal) (closed chan struct{}) {
+	closed = make(chan struct{})
+	go func() {
+		defer close(closed)
+		k.Close()
+		j.mark("closed")
+	}()
+	return closed
+}
+
+func reaches(t *testing.T, what string, c <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-c:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("not reached: %s", what)
+	}
+}
+
+// Close, in suspend mode, stops the workflows driven on in the background
+// and waits for them: nothing is written after it returns, and no real step
+// is left as one that may have run when it never started (issue #273).
+func testCloseWaitsForRedrives(t *testing.T, open Opener) {
+	ctx := context.Background()
+	j := newJournal(open())
+	var letGo sync.Once
+	release := func() { letGo.Do(func() { close(j.letGo) }) }
+	defer release()
+	var skew atomic.Int64
+	runs := &counts{m: map[string]int{}}
+	second := func(*kairo.TaskContext) (string, error) { runs.add("second"); return "2", nil }
+	opts := func(s kairo.Store, owner string) kairo.Options {
+		return kairo.Options{Store: s, Mode: kairo.Suspend, Owner: owner, Now: func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }}
+	}
+	a := approval(t, opts(j, "a"), second)
+	if _, err := kairo.Run[string](ctx, a, "w", nil, kairo.WithID("w")); !errors.Is(err, kairo.ErrSuspended) {
+		t.Fatal(err)
+	}
+	// What first's settling drove on is over: the claim held is the one of
+	// the drive the signal's settling starts in the background.
+	if _, _, err := a.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	j.armed.Store(true)
+	signalled := make(chan error, 1)
+	go func() { signalled <- a.Signal(ctx, "w", "go", "yes") }()
+	reaches(t, "the drive in the background", j.held)
+	closed := closing(a, j)
+	select {
+	case <-j.cancelled:
+	case <-closed:
+		t.Error("Close returned with a workflow still driven in the background")
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close neither stopped the drive in the background nor returned")
+	}
+	release()
+	reaches(t, "the end of Close", closed)
+	if err := <-signalled; err != nil {
+		t.Fatal(err)
+	}
+	if late := j.writesAfter("closed"); len(late) > 0 {
+		t.Errorf("written after Close returned: %q", late)
+	}
+	if n := runs.get("second"); n != 0 {
+		t.Errorf("second ran %d times in a process that was closing", n)
+	}
+
+	// The next process, once the leases have expired.
+	skew.Store(int64(time.Hour))
+	b := approval(t, opts(open(), "b"), second)
+	defer b.Close()
+	waitUntilOr(t, func() bool {
+		if _, _, err := b.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if blocked := blockedCalls(t, b, "w"); len(blocked) > 0 {
+			t.Fatalf("stopped for review: %v; second ran %d times", blocked, runs.get("second"))
+		}
+		skew.Add(int64(time.Hour))
+		w, err := b.Get(ctx, "w")
+		return err == nil && w.Finished()
+	}, func() string { return fmt.Sprintf("w not finished; second ran %d times", runs.get("second")) })
+	if out, err := kairo.Await[string](ctx, b, "w"); err != nil || out != "2" || runs.get("second") != 1 {
+		t.Fatalf("w: %q, %v; second ran %d times", out, err, runs.get("second"))
+	}
+}
+
+// A real step whose handler runs when its process closes is told to stop,
+// Close returns, and the next process leaves the step for review: it may
+// have acted (invariant 5). Driven by Run, or in the background.
+func testCloseLeavesACutOffStepForReview(t *testing.T, open Opener) {
+	for i, driven := range []string{"by Run, in wait mode", "by Run, in suspend mode", "in the background, in suspend mode"} {
+		t.Run(driven, func(t *testing.T) {
+			ctx := context.Background()
+			id := fmt.Sprintf("cut-%d", i)
+			mode := kairo.Suspend
+			if i == 0 {
+				mode = kairo.Wait
+			}
+			var skew atomic.Int64
+			opts := func(owner string) kairo.Options {
+				return kairo.Options{Store: open(), Mode: mode, Owner: owner, Now: func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }}
+			}
+			runs := &counts{m: map[string]int{}}
+			started := make(chan struct{})
+			a := approval(t, opts("a"), func(t *kairo.TaskContext) (string, error) {
+				runs.add("second")
+				close(started)
+				<-t.Done()
+				return "", t.Err()
+			})
+			if i < 2 {
+				go func() { _, _ = kairo.Run[string](ctx, a, "direct", nil, kairo.WithID(id)) }()
+			} else {
+				if _, err := kairo.Run[string](ctx, a, "w", nil, kairo.WithID(id)); !errors.Is(err, kairo.ErrSuspended) {
+					t.Fatal(err)
+				}
+				go func() { _ = a.Signal(ctx, id, "go", "yes") }()
+			}
+			reaches(t, "second's handler", started)
+			reaches(t, "the end of Close, a handler told to stop", closing(a, newJournal(nil)))
+
+			skew.Store(int64(time.Hour))
+			mode = kairo.Suspend
+			b := approval(t, opts("b"), func(*kairo.TaskContext) (string, error) { runs.add("second"); return "2", nil })
+			defer b.Close()
+			waitUntil(t, func() bool {
+				if _, _, err := b.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return len(blockedCalls(t, b, id)) > 0
+			})
+			if n := runs.get("second"); n != 1 {
+				t.Fatalf("second ran %d times", n)
+			}
+		})
+	}
+}
+
+// Close returns though a workflow driven here waits for a call stopped for
+// review (issue #116), in both modes.
+func testCloseWithACallStoppedForReview(t *testing.T, open Opener) {
+	for _, mode := range []kairo.Mode{kairo.Wait, kairo.Suspend} {
+		id := map[kairo.Mode]string{kairo.Wait: "wait", kairo.Suspend: "suspend"}[mode]
+		t.Run(id, func(t *testing.T) {
+			ctx := context.Background()
+			k := approval(t, kairo.Options{Store: open(), Mode: mode, Owner: id}, func(*kairo.TaskContext) (string, error) {
+				return "", kairo.Unknown(errors.New("lost"))
+			})
+			if _, err := k.Submit(ctx, "w", nil, kairo.WithID(id)); err != nil {
+				t.Fatal(err)
+			}
+			if err := k.Signal(ctx, id, "go", "yes"); err != nil {
+				t.Fatal(err)
+			}
+			waitUntil(t, func() bool { return len(blockedCalls(t, k, id)) == 1 })
+			ran := make(chan error, 1)
+			go func() {
+				_, err := kairo.Run[string](ctx, k, "w", nil, kairo.WithID(id))
+				ran <- err
+			}()
+			reaches(t, "the end of Close, a call waiting for review", closing(k, newJournal(nil)))
+			if err := <-ran; !errors.Is(err, kairo.ErrStopped) && !errors.Is(err, kairo.ErrSuspended) {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

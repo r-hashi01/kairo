@@ -1663,7 +1663,8 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 	}
 	k.driving[d] = struct{}{}
 	k.drivingIDs[driveKey(id, gen)] = true
-	cancelling := d.cancelReq != nil || k.treeCancels[id] > 0
+	// Closing: Close has stopped the drives already, and would not stop this one.
+	cancelling := d.cancelReq != nil || k.treeCancels[id] > 0 || k.closing.Load()
 	close(k.driveChanged)
 	k.driveChanged = make(chan struct{})
 	k.mu.Unlock()
@@ -2026,7 +2027,9 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 		// Whatever this process can do for the call is done once it is
 		// idle; a call still going then waits for a timer or a signal.
 		if k.remote == nil {
-			k.rt.idle()
+			if !k.rt.quiet() {
+				return nil, fmt.Errorf("call %s: %w", runID, ErrStopped)
+			}
 			if made != "" {
 				r, err = k.rt.getGen(c, runID, made)
 			} else {
@@ -2592,8 +2595,6 @@ func (k *Kairo) settle() {
 	}
 }
 
-// redrive, in suspend mode, drives workflow id on (again, if it is being
-// driven now).
 // wakeTree wakes, for a child its parent's replay has not reached, the
 // drive that can reach it (ADR 0062, decision 1). In wait mode that is the
 // root's: driving the child's parent (or the child) on its own would mark
@@ -2681,22 +2682,28 @@ func (k *Kairo) currentGen(ctx context.Context, id string) (string, error) {
 	return k.rt.ensureGeneration(ctx, id)
 }
 
+// redrive, in suspend mode, drives workflow id on (again, if it is being
+// driven now). As driveBackground, Close stops it and waits for it: nothing
+// of it is written after Close returns (issue #273).
 func (k *Kairo) redrive(id string) {
+	k.mu.Lock()
 	if k.closing.Load() {
+		k.mu.Unlock()
 		return // nothing more is driven here (issue #116)
 	}
-	k.mu.Lock()
 	if k.redriving[id] {
 		k.again[id] = true
 		k.mu.Unlock()
 		return
 	}
 	k.redriving[id] = true
+	k.bgWG.Add(1)
 	k.mu.Unlock()
 	k.redriveMu.Lock()
 	k.redrivesN++
 	k.redriveMu.Unlock()
 	go func() {
+		defer k.bgWG.Done()
 		defer func() {
 			k.mu.Lock()
 			delete(k.redriving, id)
@@ -2712,7 +2719,7 @@ func (k *Kairo) redrive(id string) {
 			k.mu.Lock()
 			delete(k.again, id)
 			k.mu.Unlock()
-			ri, err := k.runs.get(context.Background(), id)
+			ri, err := k.runs.get(k.bgCtx, id)
 			if err != nil || ri.Plan != planWorkflow || ri.Finished() {
 				return
 			}
@@ -2724,7 +2731,7 @@ func (k *Kairo) redrive(id string) {
 			// of the id (ADR 0097).
 			gen := ri.generation
 			if gen == "" && k.remote == nil {
-				if gen, err = k.rt.ensureGeneration(context.Background(), id); err != nil {
+				if gen, err = k.rt.ensureGeneration(k.bgCtx, id); err != nil {
 					return
 				}
 			}
@@ -2736,7 +2743,7 @@ func (k *Kairo) redrive(id string) {
 			}
 			// Suspended again, failed (recorded), cancelled, driven
 			// elsewhere, or of a version not here.
-			_, _ = k.drive(context.Background(), id, gen, name, input, ri.Parent, 0)
+			_, _ = k.drive(k.bgCtx, id, gen, name, input, ri.Parent, 0)
 			k.mu.Lock()
 			more := k.again[id]
 			k.mu.Unlock()
@@ -2831,6 +2838,9 @@ func (k *Kairo) Drain(ctx context.Context) (retErr error) {
 // stops does: the workflows it drove stay unfinished, to be resumed.
 // The drive leases it held are left expired: another process takes them
 // up at its next sweep or tick (ADR 0059).
+// It returns once the workflows driven in the background and the steps
+// running here have stopped: not to be called by one of them, nor by what
+// observes them. A Run under way elsewhere is stopped, not waited for.
 func (k *Kairo) Close() error {
 	k.mu.Lock()
 	k.closing.Store(true)
@@ -2850,6 +2860,7 @@ func (k *Kairo) Close() error {
 		d.cancel()
 	}
 	k.mu.Unlock()
+	k.rt.stop()
 	k.bgWG.Wait()
 	if k.remote != nil {
 		k.remote.releaseAll()

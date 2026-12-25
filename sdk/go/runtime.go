@@ -33,6 +33,10 @@ var errUnknownPlan = errors.New("kairo: plan not registered here")
 // settle the call with Resolve, ResolveFailed or Cancel.
 var ErrEffectWeakened = errors.New("kairo: a real attempt is out and its action is no longer real")
 
+// errStopping: the process closes, and a real step that waited for its
+// limits does not start here.
+var errStopping = errors.New("kairo: the runtime stops")
+
 // ErrUnknownRun: no such run.
 var ErrUnknownRun = errors.New("kairo: no such run")
 
@@ -163,7 +167,8 @@ type runtime struct {
 
 	busyMu    sync.Mutex
 	busyCond  *sync.Cond
-	busyN     int // work started here and not done (steps, timers that fired, sweeps)
+	busyN     int  // work started here and not done (steps, timers that fired, sweeps)
+	stopping  bool // no real step starts here any more (stop)
 	lastSweep atomic.Int64
 	unlisten  func()
 
@@ -258,16 +263,60 @@ func (r *runtime) track(f func()) {
 	r.busyN++
 	r.busyMu.Unlock()
 	go func() {
-		defer func() {
-			r.busyMu.Lock()
-			r.busyN--
-			if r.busyN == 0 {
-				r.busyCond.Broadcast()
-			}
-			r.busyMu.Unlock()
-		}()
+		defer r.done()
 		f()
 	}()
+}
+
+func (r *runtime) done() {
+	r.busyMu.Lock()
+	r.busyN--
+	if r.busyN == 0 {
+		r.busyCond.Broadcast()
+	}
+	r.busyMu.Unlock()
+}
+
+// begin counts a transaction about to record a real step's intent as work
+// started here, until done: false, and nothing counted, once the runtime
+// stops. close waits for it, so a step whose intent is recorded has its
+// handler started: none is taken for one that may have run when it never
+// did (issue #273).
+func (r *runtime) begin() bool {
+	r.busyMu.Lock()
+	defer r.busyMu.Unlock()
+	if r.stopping {
+		return false
+	}
+	r.busyN++
+	return true
+}
+
+// stop has no real step start here any more, and no drive wait for the
+// steps that run (quiet). Those go on until close.
+func (r *runtime) stop() {
+	r.busyMu.Lock()
+	r.stopping = true
+	r.busyCond.Broadcast()
+	r.busyMu.Unlock()
+}
+
+func (r *runtime) isStopping() bool {
+	r.busyMu.Lock()
+	defer r.busyMu.Unlock()
+	return r.stopping
+}
+
+// quiet is idle, for a drive: false if the runtime stops while steps still
+// run here. Those may end only once close cancels them, and close comes
+// after the drives.
+func (r *runtime) quiet() bool {
+	r.busyMu.Lock()
+	defer r.busyMu.Unlock()
+	for r.busyN > 0 && !r.stopping {
+		r.busyCond.Wait()
+	}
+	return r.busyN == 0
 }
 
 // idle returns once the work started here (steps, timers that fired) is
@@ -1163,6 +1212,7 @@ func (r *runtime) mayAdvance(ctx context.Context, runID string) (bool, error) {
 // close stops as a process that stops: no new step starts, timers are
 // dropped (they stay in the store), steps running here are cancelled.
 func (r *runtime) close() error {
+	r.stop()
 	r.mu.Lock()
 	if !r.closed {
 		r.closed = true
@@ -1298,9 +1348,17 @@ func (r *runtime) takeAdmitted(t task) func(*result) {
 
 // recordIntent records the intent of a real step that passed its limits
 // after it was dispatched (ADR 0085): whether it was (not if the step is no
-// longer that attempt's: cancelled, or taken up elsewhere).
+// longer that attempt's: cancelled, or taken up elsewhere). errStopping,
+// and nothing recorded, once the runtime stops.
 func (r *runtime) recordIntent(ctx context.Context, t task) (bool, error) {
-	report, err := r.processReported(ctx, t.RunID, t.Generation, []wasmcore.Event{{Kind: "intent", At: r.now(), Act: t.Act, Attempt: t.Attempt}}, nil)
+	stopping := false
+	report, err := r.processIf(ctx, t.RunID, t.Generation, []wasmcore.Event{{Kind: "intent", At: r.now(), Act: t.Act, Attempt: t.Attempt}}, nil, nil, func(*RunRow) bool {
+		stopping = r.isStopping()
+		return !stopping
+	})
+	if err == nil && stopping {
+		err = errStopping
+	}
 	return report.applied, err
 }
 
@@ -1383,6 +1441,14 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 	// Steps admitted at once, in any try of the transaction below: given
 	// back unless carried out.
 	admitted := map[string]func(*result){}
+	held := false // begin, for the intents recorded with their dispatch
+	release := func() {
+		if held {
+			held = false
+			r.done()
+		}
+	}
+	defer release()
 	reached := false // the start is checked, or made: its reach is published once committed
 	err := r.store.WithRun(ctx, runID, func(row *RunRow) (*Changes, error) {
 		existing, settled, stale, commands, newRow, runGen, reached = false, false, false, nil, nil, "", false
@@ -1544,7 +1610,13 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 				commands = append(commands, c)
 				// A real step's intent, committed with what dispatched it if
 				// it passes its limits at once; else once it does (ADR 0085).
+				// None once the runtime stops: the step does not start here.
 				if c.Kind == "dispatch" && c.Effect == "real" {
+					if !held {
+						if held = r.begin(); !held {
+							continue
+						}
+					}
 					k := stepKey(c.Act, c.Attempt)
 					if _, ok := admitted[k]; !ok && r.admitNow != nil {
 						finish := r.admitNow(runID, c)
@@ -1652,7 +1724,7 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 		r.reach(runID, start.reach.gen, true)
 		start.reach.on = true
 	}
-	closed := r.isClosed()
+	closed := !held && r.isClosed()
 	for k, finish := range admitted {
 		if err == nil && !closed && withIntent[k] && dispatches(commands, k) {
 			r.atOnceMu.Lock()
@@ -1675,11 +1747,32 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 	if closed {
 		return processReport{existing: existing, applied: applied}, nil
 	}
+	// The steps with their intent recorded are handed over first, to start
+	// after the rest: a close, even one the observer calls, waits for them
+	// and not for this.
+	if held {
+		rest := make(chan struct{})
+		defer close(rest)
+		for _, c := range commands {
+			if c.Kind == "dispatch" && withIntent[stepKey(c.Act, c.Attempt)] {
+				r.track(func() {
+					select {
+					case <-rest:
+					case <-r.closedCh:
+					}
+					r.dispatch(runID, runGen, c, true)
+				})
+			}
+		}
+		release()
+	}
 	if start != nil && !existing && newRow != nil {
 		r.observe(Observation{Kind: ObsRunStarted, RunID: runID, Parent: newRow.Parent, Plan: newRow.Plan, Workflow: newRow.Workflow})
 	}
 	for _, c := range commands {
-		r.carryOut(runID, runGen, c)
+		if c.Kind != "dispatch" || !withIntent[stepKey(c.Act, c.Attempt)] {
+			r.carryOut(runID, runGen, c)
+		}
 	}
 	// Settled by this transaction (not a run found settled already).
 	if settled && newRow != nil {
@@ -1688,7 +1781,7 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 		r.wake(info(newRow))
 	}
 	// Along the way: what no process is doing (at most once a lease period).
-	if r.now()-r.lastSweep.Load() >= r.leaseMs && !r.draining.Load() {
+	if r.now()-r.lastSweep.Load() >= r.leaseMs && !r.draining.Load() && !r.isStopping() {
 		r.lastSweep.Store(r.now())
 		r.track(func() {
 			if err := r.tick(context.Background()); err != nil {
@@ -1705,9 +1798,9 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 func (r *runtime) carryOut(runID, gen string, c wasmcore.Command) {
 	switch c.Kind {
 	case "dispatch":
-		r.track(func() { r.dispatch(runID, gen, c) })
+		r.track(func() { r.dispatch(runID, gen, c, false) })
 	case "timer":
-		if r.manualTimers || r.draining.Load() {
+		if r.manualTimers || r.draining.Load() || r.isStopping() {
 			return // fired by Tick only, or by another process
 		}
 		key := fmt.Sprintf("%s\x00%s\x00t%d", runID, gen, c.Timer)
@@ -1747,17 +1840,22 @@ func (r *runtime) carryOut(runID, gen string, c wasmcore.Command) {
 	}
 }
 
-// dispatch runs a dispatched step here and applies its outcome.
-func (r *runtime) dispatch(runID, gen string, c wasmcore.Command) {
+// dispatch runs a dispatched step here and applies its outcome. Once the
+// runtime stops, only a step whose intent is recorded with its dispatch
+// starts, told to stop as those that run are.
+func (r *runtime) dispatch(runID, gen string, c wasmcore.Command, intent bool) {
 	r.mu.Lock()
 	h := r.handler
-	if h == nil || r.closed {
+	if h == nil || !intent && r.isStopping() {
 		r.mu.Unlock()
 		return
 	}
 	key := fmt.Sprintf("%s\x00%s\x00%d", runID, gen, c.Act)
 	ctx, cancel := context.WithCancel(context.Background())
 	r.running[key] = cancel
+	if r.closed {
+		cancel()
+	}
 	r.mu.Unlock()
 	r.renew()
 	t := task{RunID: runID, StepID: c.StepID, Act: c.Act, Attempt: c.Attempt, IdemKey: c.IdemKey,
@@ -1769,6 +1867,9 @@ func (r *runtime) dispatch(runID, gen string, c wasmcore.Command) {
 		res = r.call(ctx, h, t)
 		if res.dispatchErr == nil {
 			break
+		}
+		if r.isStopping() {
+			return // not started, and its intent not recorded
 		}
 		r.logger.Warn("kairo: admitting a step", "run", runID, "err", res.dispatchErr)
 		timer := time.NewTimer(100 * time.Millisecond)

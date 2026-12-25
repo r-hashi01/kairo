@@ -303,13 +303,23 @@ func (s *SQLStore) tx(ctx context.Context, fn func(ex execer) error) error {
 		}
 		return nil
 	}
-	t, err := s.db.BeginTx(ctx, nil)
+	// ctx ends the transaction until its COMMIT, which goes to its end, as
+	// SQLite's: cut off once sent, it may be committed and told as failed.
+	tctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	detach := context.AfterFunc(ctx, cancel)
+	defer detach()
+	t, err := s.db.BeginTx(tctx, nil)
 	if err != nil {
 		return err
 	}
 	if err := fn(t); err != nil {
 		_ = t.Rollback()
 		return err
+	}
+	if !detach() {
+		_ = t.Rollback()
+		return ctx.Err()
 	}
 	return t.Commit()
 }
