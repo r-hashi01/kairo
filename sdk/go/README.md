@@ -184,7 +184,7 @@ What goes wrong in the runtime's background work (lease renewals, sweeps, timers
 | `kairo.ObsRunSettled` | A run completed, failed, was cancelled, or stopped for review | `Status`, `Error` |
 | `kairo.ObsStepStarted` | A step's handler is about to run | `Action`, `StepID`, `Attempt` |
 | `kairo.ObsStepFinished` | It returned; also when an outcome comes on the callback (no `Duration`) | `Status` (`StepOK`, `StepRetryable`, `StepFailed`, `StepUnknown`, `StepWaiting`, `StepPending`), `Error`, `Duration` |
-| `kairo.ObsRunStuck` | A tick could not take a run on (it is put off a lease period; the other runs go on) | `Error` |
+| `kairo.ObsRunStuck` | A tick could not take a run on (it is put off a lease period; the other runs go on), or a workflow's drive stopped without an outcome. On kairod, a workflow past its retention (`ErrResumeExpired`, ADR 0105) is reported only when kairod refuses something: a `Run` that names its id, or a call it makes while driven. Not when the time passes, nor when a signal reaches it (issue #269) | `Error` |
 
 ### Testing
 

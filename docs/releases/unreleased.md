@@ -22,14 +22,55 @@
 
 ### 期間を過ぎたワークフローの扱い
 
-- `running` のまま残り、`run.stuck` で知らせます。合図が来ても進みません。終わらせるには取り消してください。
+- `running` のまま残り、合図が来ても進みません。終わらせるには取り消してください。
+- **期間を過ぎただけでは、通知されません（既知の制約、#269）。** `run.stuck` が出るのは、kairod が何かを拒んだときだけです。
+  - 出る場合：そのワークフローの ID を指定して `run` したとき。駆動している間に、新しい呼び出しや子のワークフローを拒まれたとき。
+  - 出ない場合：合図を待ったまま期間を過ぎたとき。その後に合図が届いても、ID を指定して `run` するまで出ません。
+  - `run.stuck` だけを監視の根拠にせず、`running` のワークフローの開始時刻も確かめてください。
 - 長く動かすワークフローがあるなら、`-idempotency-ttl` を、ワークフローの全体の長さより長くしてください。
 - `-idempotency-ttl` は、動いているワークフローを終わらせてから変えてください。延ばしても、すでに消えた記録は戻りません。
 
 ### SDK の変更
 
 - 期間を過ぎた再開は、専用の誤りになります（Go：`ErrResumeExpired`・`ResumeExpiredError`、TypeScript と Python：`ResumeExpiredError`）。
-- **TypeScript：** この場面で返していた `ResultLostError` は、`ResumeExpiredError` に変わります。`ResumeExpiredError` は `ResultLostError` の下位の種類ではありません。
+- **TypeScript：** この場面で返していた `ResultLostError` は、`ResumeExpiredError` に変わります。`ResumeExpiredError` は `ResultLostError` の下位の種類ではないので、エラーの処理を直す必要があります（次の節）。
 - **Python：** `ResumeExpiredError` は `ResultLostError` の下位の種類なので、これまでの `except ResultLostError` でも捕まえられます。
 - 期間を指定する引数（TypeScript の `idempotencyTTL`、Python の `idempotency_ttl`）は、非推奨になり、効果がなくなります。
 - 埋め込みのランタイムは変わりません。
+
+### TypeScript：エラーの処理の移行
+
+これまでは、期間を過ぎたワークフローの `run` が、`ResultLostError`（`lost: 'workflow'`）を直接投げていました。
+
+```ts
+try {
+	await k.run('order', input, { id });
+} catch (e) {
+	if (e instanceof ResultLostError) await review(id); // 期間を過ぎた再開も、ここに来た
+	else if (!(e instanceof Suspended)) throw e;
+}
+```
+
+これからは、`suspend` では `Suspended`、`wait` では `StoppedError` が投げられ、その `cause` をたどると `ResumeExpiredError` があります。
+
+```ts
+import { ResultLostError, ResumeExpiredError, Suspended } from 'kairo-sdk';
+
+function resumeExpired(e: unknown): ResumeExpiredError | undefined {
+	for (; e instanceof Error; e = e.cause) if (e instanceof ResumeExpiredError) return e;
+	return undefined;
+}
+
+try {
+	await k.run('order', input, { id });
+} catch (e) {
+	const expired = resumeExpired(e);
+	if (expired) await reviewExpired(id, expired.workflowId); // running のまま。もう進まない
+	else if (e instanceof ResultLostError) await review(id); // 結果の消失。これまでどおり
+	else if (!(e instanceof Suspended)) throw e; // Suspended：合図やタイマーを待っている
+}
+```
+
+- **`Suspended` より先に調べてください。** 先に `Suspended` を「待っているだけ」として扱うと、期限切れを見落とします。
+- **`expired.workflowId`** は、kairod が拒んだワークフローの ID です。未完了の子が拒まれたときは、子の ID になります。
+- **対処：** 呼び出し先のシステムで、作用が済んでいるかを確かめます。そのうえで `k.cancel(id)` で取り消し、仕事が残っていれば、新しい ID で始めてください。
