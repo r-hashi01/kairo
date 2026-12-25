@@ -16,7 +16,7 @@ import { after, before, describe, test } from 'node:test';
 import { EmbeddedBackend } from './backend.ts';
 import { finished } from './client.ts';
 import type { Observation } from './observe.ts';
-import { PostgresStore, SQLiteStore, type Changes, type RunRow, type Store } from './store.ts';
+import { PostgresStore, SQLiteStore, type Changes, type PgClient, type PgPool, type RunRow, type Store } from './store.ts';
 import type { TaskContext } from './worker.ts';
 import { Kairo, RetryableError, StoppedError, type Context, type KairoOptions } from './workflow.ts';
 
@@ -549,19 +549,96 @@ const dsn = process.env.KAIRO_SDK_PG_DSN;
 const pgDir = process.env.KAIRO_SDK_PG_MODULE;
 describe('close and the work under way, on PostgreSQL', { skip: !hasGo || !dsn || !pgDir }, () => {
 	let pool: any;
+	let small: any; // of a liveness mark, a listener, and one transaction at a time
 	const prefixes: string[] = [];
 	before(() => {
 		const pg = createRequire(join(pgDir!, 'x.js'))('pg');
 		pool = new pg.Pool({ connectionString: dsn, max: 12 });
+		small = new pg.Pool({ connectionString: dsn, max: 3 });
 	});
 	after(async () => {
 		for (const p of prefixes) for (const t of ['run', 'counter', 'event', 'timer', 'lease', 'rate']) await pool.query(`DROP TABLE IF EXISTS ${p}${t}`);
-		await pool.end();
+		await Promise.all([pool.end(), small.end()]);
 	});
 	const fresh = () => {
 		const prefix = `kc${process.pid}_${prefixes.length}_`;
 		prefixes.push(prefix);
-		return () => new PostgresStore(pool, { prefix });
+		return (over: PgPool = pool) => new PostgresStore(over, { prefix });
 	};
 	suite(fresh);
+
+	/**
+	 * A pool, but the answer to the COMMIT that records a real step's intent is
+	 * lost, once: the transaction is committed, rolled back, or committed
+	 * only after the store has asked what became of it.
+	 */
+	const losing = (what: 'committed' | 'rolled back' | 'committed late'): PgPool => {
+		let lost = false;
+		let asked!: () => void;
+		const asking = new Promise<void>((r) => (asked = r));
+		const watch = (q: { query: PgPool['query'] }) => async (text: string, params?: unknown[]) => {
+			const out = await q.query(text, params);
+			if (text.includes('txid_status')) asked();
+			return out;
+		};
+		return {
+			query: watch(small),
+			connect: async () => {
+				const c = await small.connect();
+				const query = watch(c);
+				let intent = false;
+				let ending: Promise<unknown> | undefined;
+				return {
+					query: async (text: string, params?: unknown[]) => {
+						if (params?.some((p) => typeof p === 'string' && p.includes('"kind":"intent"'))) intent = true;
+						if (text === 'COMMIT' && intent && !lost) {
+							lost = true;
+							if (what === 'committed late') ending = asking.then(() => c.query('COMMIT'));
+							else await c.query(what === 'committed' ? 'COMMIT' : 'ROLLBACK');
+							throw new Error('the answer was lost');
+						}
+						if (ending) return { rows: [] }; // the connection is gone
+						return query(text, params);
+					},
+					release: (err?: Error) => void (ending ?? Promise.resolve()).then(() => c.release(err)),
+				} as PgClient;
+			},
+		};
+	};
+
+	for (const what of ['committed', 'committed late'] as const) {
+		test(`an intent ${what}, the answer to its COMMIT lost, has its step started`, async () => {
+			const store = fresh();
+			const world = new World(store);
+			const k = await world.process({ store: store(losing(what)) });
+			assert.equal(await k.run('w', null, { id: 'w' }), 'paid');
+			await k.close();
+			assert.equal(world.started.length, 1);
+		});
+	}
+
+	test('an intent recorded on its own, the answer to its COMMIT lost, has its step started', async () => {
+		const store = fresh();
+		const world = new World(store);
+		world.w = (ctx) => Promise.all([ctx.call('wait', null), ctx.call('pay', null)]);
+		const k: Kairo = await world.process({ store: store(losing('committed')), concurrency: 1 }, (k) => k.defineAction('wait', { effect: 'unprotected', handler: async () => {
+			// Until pay's call is made: it waits for the one slot.
+			while ((await k.children('w')).length < 2) await new Promise((r) => setImmediate(r));
+			return 'waited';
+		} }));
+		assert.deepEqual(await k.run('w', null, { id: 'w' }), ['waited', 'paid']);
+		await k.close();
+		assert.equal(world.started.length, 1);
+	});
+
+	test('an intent rolled back, the answer to its COMMIT lost, is of no step started', async () => {
+		const store = fresh();
+		const world = new World(store);
+		const k = await world.process({ store: store(losing('rolled back')) });
+		await k.run('w', null, { id: 'w' }).catch(() => {});
+		assert.equal(world.started.length, 0);
+		await k.close();
+		assert.equal(await world.next(), 'completed');
+		assert.equal(world.started.length, 1);
+	});
 });
