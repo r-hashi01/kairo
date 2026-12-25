@@ -1013,7 +1013,37 @@ class PostgresStore:
         return n
 
     async def with_run(self, id: str, fn: Callable[[RunRow | None], Changes[T]]) -> T:
+        ending: list[tuple[str, T]] = []
+        try:
+            return await self._with_run(id, fn, ending)
+        except Exception:
+            if not ending or not await self._committed(ending[0][0]):
+                raise
+            return ending[0][1]
+
+    async def _committed(self, xid: str) -> bool:
+        """Whether transaction xid, the answer to whose COMMIT was lost (a
+        connection cut), was committed all the same. Taken for failed, a real
+        step whose intent it recorded would never start (issue #277). False
+        if the database does not tell in a few seconds."""
+        try:
+            async with asyncio.timeout(5):
+                while True:
+                    try:
+                        status = (await self._exec("SELECT txid_status(%s::bigint)", (xid,)))[0][0]
+                    except Exception:
+                        status = None  # not to be reached
+                    if status in ("committed", "aborted"):
+                        return bool(status == "committed")
+                    await asyncio.sleep(0.1)  # under way still
+        except TimeoutError:
+            return False
+
+    async def _with_run(self, id: str, fn: Callable[[RunRow | None], Changes[T]], ending: list[tuple[str, T]]) -> T:
+        """with_run, but for a lost answer to its COMMIT. ending is given the
+        transaction's id and result as it is about to commit what it wrote."""
         p = self.p
+        xid = ""
         async with self.pool.connection() as conn:
             async with conn.transaction():
                 cur = await conn.execute(f"SELECT {_RUN_COLS} FROM {p}run WHERE id = %s FOR UPDATE", (id,))
@@ -1059,7 +1089,8 @@ class PostgresStore:
                         if value is None:
                             raise RuntimeError("kairo: creation order exhausted")
                         r.created_order = int(value[0])
-                    await conn.execute(_put(p, "%s"), _put_args(r, seq))
+                    cur = await conn.execute(_put(p, "%s") + " RETURNING txid_current()::text", _put_args(r, seq))
+                    xid = (await cur.fetchone())[0]
                     if c.adopt_generation and r.generation:
                         for q in _adoptions(p, "%s"):
                             await conn.execute(q, (r.generation, id))
@@ -1080,6 +1111,8 @@ class PostgresStore:
                         await self._settle_rate(conn, rate, now)
                 if c.notify:
                     await conn.execute("SELECT pg_notify(%s, %s)", (f"{p}settled", id))
+                if xid:
+                    ending.append((xid, c.result))
         return c.result
 
     async def _store_now(self, conn: Any) -> int:
