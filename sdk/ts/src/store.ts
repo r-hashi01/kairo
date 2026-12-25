@@ -1009,6 +1009,9 @@ export class PostgresStore implements Store {
 	async withRun<T>(id: string, fn: (row: RunRow | undefined) => Changes<T>): Promise<T> {
 		const c = await this.pool.connect();
 		const p = this.p;
+		let xid: string | undefined; // the transaction's id, once it writes the run
+		let committing: { result: T } | undefined;
+		let failed: unknown;
 		try {
 			await c.query('BEGIN');
 			const before = this.row((await c.query(`SELECT ${RUN_COLS} FROM ${p}run WHERE id = $1 FOR UPDATE`, [id])).rows[0]);
@@ -1052,9 +1055,10 @@ export class PostgresStore implements Store {
 				// once; the loser's insert fails and its transaction rolls back.
 				// The input digest and its form are written when it is made
 				// only: an update does not set them (ADR 0099).
-				await c.query(PUT(p, dollar),
+				const put = await c.query(`${PUT(p, dollar)} RETURNING txid_current()::text AS xid`,
 					[r.id, r.plan, r.hash, Buffer.from(r.state), r.input, r.status, r.output, r.error, seq, r.createdAt, r.updatedAt, r.parent, r.workflow, r.meta, r.createdOrder ?? 0,
 						nullGen(r.generation), nullGen(r.parentGeneration), r.inputDigestVersion ?? 0, nullGen(r.inputDigest)]);
+				xid = put.rows[0]?.xid;
 				if (ch.adoptGeneration && r.generation) for (const q of ADOPT(p, dollar)) await c.query(q, [r.generation, id]);
 			}
 			if (ch.clearTimers) {
@@ -1071,13 +1075,32 @@ export class PostgresStore implements Store {
 				for (const rate of [...ch.sharedRates].sort((a, b) => a.destination.localeCompare(b.destination))) await this.settleRate(c, rate, now);
 			}
 			if (ch.notify) await c.query('SELECT pg_notify($1, $2)', [`${p}settled`, id]);
+			committing = ch;
 			await c.query('COMMIT');
 			return ch.result;
 		} catch (e) {
 			await c.query('ROLLBACK').catch(() => {});
-			throw e;
+			if (!committing || !xid) throw e;
+			failed = e;
 		} finally {
 			c.release();
+		}
+		if (await this.committed(xid)) return committing.result;
+		throw failed;
+	}
+
+	/**
+	 * Whether transaction xid, the answer to whose COMMIT was lost (a timeout
+	 * of the client's, a connection cut), was committed all the same. Taken
+	 * for failed, a real step whose intent it recorded would never start
+	 * (issue #277). False if the database does not tell in a few seconds.
+	 */
+	private async committed(xid: string): Promise<boolean> {
+		for (let delay = 100; ; delay *= 2) {
+			const status = await this.pool.query('SELECT txid_status($1::bigint) AS status', [xid]).then((r) => r.rows[0]?.status, () => undefined);
+			if (status === 'committed') return true;
+			if (status === 'aborted' || delay > 1600) return false;
+			await new Promise((r) => setTimeout(r, delay)); // under way still, or not to be reached
 		}
 	}
 

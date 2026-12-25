@@ -19,12 +19,14 @@ The same runtime as the TypeScript SDK's (sdk/ts/src/embedded.ts).
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import dataclasses
 import json
 import logging
 import os
 import re
 import secrets
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -245,10 +247,16 @@ class Embedded:
         self._running: dict[str, TaskContext] = {}
         self._reached: dict[str, int] = {}
         self._busy: set[asyncio.Future[Any]] = set()
+        # Transactions under way (_process_report), whoever asked for them.
+        self._transactions: set[asyncio.Future[Any]] = set()
         self._renewal: asyncio.Task[None] | None = None
         self._last_sweep = 0
         self._unlisten: Callable[[], Awaitable[None]] | None = None
         self._closed = False
+        # No real step starts here any more (stop): its intent is not recorded.
+        self._stopping = False
+        # Done once closed: the handlers that run are left behind (_handle).
+        self._left: asyncio.Future[None] | None = None
         # Draining (Kairo.drain): no timer is armed here and no sweep runs;
         # the steps already dispatched run to their end.
         self._draining = False
@@ -277,6 +285,7 @@ class Embedded:
         self._admitted_at_once: dict[str, Callable[[Result], None]] = {}
 
     async def open(self) -> Embedded:
+        self._left = asyncio.get_running_loop().create_future()
         await self.store.init()
         # A process of the same name that stopped: its steps are not running.
         if self._named:
@@ -317,13 +326,14 @@ class Embedded:
         return lambda: self._hooks.discard(hook)
 
     async def idle(self) -> None:
-        """Returns once the work started here (steps, timers that fired) is done."""
+        """Returns once the work started here (steps, timers that fired) is
+        done. A caller that stops waiting does not cancel it (asyncio.wait,
+        not gather)."""
         while True:
-            pending = [f for f in self._busy if not f.done()]
-            self._busy.difference_update([f for f in self._busy if f.done()])
+            pending = {f for f in self._busy if not f.done()}
             if not pending:
                 return
-            await asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.wait(pending)
 
     def drain(self) -> None:
         """Drains (Kairo.drain): arms no timer here and runs no sweep from now
@@ -335,12 +345,8 @@ class Embedded:
         self._timers.clear()
 
     async def wait_idle(self) -> None:
-        """idle, for a caller that may stop waiting: the work is not cancelled
-        with it (asyncio.wait, not gather)."""
-        while True:
-            pending = {f for f in self._busy if not f.done()}
-            if not pending:
-                return
+        """idle, and the transactions under way, with the steps they start."""
+        while pending := {f for f in self._busy | self._transactions if not f.done()}:
             await asyncio.wait(pending)
 
     def _plan(self, name: str) -> dict[str, Any] | None:
@@ -764,19 +770,31 @@ class Embedded:
         if prune is not None:
             await prune(REMOVE_PER_TICK)
 
-    async def close(self) -> None:
-        """Stops, as a process that stops: no new step starts, timers are
-        dropped (they stay in the database), steps running here are told to
-        stop. Returns once what this runtime was writing is written."""
-        self._closed = True
+    def stop(self) -> None:
+        """Begins to stop: no new step starts here, and timers are dropped
+        (they stay in the database). A real step whose intent is recorded
+        already still starts: recorded as one that may have run, it would
+        wait for review though it never did (issue #277). The steps running
+        here go on until close."""
+        self._stopping = True
         for h in self._timers.values():
             h.cancel()
         self._timers.clear()
+
+    async def close(self) -> None:
+        """Stops, as a process that stops (stop). The handlers running here
+        are told to stop and left behind, not waited for: one may never
+        return (ADR 0059, 0073). Returns once what this runtime was writing
+        is written; nothing of a handler left behind is written after."""
+        self.stop()
+        self._closed = True
+        if self._left is not None and not self._left.done():
+            self._left.set_result(None)
         for ctx in self._running.values():
             ctx.cancelled.set()
         self._running.clear()
         self._renew()
-        await self.idle()
+        await self.wait_idle()
         if self._unlisten is not None:
             await self._unlisten()
         if self._live is not None:
@@ -873,6 +891,7 @@ class Embedded:
             return
         if self._renewal is not None:
             self._renewal.cancel()
+            self._track(self._renewal)  # what it was writing is written before close returns
             self._renewal = None
 
     async def _stuck(self, run_id: str, aw: Awaitable[Any]) -> bool:
@@ -1033,6 +1052,38 @@ class Embedded:
         shared_rates: list[SharedRateSettlement] | None = None,
         when: Callable[[RunRow | None], bool] | None = None,
     ) -> dict[str, Any]:
+        """_transact, not cut short once its transaction is decided: a caller
+        cancelled then gets its CancelledError after the commit is carried
+        out. Cut off in between, a real step would have its intent recorded
+        and its handler never started (issue #277). close waits for it. A
+        store that never waits (SQLite) is done with it at once (eager_start)."""
+        decided = asyncio.Event()
+        tx = asyncio.Task(self._transact(decided, run_id, gen, events, begin, shared_rates, when),
+                          loop=asyncio.get_running_loop(), eager_start=True)
+        if tx.done():
+            return tx.result()
+        self._transactions.add(tx)
+        tx.add_done_callback(self._transactions.discard)
+        cut: asyncio.CancelledError | None = None
+        while not tx.done():
+            try:
+                await asyncio.wait({tx})
+            except asyncio.CancelledError as e:
+                cut = e
+                if not decided.is_set():
+                    tx.cancel()
+        if cut is None:
+            return tx.result()
+        if not tx.cancelled() and tx.exception() is None and begin is not None and begin["drive"]:
+            # Started, and its caller will not drive it: left to the next tick.
+            self._background(self.end_drive(run_id, begin["drive"], True, generation=tx.result()["generation"]),
+                             "kairo: run %s: ending its drive lease", run_id)
+        raise cut
+
+    async def _transact(
+        self, decided: asyncio.Event, run_id: str, gen: str, events: list[dict[str, Any]], begin: dict[str, Any] | None,
+        shared_rates: list[SharedRateSettlement] | None, when: Callable[[RunRow | None], bool] | None,
+    ) -> dict[str, Any]:
         """Applies events to run_id in one transaction, then carries out the
         commands. With begin, a new run of its plan (or the existing one: the
         answer says which, and "generation" is the run's).
@@ -1040,13 +1091,15 @@ class Embedded:
         gen is the generation of the run the events are for (ADR 0097): they
         apply to that run only, checked in the same transaction; ANY_RUN for
         whichever run has the id; "" (work that carries none) for no run.
-        Work for another run changes nothing of it: StaleRunError."""
+        Work for another run changes nothing of it: StaleRunError. decided is
+        set as what the transaction writes is settled."""
         start = begin["plan"] if begin is not None else None
         # Steps admitted at once, in any try of the transaction below: given
         # back unless carried out.
         admitted: dict[str, Callable[[Result], None]] = {}
 
         def change(row: RunRow | None) -> Changes[dict[str, Any]]:
+            decided.set()
             # A step's outcome ends its lease; a stale one only if no attempt of
             # its step is out now, as the lease then is a newer attempt's (issue
             # #192 review).
@@ -1150,7 +1203,8 @@ class Embedded:
                     commands.append(c)
                     # A real step's intent, committed with what dispatched it if
                     # it passes its limits at once; else once it does (ADR 0085).
-                    if c["kind"] == "dispatch" and c.get("effect") == "real":
+                    # None once the runtime stops: the step does not start here.
+                    if c["kind"] == "dispatch" and c.get("effect") == "real" and not self._stopping:
                         k = f"{c['act']}\0{c.get('attempt', 0)}"
                         if self.admit_now is not None and k not in admitted:
                             finish = self.admit_now(run_id, c)
@@ -1238,7 +1292,7 @@ class Embedded:
                 finish(Result())
             raise
         run_gen = out["generation"]
-        carried = set() if self._closed else {f"{c['act']}\0{c.get('attempt', 0)}" for c in out["commands"] if c.get("intent")}
+        carried = {f"{c['act']}\0{c.get('attempt', 0)}" for c in out["commands"] if c.get("intent")}
         for k, finish in admitted.items():
             if k in carried:
                 self._admitted_at_once[f"{run_id}\0{run_gen}\0{k}"] = finish
@@ -1256,6 +1310,8 @@ class Embedded:
             mark.on = True
         report = {"existing": bool(out["existing"]), "applied": bool(out["applied"]), "generation": run_gen}
         if self._closed:
+            for c in out["commands"]:
+                self._carry_out(run_id, run_gen, c)
             return report
         row = out["row"]
         if out["started"] and row is not None:
@@ -1292,9 +1348,11 @@ class Embedded:
         is another (ADR 0097)."""
         kind = c["kind"]
         if kind == "dispatch":
+            if self._stopping and not c.get("intent"):
+                return  # not started here: its lease expires, and it is taken up
             self._background(self._dispatch(run_id, gen, c), "kairo: run %s: applying a step's outcome", run_id)
         elif kind == "timer":
-            if self._manual_timers or self._draining:
+            if self._manual_timers or self._draining or self._stopping:
                 return  # fired by tick only, or by another process
             key = f"{run_id}\0{gen}\0t{c['timer']}"
             old = self._timers.pop(key, None)
@@ -1325,6 +1383,8 @@ class Embedded:
             return
         key = f"{run_id}\0{gen}\0{c['act']}"
         ctx = TaskContext(lambda _d: None)
+        if self._closed:
+            ctx.cancelled.set()  # close told those running before
         self._running[key] = ctx
         self._renew()
         task = Task(
@@ -1355,14 +1415,16 @@ class Embedded:
                         # A real step dispatched without its intent: recorded now
                         # that it passed, before it acts (ADR 0085, invariant 4).
                         try:
-                            recorded = (await self._process_report(run_id, gen, [{"kind": "intent", "at": self.now(), "act": c["act"], "attempt": c.get("attempt", 0)}]))["applied"]
+                            recorded = (await self._process_report(run_id, gen, [{"kind": "intent", "at": self.now(), "act": c["act"], "attempt": c.get("attempt", 0)}],
+                                                                   when=lambda _row: not self._stopping))["applied"]
                         except StaleRunError:
                             recorded = False  # the step is an earlier run's (ADR 0097)
                         except BaseException:
                             got(Result())
                             raise
                         if not recorded:
-                            # Cancelled meanwhile, or taken up elsewhere: not this attempt's to run.
+                            # Cancelled meanwhile, taken up elsewhere, or the
+                            # runtime stops: not this attempt's to run here.
                             got(Result())
                             self._running.pop(key, None)
                             self._renew()
@@ -1382,7 +1444,10 @@ class Embedded:
                 release = got
                 self._observe(Observation(STEP_STARTED, **step))
                 began = time.monotonic()
-                res = await asyncio.to_thread(self.handler, task, ctx)
+                handled = await self._handle(task, ctx, c.get("effect") == "real")
+                if handled is None:
+                    began = 0.0  # left behind: its outcome is not known here
+                res = handled or Result()
         except Exception as e:  # a handler bug is the step's definite failure
             res = Result(error=f"{type(e).__name__}: {e}", error_type=type(e).__name__)
         finally:
@@ -1391,7 +1456,7 @@ class Embedded:
         if began:
             # It ran (not stopped waiting for a slot).
             self._observe(Observation(STEP_FINISHED, **step, status=step_status(res), error=res.error, duration=time.monotonic() - began))
-        if self._closed:
+        if self._closed and not began:
             self._running.pop(key, None)
             self._renew()
             return
@@ -1409,7 +1474,7 @@ class Embedded:
             return
         event = _outcome(res, c["act"], c.get("attempt", 0), self.now())
         delay = 0.1
-        while not self._closed:
+        while True:
             try:
                 await self._process(run_id, gen, [event], shared_rates=[res.shared_rate] if res.shared_rate is not None else [])
                 break
@@ -1420,11 +1485,45 @@ class Embedded:
                     self._running.pop(key, None)
                     self._renew()
                     raise
+                if self._closed:
+                    self.logger.warning("kairo: run %s: a step outcome is not recorded, the runtime closes: %s", run_id, e)
+                    break
                 self.logger.warning("kairo: run %s: retrying a step outcome: %s", run_id, e)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 5.0)
         self._running.pop(key, None)
         self._renew()
+
+    async def _handle(self, task: Task, ctx: TaskContext, real: bool) -> Result | None:
+        """Runs the handler on a thread: its result, or None if the runtime
+        closes first, and leaves it behind. A real step's intent is recorded
+        by now: one no thread of the pool has taken yet gets its own, so that
+        it does start (issue #277)."""
+        assert self._left is not None
+        taken = threading.Lock()  # by the first thread that comes, for good
+        in_time = False  # ended before close could tell it to stop: its outcome stands
+
+        def once() -> Result | None:
+            nonlocal in_time
+            assert self.handler is not None
+            if not taken.acquire(blocking=False):
+                return None
+            try:
+                return self.handler(task, ctx)
+            finally:
+                in_time = not self._closed
+
+        call = asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, once)
+        await asyncio.wait({call, self._left}, return_when=asyncio.FIRST_COMPLETED)
+        if in_time:
+            return await call  # ended, or about to hand its result over
+        if call.done():
+            call.exception()  # retrieved; what it did when told to stop is not known here
+            return None
+        call.cancel()
+        if real:
+            threading.Thread(target=contextvars.copy_context().run, args=(once,), daemon=True).start()
+        return None
 
     async def next_wake(self) -> int | None:
         """When something is next to do: the earliest timer or lease expiry (ADR 0053)."""

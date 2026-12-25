@@ -136,7 +136,11 @@ export class Embedded {
 	private readonly reached = new Map<string, number>();
 	/** Work started by this runtime (steps, timers): close waits for it. */
 	private readonly busy = new Set<Promise<unknown>>();
+	/** Transactions under way, whoever began them: each may start a step (quiet). */
+	private readonly writing = new Set<Promise<unknown>>();
 	private closed = false;
+	/** No real step starts here any more (stop). */
+	private stopping = false;
 	/** Draining (Kairo.drain): no timer is armed here and no sweep runs; the steps already dispatched run to their end. */
 	private draining = false;
 	readonly owner: string;
@@ -246,6 +250,11 @@ export class Embedded {
 		while (this.busy.size > 0) await Promise.allSettled([...this.busy]);
 	}
 
+	/** idle, and no transaction is under way either: no step is about to start. */
+	async quiet(): Promise<void> {
+		while (this.busy.size + this.writing.size > 0) await Promise.allSettled([...this.busy, ...this.writing]);
+	}
+
 	/**
 	 * Drains (Kairo.drain): arms no timer here and runs no sweep from now
 	 * on, and drops the timers armed here: they stay in the database, for a
@@ -255,6 +264,17 @@ export class Embedded {
 		this.draining = true;
 		for (const t of this.timers.values()) clearTimeout(t);
 		this.timers.clear();
+	}
+
+	/**
+	 * Begins to stop (Kairo.close): as drain, and no step starts here from
+	 * now on, but one whose intent is recorded already: that one always
+	 * does, so that none is taken for one that may have run when it never
+	 * did (issue #277). Those that run go on until close.
+	 */
+	stop(): void {
+		this.stopping = true;
+		this.drain();
 	}
 
 	/** Registers node specs and the handler that runs their steps here. */
@@ -477,6 +497,11 @@ export class Embedded {
 	 * now, under that run); gen "": read with the check.
 	 */
 	async resumeReached(runId: string, parentGen = '', gen = ''): Promise<void> {
+		if (this.stopping) return; // the next process's to resume
+		await this.track(this.resume(runId, parentGen, gen), this.writing);
+	}
+
+	private async resume(runId: string, parentGen: string, gen: string): Promise<void> {
 		if (!gen || parentGen) {
 			const row = await this.store.get(runId);
 			if (!row) return;
@@ -669,7 +694,7 @@ export class Embedded {
 		// Of runs made before generations: given theirs first, and read again (ADR 0097).
 		if (await this.adoptRuns(leases.filter((l) => !l.generation).map((l) => l.run))) leases = await this.store.expiredLeases(this.now(), 1000);
 		for (const l of leases) {
-			if (this.closed) return;
+			if (this.stopping) return;
 			// A workflow's driver stopped (ADR 0059).
 			const p = l.act === 0
 				? this.advance(l.run, async () => { await this.lostDrive?.(l); })
@@ -680,7 +705,7 @@ export class Embedded {
 		let timers = await this.store.dueTimers(this.now(), 1000);
 		if (await this.adoptRuns(timers.filter((t) => !t.generation).map((t) => t.run))) timers = await this.store.dueTimers(this.now(), 1000);
 		for (const t of timers) {
-			if (this.closed) return;
+			if (this.stopping) return;
 			if (await this.stuck(t.run, this.fire(t))) await this.putOff(t);
 		}
 		// Finished trees past the time they are kept (ADR 0054).
@@ -844,20 +869,39 @@ export class Embedded {
 
 	/**
 	 * Stops, as a process that stops: no new step starts, timers are
-	 * dropped (they stay in the database), steps running here are aborted.
-	 * Returns once what this runtime was writing is written.
+	 * dropped (they stay in the database), steps running here are aborted
+	 * and left behind (untilClosed). Returns once what this runtime was
+	 * writing is written.
 	 */
 	async close(): Promise<void> {
+		this.stop();
 		this.closed = true;
-		for (const t of this.timers.values()) clearTimeout(t);
-		this.timers.clear();
 		for (const a of this.running.values()) a.abort();
 		this.running.clear();
+		for (const leave of this.leaving) leave();
 		this.renew();
-		while (this.busy.size > 0) await Promise.allSettled([...this.busy]);
+		await this.quiet();
 		await this.unlisten?.();
 		await this.live?.close();
 		await this.store.close();
+	}
+
+	/** What gives up each function untilClosed waits for. */
+	private readonly leaving = new Set<() => void>();
+
+	/**
+	 * What p, a function of the application's, comes to; or throws left once
+	 * this runtime closes: it may never answer, and close does not wait for
+	 * it (ADR 0059, 0073).
+	 */
+	untilClosed<T>(p: Promise<T>, left: () => Error): Promise<T> {
+		return new Promise<T>((resolve, reject) => {
+			const leave = () => reject(left());
+			this.leaving.add(leave);
+			if (this.closed) leave();
+			const answered = () => this.leaving.delete(leave);
+			p.then((v) => (answered(), resolve(v)), (e) => (answered(), reject(e)));
+		});
 	}
 
 	/** This process's liveness mark (ADR 0086), if the store has one. */
@@ -899,9 +943,10 @@ export class Embedded {
 		this.renewal = undefined;
 	}
 
-	private track(p: Promise<unknown>): void {
-		this.busy.add(p);
-		void p.catch(() => {}).finally(() => this.busy.delete(p));
+	private track<T>(p: Promise<T>, among = this.busy): Promise<T> {
+		among.add(p);
+		void p.catch(() => {}).finally(() => among.delete(p));
+		return p;
 	}
 
 	/**
@@ -933,13 +978,21 @@ export class Embedded {
 	 * Records the intent of a real step that passed its limits after it was
 	 * dispatched (ADR 0085): whether it was (not if the step is no longer
 	 * that attempt's, cancelled or taken up elsewhere). gen: the generation
-	 * of the step's run (ADR 0097).
+	 * of the step's run (ADR 0097). Throws, and records nothing, once the
+	 * runtime stops.
 	 */
 	async recordIntent(runId: string, act: number, attempt: number, gen: string): Promise<boolean> {
-		return (await this.processReported(runId, gen, [{ kind: 'intent', at: this.now(), act, attempt }])).applied;
+		const { applied } = await this.processReported(runId, gen, [{ kind: 'intent', at: this.now(), act, attempt }], undefined, [], () => !this.stopping);
+		if (!applied && this.stopping) throw new Error('kairo: the runtime stops');
+		return applied;
 	}
 
-	private async processReported(
+	/** process, telling more. Tracked to its end: a step whose intent it records is then handed over (carryOut). */
+	private processReported(...args: Parameters<Embedded['processNow']>): ReturnType<Embedded['processNow']> {
+		return this.track(this.processNow(...args), this.writing);
+	}
+
+	private async processNow(
 		runId: string,
 		gen: string,
 		events: CoreEvent[],
@@ -957,7 +1010,7 @@ export class Embedded {
 			for (const a of admitted.values()) this.unadmit?.(runId, a.gen, a.c);
 			throw e;
 		}
-		const carried = new Set(this.closed || out.stale ? [] : out.commands.filter((c) => c.intent).map((c) => `${c.act}\0${c.attempt}`));
+		const carried = new Set(out.stale ? [] : out.commands.filter((c) => c.intent).map((c) => `${c.act}\0${c.attempt}`));
 		for (const [k, a] of admitted) if (!carried.has(k)) this.unadmit?.(runId, a.gen, a.c);
 		if (out.stale) {
 			this.logger.warn('kairo: work for an earlier run of the id changed nothing (ADR 0097)', { run: runId });
@@ -983,6 +1036,8 @@ export class Embedded {
 		when?: (row: RunRow | undefined) => boolean,
 	) {
 		return this.store.withRun(runId, (row) => {
+			// Of a drive that stopped with the runtime: it makes nothing more.
+			if (this.stopping && start?.signal?.aborted && !start.submitted) throw new Error('kairo: the runtime stops');
 			// A step's outcome ends its lease; a stale one only if no attempt of
 			// its step is out now, as the lease then is a newer attempt's (issue
 			// #192 review).
@@ -1059,7 +1114,9 @@ export class Embedded {
 					commands.push(c);
 					// A real step's intent, committed with what dispatched it if
 					// it passes its limits at once; else once it does (ADR 0085).
-					if (c.kind === 'dispatch' && c.effect === 'real') {
+					// None once the runtime stops: the step is left as one that
+					// waits for its limits, to start in the next process.
+					if (c.kind === 'dispatch' && c.effect === 'real' && !this.stopping) {
 						const k = `${c.act}\0${c.attempt}`;
 						if (!this.admitNow || admitted.has(k) || this.admitNow(runId, runGen, c)) {
 							if (this.admitNow) admitted.set(k, { c, gen: runGen });
@@ -1142,10 +1199,10 @@ export class Embedded {
 	}
 
 	private afterTransaction(runId: string, out: Awaited<ReturnType<Embedded['transact']>>): { existing: boolean; applied: boolean } {
-		if (this.closed) return { existing: out.existing, applied: out.applied };
 		const row = out.row;
-		if (out.started && row) this.observe({ kind: 'run.started', runId, ...runAttrs(row) });
+		if (out.started && row && !this.closed) this.observe({ kind: 'run.started', runId, ...runAttrs(row) });
 		for (const c of out.commands) this.carryOut(runId, out.generation, c);
+		if (this.closed) return { existing: out.existing, applied: out.applied };
 		// Settled by this transaction (not a run found settled already).
 		if (out.settled && row) {
 			this.observe({ kind: 'run.settled', runId, ...runAttrs(row), status: row.status, ...(row.error ? { error: row.error } : {}) });
@@ -1186,6 +1243,7 @@ export class Embedded {
 		const key = `${runId}\0${gen}\0${c.act ?? 0}`;
 		switch (c.kind) {
 			case 'dispatch':
+				if (this.stopping && !c.intent) return;
 				this.background(this.dispatch(runId, gen, c), "kairo: applying a step's outcome", { run: runId });
 				return;
 			case 'timer': {
@@ -1222,6 +1280,7 @@ export class Embedded {
 		const key = `${runId}\0${gen}\0${c.act}`;
 		const abort = new AbortController();
 		this.running.set(key, abort);
+		if (this.closed) abort.abort();
 		this.renew();
 		const task = {
 			run_id: runId,
@@ -1250,6 +1309,7 @@ export class Embedded {
 					weight = n;
 				} });
 				if (res.dispatchError && isWorkflowRetry(res.dispatchError)) {
+					if (this.stopping) return finishRunning(); // not started, and its intent not recorded
 					this.logger.warn('kairo: admitting a step', { run: runId, err: res.dispatchError });
 					await new Promise<void>((resolve, reject) => {
 						const stopped = () => done(abort.signal.reason);
