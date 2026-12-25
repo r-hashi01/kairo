@@ -432,7 +432,7 @@ func (m *remote) run(ctx context.Context, plan string, input any, runID string, 
 				case "resume_expired":
 					// A call of a workflow past kairod's retention: not made
 					// (ADR 0105). re.runID is the workflow's.
-					return false, &ResumeExpiredError{Workflow: re.runID}
+					return false, &ResumeExpiredError{Workflow: re.runID, why: re.msg}
 				}
 			}
 			if errors.As(err, &re) && re.status == http.StatusTooManyRequests {
@@ -689,7 +689,7 @@ func (m *remote) claim(ctx context.Context, runID string, workflows map[string][
 	if _, err := m.call(ctx, http.MethodPost, "/v1/workflow-drives/claim", body, &out); err != nil {
 		var re *remoteError
 		if errors.As(err, &re) && re.status == http.StatusUnprocessableEntity && re.code == "resume_expired" {
-			return nil, 0, &ResumeExpiredError{Workflow: re.runID} // not driven (ADR 0105)
+			return nil, 0, &ResumeExpiredError{Workflow: re.runID, why: re.msg} // not driven (ADR 0105)
 		}
 		return nil, 0, err
 	}

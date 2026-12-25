@@ -190,11 +190,12 @@ func TestKairodResumePastRetention(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			// run.stuck tells why, whatever the mode's error says.
+			// run.stuck tells why, whatever the mode's error says, with
+			// kairod's reason: which of its cases it is (ADR 0106).
 			why := (&kairo.ResumeExpiredError{Workflow: "p"}).Error()
 			reported := false
 			for _, e := range stuck["p"] {
-				reported = reported || strings.Contains(e, why)
+				reported = reported || strings.Contains(e, why) && strings.Contains(e, "it started more than IdempotencyTTL ago")
 			}
 			if !reported {
 				t.Fatalf("run.stuck not reported for p's resume refused: %q", stuck["p"])
