@@ -179,7 +179,8 @@ var ErrParentUnavailable = errors.New("kairo: parent workflow is unavailable")
 // kairod's IdempotencyTTL is not resumed (not driven, and no new call made
 // for it): a call it made may have finished and its record gone, and would
 // run again. It started earlier (ADR 0105), or kairod's records hold no
-// start time for it (ADR 0106); the error says which. The workflow is left running, stopped; it is not failed.
+// start time for it (ADR 0106); the error says which. The workflow is left
+// running, stopped; it is not failed.
 // Run in suspend mode gives it with ErrSuspended (ErrStopped otherwise).
 var ErrResumeExpired = errors.New("kairo: the workflow is not known to have started within kairod's retention, and is not resumed")
 

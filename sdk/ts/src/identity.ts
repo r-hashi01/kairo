@@ -58,8 +58,9 @@ export function refused(e: unknown): e is RequestMismatchError | RequestUnverifi
  * retention (-idempotency-ttl), by kairod's own clock, and is not resumed:
  * neither driven, nor any new call made for it, as a call whose record is gone
  * would be made, and act, again. It started earlier (ADR 0105), or kairod's
- * records hold no start time for it (ADR 0106); the message says which. It is not failed: it stays running,
- * until it is cancelled. Which call's record is gone, if any, is not known.
+ * records hold no start time for it (ADR 0106); the message says which. It is
+ * not failed: it stays running, until it is cancelled. Which call's record is
+ * gone, if any, is not known.
  * Not a ResultLostError: no result was lost for certain.
  */
 export class ResumeExpiredError extends Error {
