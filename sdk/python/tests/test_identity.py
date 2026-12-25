@@ -1742,7 +1742,9 @@ class Hooked:
             return fn(row)
 
         out = await self.inner.with_run(id, seen)
-        if found[0] and id == self.id and self.armed and self._ours():
+        # The submission's transaction runs in a task of its own (issue #277);
+        # it is the first of those it starts to find the run.
+        if found[0] and id == self.id and self.armed and (self.anyone or SUBMISSION.get()):
             if not self.after_read:
                 self.armed = False
                 self._mark("the transaction")

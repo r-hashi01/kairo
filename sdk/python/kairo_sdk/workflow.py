@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import datetime
 import decimal
 import hashlib
@@ -35,7 +36,7 @@ import time
 import urllib.parse
 import uuid
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -869,6 +870,8 @@ class Kairo:
         # The stops of the workflows driven here: set when the process closes.
         self._stops: set[asyncio.Future[None]] = set()
         self._stops_by_id: dict[str, asyncio.Future[None]] = {}
+        # The calls workflow functions are making here, and the task each is made in.
+        self._calls: dict[asyncio.Future[None], asyncio.Task[Any] | None] = {}
         self._cancel_requests: dict[str, asyncio.Future[bool]] = {}
         self._tree_cancellations: dict[str, int] = {}
         # Closing: calls interrupted now go on in kairo, to be resumed (not cancelled).
@@ -1201,8 +1204,17 @@ class Kairo:
 
     async def close(self) -> None:
         """Stops serving actions and driving workflows, as a process that stops
-        does: the workflows it drove stay unfinished in kairo, to be resumed."""
+        does: the workflows it drove stay unfinished in kairo, to be resumed.
+        A real step that started and is cut off waits for review in the next
+        process (drain first to avoid it); one that did not start is started
+        there. A workflow function or a handler that does not end is not
+        waited for: it is told to stop and left behind, and nothing is
+        written for it any more. Not to be awaited by a workflow function,
+        which it cancels. A run, signal or tick of the application's own
+        under way is stopped, not waited for."""
         self._closing = True
+        if self._rt is not None:
+            self._rt.stop()
         if self._stop_hook is not None:
             self._stop_hook()
         if self._life is not None:
@@ -1213,6 +1225,13 @@ class Kairo:
         # process to take up (ADR 0059).
         waits = [*self._drives, *self._redrives] + [f for f in (self._sweeper, self._owner_watch) if f is not None]
         await asyncio.gather(*waits, return_exceptions=True)
+        # A function that does not end is left behind; a call it still has
+        # under way is not, so that nothing is written for it after.
+        while self._rt is not None and self._calls:
+            for task in self._calls.values():
+                if task is not None:
+                    task.cancel()
+            await asyncio.wait(list(self._calls))
         await self.backend.close()
         if self._metrics is not None:
             self._metrics.close()
@@ -1281,6 +1300,17 @@ class Kairo:
                 if not self._redrives:
                     return
             await asyncio.gather(*list(self._redrives), return_exceptions=True)
+
+    @contextlib.contextmanager
+    def _calling(self) -> Iterator[None]:
+        """Around a call a workflow function makes, for close to end it."""
+        ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._calls[ended] = asyncio.current_task()
+        try:
+            yield
+        finally:
+            del self._calls[ended]
+            _set(ended)
 
     def _redrive(self, id: str) -> None:
         """Drives workflow id on (again, if it is being driven now): in suspend
@@ -3296,6 +3326,10 @@ class Context:
             return await self._replay.read(run_id, "call", plan[len(PLAN_CALL) :], q, input)
         if self._stop.done():
             raise StoppedError(f"call {run_id}: stopped before it started")
+        with self._k._calling():
+            return await self._judged(plan, root, input, run_id, destination, text)
+
+    async def _judged(self, plan: str, root: dict[str, Any] | None, input: Any, run_id: str, destination: str, text: str) -> Any:
         if self._div is None:
             return await self._call(plan, root, input, run_id, destination, text)
         if plan.startswith(PLAN_WAIT):
@@ -3377,6 +3411,12 @@ class Context:
         run_id = self._next("kairo.workflow/" + name, value)
         if self._replay is not None:
             return await self._replay.read(run_id, "workflow", name, new_request(REQUEST_WORKFLOW, name, None, text), value)
+        if self._stop.done():
+            raise StoppedError(f"workflow {run_id}: stopped before it started")
+        with self._k._calling():
+            return await self._workflow(name, value, run_id, text)
+
+    async def _workflow(self, name: str, value: Any, run_id: str, text: str) -> Any:
         if self._div is None:
             return await self._k._run_child_as(name, value, run_id, self.id, self, text)
         await self._div.enter(run_id, "effect")
