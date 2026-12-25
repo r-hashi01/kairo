@@ -702,8 +702,9 @@ export class Kairo {
 	private draining = false;
 	/** The embedded runtime, when that is the backend (drive leases, ADR 0059). */
 	private readonly rt?: Embedded;
-	/** Wait mode: workflows driven in the background here (by driveKey), and their drives. */
+	/** Wait mode: workflows driven in the background here (by driveKey). */
 	private readonly owned = new Set<string>();
+	/** What close waits for: those drives, and what else writes with no caller to wait for it (hold). */
 	private readonly background = new Set<Promise<void>>();
 	/** Ends with the process (close): what waits in it stops. */
 	private readonly life = new AbortController();
@@ -881,7 +882,7 @@ export class Kairo {
 			// up at once, without waiting for their leases (ADR 0086).
 			this.ownerTimer = setInterval(() => {
 				if (this.closing || this.draining) return;
-				rt.checkOwners().then((took) => took && sweep(), (e) => this.logger.warn('kairo: checking owners', { err: e }));
+				this.hold(rt.checkOwners()).then((took) => took && sweep(), (e) => this.logger.warn('kairo: checking owners', { err: e }));
 			}, rt.ownerCheckMs);
 			this.ownerTimer.unref?.();
 		}
@@ -890,9 +891,16 @@ export class Kairo {
 	/**
 	 * Stops serving actions and driving workflows, as a process that stops
 	 * does: the workflows it drove stay unfinished in kairo, to be resumed.
+	 * Embedded: no real step starts from now on, but one whose intent is
+	 * recorded already; that one always does, told to stop. The handlers and
+	 * workflow functions still running are left behind, however long they
+	 * take (drain waits for the handlers), and what they come to is not
+	 * recorded. Nothing here writes in the background once this returns; a
+	 * run, signal or tick the application called is not waited for.
 	 */
 	async close(): Promise<void> {
 		this.closing = true;
+		this.rt?.stop();
 		this.stopHook?.();
 		clearInterval(this.sweepTimer);
 		clearInterval(this.ownerTimer);
@@ -951,7 +959,7 @@ export class Kairo {
 		rt?.drain();
 		for (const a of this.driving) a.abort(); // stops at its next call; its drive lease is handed over
 		const signal = opts.signal;
-		const idle = rt ? rt.idle() : (async () => {
+		const idle = rt ? rt.quiet() : (async () => {
 			this.logger.info?.('kairo: draining kairod worker', {
 				worker_tasks: this.backend instanceof HttpBackend ? this.backend.inflight : 0,
 				workflow_drives: this.driving.size,
@@ -976,6 +984,13 @@ export class Kairo {
 		} finally {
 			signal.removeEventListener('abort', stop);
 		}
+	}
+
+	/** Has close wait for p, which writes with no caller to wait for it. */
+	private hold<T>(p: Promise<T>): Promise<T> {
+		const ended: Promise<void> = p.then(() => {}, () => {}).finally(() => this.background.delete(ended));
+		this.background.add(ended);
+		return p;
 	}
 
 	private waitForDrives(): Promise<void> {
@@ -1190,8 +1205,8 @@ export class Kairo {
 		} };
 		let result: Result;
 		try {
-			if (def.url) result = await this.callRemote(task, def, input);
-			else result = { output: (await def.handler(input, taskContext)) ?? null };
+			const answer = (async (): Promise<Result> => (def.url ? this.callRemote(task, def, input) : { output: (await def.handler(input, taskContext)) ?? null }))();
+			result = await (this.rt ? this.rt.untilClosed(answer, () => new UnknownOutcomeError('the process closed before the step ended')) : answer);
 		} catch (e) {
 			result = failure(e);
 		}
@@ -1926,7 +1941,7 @@ export class Kairo {
 		const key = driveKey(id, gen);
 		if (this.owned.has(key) || this.closing) return;
 		this.owned.add(key);
-		const p: Promise<void> = this.drive(id, gen, name, input, parent, token)
+		void this.hold(this.drive(id, gen, name, input, parent, token)
 			.then(
 				() => {},
 				(e) => {
@@ -1939,11 +1954,7 @@ export class Kairo {
 					this.logger.warn('kairo: driving a workflow', { workflow: id, err: e });
 				},
 			)
-			.finally(() => {
-				this.owned.delete(key);
-				this.background.delete(p);
-			});
-		this.background.add(p);
+			.finally(() => this.owned.delete(key)));
 	}
 
 	/**
@@ -2709,7 +2720,8 @@ export class Kairo {
 			// id (ADR 0103).
 			return this.drive(id, made.generation ?? '', name, JSON.parse(text), ctx.id, 0);
 		}
-		return this.runAs(name, JSON.parse(text), id, { id: ctx.id, gen: ctx.gen, signal: ctx.signal, cancelled: ctx.cancelled, text });
+		// Close stops the parent's drive, which leaves this one behind.
+		return this.hold(this.runAs(name, JSON.parse(text), id, { id: ctx.id, gen: ctx.gen, signal: ctx.signal, cancelled: ctx.cancelled, text }));
 	}
 }
 
