@@ -242,7 +242,7 @@ func TestReachIsPublishedOnceChecked(t *testing.T) {
 			// call (and published its reach), or finished w (then no reach
 			// matters). A reach published means some drive's check of the
 			// call committed first: none is published before a check.
-			if ok, err := k.rt.mayAdvance(ctx, pay); ok && checks.Load() == 0 {
+			if ok, err := k.rt.mayAdvance(ctx, pay, false); ok && checks.Load() == 0 {
 				t.Fatalf("before its check: may advance %v, %v, though no drive's check of the call committed", ok, err)
 			}
 			release()
@@ -275,7 +275,7 @@ func TestReachIsPublishedOnceChecked(t *testing.T) {
 			if publishedRefused.Load() {
 				t.Fatal("refused: the reach was published in the transaction that refused the call")
 			}
-			if ok, err := k.rt.mayAdvance(ctx, pay); ok || !errors.Is(err, errParentNotReached) {
+			if ok, err := k.rt.mayAdvance(ctx, pay, false); ok || !errors.Is(err, errParentNotReached) {
 				t.Fatalf("refused: may advance %v, %v", ok, err)
 			}
 			// A call made (by another run): reached, while it is out.
@@ -291,7 +291,7 @@ func TestReachIsPublishedOnceChecked(t *testing.T) {
 			}
 			// Published once its transaction committed, before its step was
 			// carried out: so while the step runs.
-			if ok, err := k.rt.mayAdvance(ctx, made); !ok {
+			if ok, err := k.rt.mayAdvance(ctx, made, false); !ok {
 				t.Fatalf("a call made, its step running: may advance %v, %v (its reach is not published)", ok, err)
 			}
 			open()

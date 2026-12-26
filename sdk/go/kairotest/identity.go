@@ -131,10 +131,10 @@ func (s *checkedStore) WithRun(ctx context.Context, id string, fn func(*kairo.Ru
 }
 
 // The store's other writes, serialized with the transactions.
-func (s *checkedStore) RenewLeases(ctx context.Context, owner string, until int64) error {
+func (s *checkedStore) RenewLeases(ctx context.Context, owner string, until int64, drives []string) error {
 	s.c.mu.Lock()
 	defer s.c.mu.Unlock()
-	return s.Store.RenewLeases(ctx, owner, until)
+	return s.Store.RenewLeases(ctx, owner, until, drives)
 }
 
 func (s *checkedStore) ExpireLeases(ctx context.Context, owner string, now int64) error {

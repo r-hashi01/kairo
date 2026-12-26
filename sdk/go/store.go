@@ -116,7 +116,32 @@ type Changes struct {
 	// ParentGeneration, that have none take it in the same transaction:
 	// kept while the run is (removed with it), they are its.
 	AdoptGeneration bool
-	SetLeases       []LeaseRow
+	// SetLeases are written over the leases there, of the same generation.
+	// The drive lease (act 0) of another run than the one changed is
+	// different: the run settled, and its parent is to be driven on (ADR
+	// 0107). Not held (none, or its Owner empty), it is left with no Owner,
+	// Attempt 0 and l.Until, or its own Until if earlier. Held, by whomever,
+	// expired or not, only its Attempt changes, to l.Attempt: that drive, as
+	// it ends, sees that a run settled meanwhile (EndDrive). So does each drive lease held on a
+	// workflow above that parent, whose replay drives the parent within its
+	// own. A store that locks rows locks these from the parent up, and
+	// RenewLeases must not wait for one while it has others locked.
+	SetLeases []LeaseRow
+	// ReadBy, if set, is the drive lease (Run, Generation, Owner) of a
+	// replay that is sure to read that the run settled. If that owner still
+	// holds it, read in this transaction once the run's row is locked, the
+	// parent's lease in SetLeases is left out, and Read set (ADR 0107): but
+	// every other lease held on that parent and above it is noted as in
+	// SetLeases, for its replay may have missed it. A
+	// store that knows nothing of it writes the lease each time. The replay
+	// of a process that took the lease over finds the run by WithRun, and so
+	// waits for the transactions on it that did not see the lease move.
+	ReadBy *LeaseRow
+	// ReadNested: that parent is a child itself. Else ReadBy's is the only
+	// lease there is to look at.
+	ReadNested bool
+	// Read is set by the store: ReadBy was found held.
+	Read bool
 	// EndLeases: steps (acts) whose leases end; their outcome is in. Only
 	// leases of Generation end (ADR 0097).
 	EndLeases []uint32
@@ -258,7 +283,11 @@ type Store interface {
 	// Recoverable returns this run's expired step leases and due timers. A
 	// parent replay calls it when it reaches the same child again (ADR 0062).
 	Recoverable(ctx context.Context, run string, now int64) ([]LeaseRow, []TimerRow, error)
-	RenewLeases(ctx context.Context, owner string, until int64) error
+	// RenewLeases has owner hold its leases until until: its steps', and the
+	// drive leases (act 0) of the workflows in drives, those it drives now.
+	// Another drive lease in its name nobody drives (its claim, or its end,
+	// failed): it expires, and is taken up (ADR 0107).
+	RenewLeases(ctx context.Context, owner string, until int64, drives []string) error
 	// ExpireLeases ends owner's leases now (a process that knows its
 	// earlier self stopped).
 	ExpireLeases(ctx context.Context, owner string, now int64) error
@@ -273,7 +302,8 @@ type Store interface {
 	// limit; returns how many.
 	RemoveFinished(ctx context.Context, cutoff int64, limit int) (int, error)
 	// ClaimDrive sets the drive lease l (act 0) unless another owner holds
-	// it unexpired at now; ok says whether it did (ADR 0059). Only for the
+	// it unexpired at now; ok says whether it did (ADR 0059). One of no owner
+	// and Attempt 0 nobody holds (Changes.SetLeases). Only for the
 	// run of l.Generation, checked in the same statement; a lease of
 	// another generation is an earlier run's, and does not hold it (ADR
 	// 0097).
@@ -281,6 +311,9 @@ type Store interface {
 	// EndDrive ends the drive lease l (Run, Owner, Attempt: its token, and
 	// Generation, all as held): it is removed, or (resume) left expired at
 	// now, owned by none (renewals do not touch it), for a tick to take up.
+	// If the owner holds it with another Attempt, a run settled during the
+	// drive (Changes.SetLeases): it is left expired in either case, with
+	// Attempt 0 (ADR 0107).
 	EndDrive(ctx context.Context, l LeaseRow, now int64, resume bool) error
 	// List returns root runs (no parent) in creation order (ADR 0059).
 	List(ctx context.Context, f ListFilter) ([]RunRow, error)
@@ -360,8 +393,8 @@ func (s retryStore) Recoverable(ctx context.Context, run string, now int64) ([]L
 	l, t, err := s.Store.Recoverable(ctx, run, now)
 	return l, t, storeRetry(ctx, err)
 }
-func (s retryStore) RenewLeases(ctx context.Context, owner string, until int64) error {
-	return storeRetry(ctx, s.Store.RenewLeases(ctx, owner, until))
+func (s retryStore) RenewLeases(ctx context.Context, owner string, until int64, drives []string) error {
+	return storeRetry(ctx, s.Store.RenewLeases(ctx, owner, until, drives))
 }
 func (s retryStore) ExpireLeases(ctx context.Context, owner string, now int64) error {
 	return storeRetry(ctx, s.Store.ExpireLeases(ctx, owner, now))

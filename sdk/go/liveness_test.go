@@ -79,11 +79,11 @@ func (s *liveStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*C
 	return s.MemStore.WithRun(ctx, id, fn)
 }
 
-func (s *liveStore) RenewLeases(ctx context.Context, owner string, until int64) error {
+func (s *liveStore) RenewLeases(ctx context.Context, owner string, until int64, drives []string) error {
 	if s.dead.Load() {
 		return errStopped
 	}
-	return s.MemStore.RenewLeases(ctx, owner, until)
+	return s.MemStore.RenewLeases(ctx, owner, until, drives)
 }
 
 func (s *liveStore) ExpiredLeases(ctx context.Context, now int64, limit int) ([]LeaseRow, error) {

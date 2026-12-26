@@ -26,6 +26,9 @@ type Context struct {
 	id string
 	// gen is the generation of the run of id driven (ADR 0097; embedded).
 	gen string
+	// drive is the drive the replay runs in: of the workflow, or, driven
+	// within a replay of its parent, of that one (embedded).
+	drive *driveHold
 	// kairodGen: on kairod, the generation of the run driven, sent as the
 	// parent generation of the runs it makes or reaches (ADR 0103).
 	kairodGen string
@@ -55,6 +58,49 @@ type Context struct {
 	// calls are those the function has under way, if Close may leave it
 	// behind (callOrLeave); nil otherwise.
 	calls *callsUnderWay
+}
+
+// driveHold is a drive under way, and its lease (Run, Generation).
+type driveHold struct {
+	lease LeaseRow
+	child bool // the workflow driven is a child
+	mu    sync.Mutex
+	// stopped: a call ended with the drive, its caller or the process, and
+	// failed: with a transient error. The function may hide either: Parallel
+	// answers ErrSuspended if a branch before that one waits (ADR 0107).
+	stopped bool
+	failed  error
+}
+
+// ended notes that a call, or a child workflow, ended with err.
+func (d *driveHold) ended(err error) {
+	if d == nil || err == nil || errors.Is(err, ErrSuspended) {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch {
+	case retryDrive(err):
+		d.failed = err
+	case errors.Is(err, ErrStopped), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		d.stopped = true
+	}
+}
+
+// hidden is what ended says; a function Close left behind may still add to it.
+func (d *driveHold) hidden() (stopped bool, failed error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stopped, d.failed
+}
+
+// reach is the mark of a replay, in the drive, of a call or child workflow of
+// workflow parent, of generation gen.
+func (d *driveHold) reach(parent, gen string) *reachMark {
+	if d == nil {
+		return &reachMark{gen: gen}
+	}
+	return &reachMark{gen: gen, drive: d.lease, nested: d.child || d.lease.Run != parent}
 }
 
 // callsUnderWay counts the calls a workflow function has under way in the
@@ -284,7 +330,7 @@ func Call[O any](ctx *Context, action string, in any, opts ...CallOption) (_ O, 
 		var zero O
 		return zero, fmt.Errorf("call of %s: %w", action, ErrStopped)
 	}
-	defer func() { ctx.calls.end(ctx.lane, err) }()
+	defer func() { ctx.calls.end(ctx.lane, err); ctx.drive.ended(err) }()
 	var o callOpts
 	for _, option := range opts {
 		option(&o)
@@ -324,7 +370,7 @@ func WaitFor[P any](ctx *Context, name string, opts ...WaitOption) (_ P, err err
 	if !ctx.calls.begin() {
 		return zero, fmt.Errorf("wait for %s: %w", name, ErrStopped)
 	}
-	defer func() { ctx.calls.end(ctx.lane, err) }()
+	defer func() { ctx.calls.end(ctx.lane, err); ctx.drive.ended(err) }()
 	var o waitOpts
 	for _, f := range opts {
 		f(&o)
@@ -374,7 +420,7 @@ func Child[O any](ctx *Context, name string, in any) (_ O, err error) {
 	if !ctx.calls.begin() {
 		return zero, fmt.Errorf("workflow %s: %w", name, ErrStopped)
 	}
-	defer func() { ctx.calls.end(ctx.lane, err) }()
+	defer func() { ctx.calls.end(ctx.lane, err); ctx.drive.ended(err) }()
 	raw, err := json.Marshal(in)
 	if err != nil {
 		return zero, err
@@ -391,7 +437,7 @@ func Child[O any](ctx *Context, name string, in any) (_ O, err error) {
 			out, err = ctx.replay.call(ctx, id, "workflow", name, q, raw)
 		}
 	} else if err = ctx.keepsToRecord(id, true); err == nil {
-		out, err = ctx.k.runChildAs(ctx, name, raw, id, ctx.id, ctx.parentGen(), ctx.cancelled)
+		out, err = ctx.k.runChildAs(ctx, name, raw, id, ctx.id, ctx.parentGen(), ctx.drive, ctx.cancelled)
 		if callRefused(err) && !retryWorkflow(err) {
 			// The child reached was started for another request (ADR 0099),
 			// is not a child of this run, or is not driven here by its
@@ -435,7 +481,7 @@ func Parallel(ctx *Context, fns ...func(ctx *Context) error) error {
 		if ctx.lane != "" {
 			lane = ctx.lane + "." + lane
 		}
-		branch := &Context{Context: ctx.Context, k: ctx.k, id: ctx.id, gen: ctx.gen, kairodGen: ctx.kairodGen, replay: ctx.replay, lane: lane, seen: map[string]int{}, cancelled: ctx.cancelled, root: root, div: ctx.div, calls: ctx.calls}
+		branch := &Context{Context: ctx.Context, k: ctx.k, id: ctx.id, gen: ctx.gen, drive: ctx.drive, kairodGen: ctx.kairodGen, replay: ctx.replay, lane: lane, seen: map[string]int{}, cancelled: ctx.cancelled, root: root, div: ctx.div, calls: ctx.calls}
 		if replayPass {
 			branch.replayPass.Store(true)
 		}
