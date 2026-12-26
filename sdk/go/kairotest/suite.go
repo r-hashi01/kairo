@@ -93,6 +93,9 @@ func Run(t *testing.T, fresh func(t *testing.T) Opener) {
 	} {
 		t.Run(name, func(t *testing.T) { test(t, fresh(t)) })
 	}
+	for name, test := range driveOnTests {
+		t.Run(name, func(t *testing.T) { test(t, fresh(t)) })
+	}
 }
 
 // Parent settlement and an external child start have one durable order: the
@@ -1251,11 +1254,11 @@ func (d *deadStore) WithRun(ctx context.Context, id string, fn func(*kairo.RunRo
 	return d.Store.WithRun(ctx, id, fn)
 }
 
-func (d *deadStore) RenewLeases(ctx context.Context, owner string, until int64) error {
+func (d *deadStore) RenewLeases(ctx context.Context, owner string, until int64, drives []string) error {
 	if d.dead.Load() {
 		return errDead
 	}
-	return d.Store.RenewLeases(ctx, owner, until)
+	return d.Store.RenewLeases(ctx, owner, until, drives)
 }
 
 func (d *deadStore) ExpiredLeases(ctx context.Context, now int64, limit int) ([]kairo.LeaseRow, error) {
@@ -1648,12 +1651,12 @@ type watchedStore struct {
 	renewed, swept *atomic.Int64
 }
 
-func (s *watchedStore) RenewLeases(ctx context.Context, owner string, until int64) error {
+func (s *watchedStore) RenewLeases(ctx context.Context, owner string, until int64, drives []string) error {
 	if s.renewed != nil {
 		for v := s.renewed.Load(); until > v && !s.renewed.CompareAndSwap(v, until); v = s.renewed.Load() {
 		}
 	}
-	return s.Store.RenewLeases(ctx, owner, until)
+	return s.Store.RenewLeases(ctx, owner, until, drives)
 }
 
 func (s *watchedStore) ExpiredLeases(ctx context.Context, now int64, limit int) ([]kairo.LeaseRow, error) {

@@ -479,11 +479,24 @@ func (s *SQLStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*Ch
 				}
 			}
 		}
+		others := false // leases held beside ch.ReadBy
 		if ch.Clear {
-			for _, t := range []string{"timer", "lease"} {
-				if _, err := ex.ExecContext(ctx, s.q(`DELETE FROM `+p+t+` WHERE run = ?`), id); err != nil {
+			if _, err := ex.ExecContext(ctx, s.q(`DELETE FROM `+p+`timer WHERE run = ?`), id); err != nil {
+				return err
+			}
+			del := `DELETE FROM ` + p + `lease WHERE run = ?`
+			if ch.ReadBy != nil && s.dialect == Postgres {
+				// Read with the same statement: no round trip of its own.
+				if others, err = s.readBy(ctx, ex, ch, `ended AS (`+del+`)`, id); err != nil {
 					return err
 				}
+			} else if _, err := ex.ExecContext(ctx, s.q(del), id); err != nil {
+				return err
+			}
+		}
+		if ch.ReadBy != nil && !(ch.Clear && s.dialect == Postgres) {
+			if others, err = s.readBy(ctx, ex, ch, ""); err != nil {
+				return err
 			}
 		}
 		for _, t := range ch.DeleteTimers {
@@ -503,6 +516,18 @@ func (s *SQLStore) WithRun(ctx context.Context, id string, fn func(*RunRow) (*Ch
 			}
 		}
 		for _, l := range ch.SetLeases {
+			if l.Act == 0 && l.Run != id {
+				switch {
+				case !ch.Read:
+					err = s.driveOn(ctx, ex, l)
+				case others:
+					err = s.noteHeld(ctx, ex, l, ch.ReadBy.Run)
+				}
+				if err != nil {
+					return err
+				}
+				continue
+			}
 			// A lease of another generation is not replaced (ADR 0097).
 			if _, err := ex.ExecContext(ctx, s.q(`INSERT INTO `+p+`lease (run, act, attempt, owner, until, generation) VALUES (?, ?, ?, ?, ?, ?)
 				ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until
@@ -915,9 +940,43 @@ func (s *SQLStore) Recoverable(ctx context.Context, run string, now int64) ([]Le
 	return leases, timers, timerRows.Err()
 }
 
-func (s *SQLStore) RenewLeases(ctx context.Context, owner string, until int64) error {
-	_, err := s.db.ExecContext(ctx, s.q(`UPDATE `+s.p+`lease SET until = ? WHERE owner = ?`), until, owner)
-	return err
+func (s *SQLStore) RenewLeases(ctx context.Context, owner string, until int64, drives []string) error {
+	ids, err := json.Marshal(append([]string{}, drives...))
+	if err != nil {
+		return err
+	}
+	lease := s.p + `lease`
+	if s.dialect != Postgres {
+		_, err := s.db.ExecContext(ctx, `UPDATE `+lease+` SET until = ? WHERE owner = ? AND (act <> 0 OR run IN (SELECT value FROM json_each(?)))`, until, owner, string(ids))
+		return err
+	}
+	// It waits for no lease while it holds others (driveOn): those locked
+	// now are left out, and renewed after, each by itself.
+	held := `owner = ? AND (act <> 0 OR run IN (SELECT jsonb_array_elements_text(CAST(? AS jsonb))))`
+	rows, err := s.db.QueryContext(ctx, s.q(`WITH free AS MATERIALIZED (SELECT run, act FROM `+lease+` WHERE `+held+` FOR UPDATE SKIP LOCKED),
+			renewed AS (UPDATE `+lease+` l SET until = ? FROM free WHERE l.run = free.run AND l.act = free.act)
+		SELECT run, act FROM `+lease+` WHERE `+held+` EXCEPT SELECT run, act FROM free`), owner, string(ids), until, owner, string(ids))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var locked []LeaseRow
+	for rows.Next() {
+		var l LeaseRow
+		if err := rows.Scan(&l.Run, &l.Act); err != nil {
+			return err
+		}
+		locked = append(locked, l)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, l := range locked {
+		if _, err := s.db.ExecContext(ctx, s.q(`UPDATE `+lease+` SET until = ? WHERE run = ? AND act = ? AND owner = ?`), until, l.Run, l.Act, owner); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *SQLStore) ExpireLeases(ctx context.Context, owner string, now int64) error {
@@ -1012,6 +1071,100 @@ func (s *SQLStore) RemoveFinished(ctx context.Context, cutoff int64, limit int) 
 	return n, nil
 }
 
+// above is the workflow of its one parameter, and those above it, as rows of
+// (id, depth).
+func (s *SQLStore) above() string {
+	return `above(id, depth) AS (
+			SELECT CAST(? AS TEXT), 0
+			UNION ALL SELECT r.parent, a.depth + 1 FROM ` + s.p + `run r JOIN above a ON r.id = a.id WHERE r.parent IS NOT NULL
+		)`
+}
+
+// readBy reads whether ch.ReadBy is held, into ch.Read, in a statement with
+// CTE with (and its args); and whether another drive lease is held on the
+// run's parent or above it, which only a nested one can have (ReadNested).
+//
+// The transaction holds the lock of the run's row by then, and the statement
+// sees what was committed before it began (PostgreSQL: READ COMMITTED). So if
+// another process took the lease over, or has one of the others, and its
+// replay found the run before that lock, it sees so; a replay that finds the
+// run after waits for the lock, and reads how the run settled (ADR 0107).
+func (s *SQLStore) readBy(ctx context.Context, ex execer, ch *Changes, with string, args ...any) (others bool, err error) {
+	l, lease := ch.ReadBy, s.p+`lease`
+	ctes, other := []string{}, `false`
+	if with != "" {
+		ctes = append(ctes, with)
+	}
+	if ch.ReadNested {
+		ctes = append(ctes, s.above())
+		args = append(args, ch.Row.Parent)
+		other = `EXISTS (SELECT 1 FROM ` + lease + ` WHERE act = 0 AND owner <> '' AND run <> ? AND run IN (SELECT id FROM above))`
+	}
+	q := `SELECT EXISTS (SELECT 1 FROM ` + lease + ` WHERE run = ? AND act = 0 AND owner = ? AND COALESCE(generation, '') = ?), ` + other
+	if len(ctes) > 0 {
+		q = `WITH RECURSIVE ` + strings.Join(ctes, ", ") + " " + q
+	}
+	args = append(args, l.Run, l.Owner, l.Generation)
+	if ch.ReadNested {
+		args = append(args, l.Run)
+	}
+	err = ex.QueryRowContext(ctx, s.q(q), args...).Scan(&ch.Read, &others)
+	return others, err
+}
+
+// held locks, on PostgreSQL, the drive leases held on workflow l.Run and
+// above it, from l.Run up, before any is written, as each settlement in the
+// tree does: none waits for another in a circle. Its parameter is one to
+// leave out. after: a CTE that is done first.
+func (s *SQLStore) held(after string) string {
+	if after != "" {
+		after = `(SELECT count(*) FROM ` + after + `) first, `
+	}
+	return `held AS MATERIALIZED (
+			SELECT l.run FROM ` + after + s.p + `lease l JOIN above a ON l.run = a.id
+			WHERE l.act = 0 AND l.run <> ? AND l.owner <> '' ORDER BY a.depth FOR UPDATE OF l
+		)`
+}
+
+// noteHeld notes in the drive leases held on workflow l.Run and above it, but
+// but's, that a run settled (Changes.ReadBy).
+func (s *SQLStore) noteHeld(ctx context.Context, ex execer, l LeaseRow, but string) error {
+	noted := ` UPDATE ` + s.p + `lease SET attempt = ? WHERE act = 0 AND owner <> '' AND run IN `
+	var err error
+	if s.dialect == Postgres {
+		_, err = ex.ExecContext(ctx, s.q(`WITH RECURSIVE `+s.above()+`, `+s.held("")+noted+`(SELECT run FROM held)`), l.Run, but, l.Attempt)
+	} else {
+		_, err = ex.ExecContext(ctx, `WITH RECURSIVE `+s.above()+noted+`(SELECT id FROM above WHERE id <> ?)`, l.Run, l.Attempt, but)
+	}
+	return err
+}
+
+// driveOn leaves that workflow l.Run is to be driven on in its drive lease,
+// and in those held above it (Changes.SetLeases).
+func (s *SQLStore) driveOn(ctx context.Context, ex execer, l LeaseRow) error {
+	lease := s.p + `lease`
+	put := `INSERT INTO ` + lease + ` (run, act, attempt, owner, until, generation)
+		SELECT CAST(? AS TEXT), 0, 0, '', CAST(? AS BIGINT), CAST(? AS TEXT)`
+	// Held, it stays so, and is noted. A lease of another generation is not
+	// replaced (ADR 0097).
+	over := ` ON CONFLICT (run, act) DO UPDATE SET attempt = CASE WHEN ` + lease + `.owner = '' THEN 0 ELSE ? END,
+			until = CASE WHEN ` + lease + `.owner = '' AND ` + lease + `.until > excluded.until THEN excluded.until ELSE ` + lease + `.until END
+		WHERE COALESCE(` + lease + `.generation, '') = COALESCE(excluded.generation, '')`
+	if s.dialect == Postgres {
+		// l.Run's first, though there be none yet: locked after those above
+		// it, it would be waited for in a circle.
+		_, err := ex.ExecContext(ctx, s.q(`WITH RECURSIVE put AS (`+put+` WHERE true`+over+` RETURNING run), `+s.above()+`, `+s.held("put")+`
+			UPDATE `+lease+` SET attempt = ? WHERE act = 0 AND owner <> '' AND run IN (SELECT run FROM held)`),
+			l.Run, l.Until, nullStr(l.Generation), l.Attempt, l.Run, l.Run, l.Attempt)
+		return err
+	}
+	if err := s.noteHeld(ctx, ex, l, l.Run); err != nil {
+		return err
+	}
+	_, err := ex.ExecContext(ctx, s.q(put+` WHERE true`+over), l.Run, l.Until, nullStr(l.Generation), l.Attempt)
+	return err
+}
+
 func (s *SQLStore) ClaimDrive(ctx context.Context, l LeaseRow, now int64) (bool, error) {
 	p := s.p
 	// One statement: two processes claiming at once, one of them wins.
@@ -1021,7 +1174,8 @@ func (s *SQLStore) ClaimDrive(ctx context.Context, l LeaseRow, now int64) (bool,
 	res, err := s.db.ExecContext(ctx, s.q(`INSERT INTO `+p+`lease (run, act, attempt, owner, until, generation)
 		SELECT CAST(? AS TEXT), 0, CAST(? AS BIGINT), CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS TEXT) WHERE EXISTS (SELECT 1 FROM `+p+`run WHERE id = ? AND generation = ?)
 		ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until, generation = excluded.generation
-		WHERE `+p+`lease.owner = excluded.owner OR `+p+`lease.until < ? OR COALESCE(`+p+`lease.generation, '') <> excluded.generation`),
+		WHERE `+p+`lease.owner = excluded.owner OR `+p+`lease.until < ? OR `+p+`lease.owner = '' AND `+p+`lease.attempt = 0
+			OR COALESCE(`+p+`lease.generation, '') <> excluded.generation`),
 		l.Run, l.Attempt, l.Owner, l.Until, l.Generation, l.Run, l.Generation, now)
 	if err != nil {
 		return false, err
@@ -1031,13 +1185,18 @@ func (s *SQLStore) ClaimDrive(ctx context.Context, l LeaseRow, now int64) (bool,
 }
 
 func (s *SQLStore) EndDrive(ctx context.Context, l LeaseRow, now int64, resume bool) error {
-	where := ` WHERE run = ? AND act = 0 AND owner = ? AND attempt = ? AND COALESCE(generation, '') = ?`
-	var err error
-	if resume {
-		_, err = s.db.ExecContext(ctx, s.q(`UPDATE `+s.p+`lease SET until = ?, owner = ''`+where), now-1, l.Run, l.Owner, l.Attempt, l.Generation)
-	} else {
-		_, err = s.db.ExecContext(ctx, s.q(`DELETE FROM `+s.p+`lease`+where), l.Run, l.Owner, l.Attempt, l.Generation)
+	where := ` WHERE run = ? AND act = 0 AND owner = ? AND COALESCE(generation, '') = ?`
+	if !resume {
+		res, err := s.db.ExecContext(ctx, s.q(`DELETE FROM `+s.p+`lease`+where+` AND attempt = ?`), l.Run, l.Owner, l.Generation, l.Attempt)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n > 0 {
+			return err
+		}
 	}
+	// To be driven on: asked, or a run settled during the drive.
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE `+s.p+`lease SET until = ?, owner = '', attempt = CASE WHEN attempt = ? THEN attempt ELSE 0 END`+where), now-1, l.Attempt, l.Run, l.Owner, l.Generation)
 	return err
 }
 

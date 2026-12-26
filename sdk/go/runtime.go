@@ -67,6 +67,9 @@ type RunInfo struct {
 	kairodGen string
 	// generation and parentGeneration are the run's (ADR 0097), internal.
 	generation, parentGeneration string
+	// read: settled in this process, a replay here being sure to read it: its
+	// workflow is not to be driven on for it (Changes.Read).
+	read bool
 }
 
 // Finished reports whether the run is over (completed, failed or
@@ -167,15 +170,24 @@ type runtime struct {
 
 	busyMu    sync.Mutex
 	busyCond  *sync.Cond
-	busyN     int  // work started here and not done (steps, timers that fired, sweeps)
-	stopping  bool // no real step starts here any more (stop)
+	busyN     int            // work started here and not done (steps, timers that fired, sweeps)
+	busyOf    map[string]int // of which, by the run it is for
+	stopping  bool           // no real step starts here any more (stop)
 	lastSweep atomic.Int64
 	unlisten  func()
 
+	// unreached: expired drive leases of child workflows the last tick left,
+	// as no replay had reached them, by workflow id. The replay that reaches
+	// one ends its lease: it reads what settled before (ADR 0107).
+	unreached map[string]LeaseRow
+	// readers: the replays here yet to read how a child run settles, by the
+	// run (reachKey). In suspend mode only. Of busyMu.
+	readers map[string]map[*reachMark]struct{}
+
 	// Set by Kairo before it starts (ADR 0059). drives counts the workflows
 	// this process drives (their leases are renewed with its steps').
-	// leaseParents: a run that settles leases its parent workflow to this
-	// process, to be driven on (suspend mode). lostDrive takes up a drive
+	// leaseParents: a run that settles leaves in its parent's lease that it is
+	// to be driven on (suspend mode). lostDrive takes up a drive
 	// lease whose owner stopped; missingPlan registers a plan on demand.
 	drives       int
 	leaseParents bool
@@ -187,6 +199,8 @@ type runtime struct {
 	// steps already dispatched run to their end.
 	draining  atomic.Bool
 	lostDrive func(ctx context.Context, l LeaseRow) error
+	// drivesHeld are the workflows driven here, whose leases are renewed.
+	drivesHeld func() []string
 	// live is this process's liveness mark (ADR 0086), if the store has
 	// one; onLost, set by Kairo, is told when it is lost (it must stop).
 	live        Liveness
@@ -258,12 +272,25 @@ func (r *runtime) open(ctx context.Context, named bool) error {
 	return nil
 }
 
-func (r *runtime) track(f func()) {
+// track runs f as work started here, for run runID ("": for none).
+func (r *runtime) track(runID string, f func()) {
 	r.busyMu.Lock()
 	r.busyN++
+	if r.busyOf == nil {
+		r.busyOf = map[string]int{}
+	}
+	r.busyOf[runID]++
 	r.busyMu.Unlock()
 	go func() {
-		defer r.done()
+		defer func() {
+			r.busyMu.Lock()
+			if r.busyOf[runID]--; r.busyOf[runID] == 0 {
+				delete(r.busyOf, runID)
+				r.busyCond.Broadcast()
+			}
+			r.busyMu.Unlock()
+			r.done()
+		}()
 		f()
 	}()
 }
@@ -307,16 +334,78 @@ func (r *runtime) isStopping() bool {
 	return r.stopping
 }
 
-// quiet is idle, for a drive: false if the runtime stops while steps still
-// run here. Those may end only once close cancels them, and close comes
-// after the drives.
-func (r *runtime) quiet() bool {
+// quiet returns once the work started here for call runID is done: false if
+// the runtime stops before. It may end only once close cancels it, and close
+// comes after the drives. Other calls' is not waited for: the drive would
+// hold its lease as long as the process is busy with anything (ADR 0107).
+//
+// The replay that waits here reads next: what settles run runID from now on
+// it may miss (ADR 0107).
+func (r *runtime) quiet(runID string, reach *reachMark) bool {
 	r.busyMu.Lock()
 	defer r.busyMu.Unlock()
-	for r.busyN > 0 && !r.stopping {
+	for r.busyOf[runID] > 0 && !r.stopping {
 		r.busyCond.Wait()
 	}
-	return r.busyN == 0
+	r.unread(runID, reach)
+	return r.busyOf[runID] == 0
+}
+
+// readerOf is a replay sure to read that child run runID, made under the
+// parent run of generation parentGen, settles now: nil if none is. own: by
+// the outcome of a step this process runs. nested as reachMark's.
+func (r *runtime) readerOf(runID, parentGen string, own bool) (by *LeaseRow, nested bool) {
+	r.busyMu.Lock()
+	defer r.busyMu.Unlock()
+	for m := range r.readers[reachKey(runID, parentGen)] {
+		if own || m.settles {
+			return &LeaseRow{Run: m.drive.Run, Generation: m.drive.Generation, Owner: r.owner}, m.nested
+		}
+	}
+	return nil, false
+}
+
+// reads notes that the replay of reach is yet to read how child run runID
+// settles, if a step this process runs settles it; or (settles) if the
+// replay does itself, a child workflow it drives.
+func (r *runtime) reads(runID string, reach *reachMark, settles bool) {
+	if !r.leaseParents {
+		return
+	}
+	r.busyMu.Lock()
+	defer r.busyMu.Unlock()
+	reach.settles = settles
+	key := reachKey(runID, reach.gen)
+	if r.readers[key] == nil {
+		if r.readers == nil {
+			r.readers = map[string]map[*reachMark]struct{}{}
+		}
+		r.readers[key] = map[*reachMark]struct{}{}
+	}
+	r.readers[key][reach] = struct{}{}
+}
+
+// unread ends reads; r.busyMu is held.
+func (r *runtime) unread(runID string, reach *reachMark) {
+	if reach == nil {
+		return
+	}
+	key := reachKey(runID, reach.gen)
+	delete(r.readers[key], reach)
+	if len(r.readers[key]) == 0 {
+		delete(r.readers, key)
+	}
+}
+
+// unreach ends the reach of child run runID by the replay of reach, if it
+// was published.
+func (r *runtime) unreach(runID string, reach *reachMark) {
+	r.busyMu.Lock()
+	r.unread(runID, reach)
+	r.busyMu.Unlock()
+	if reach.on {
+		r.reach(runID, reach.gen, false)
+	}
 }
 
 // idle returns once the work started here (steps, timers that fired) is
@@ -470,6 +559,14 @@ type runSpec struct {
 type reachMark struct {
 	gen string
 	on  bool
+	// drive is the drive lease the replay runs under (Run, Generation).
+	drive LeaseRow
+	// nested: the workflow replayed is a child, so more than one drive
+	// lease may be held on it and above it.
+	nested bool
+	// settles: the replay settles the run itself, and then reads it (ADR
+	// 0107). Of busyMu.
+	settles bool
 }
 
 // errParentGenNeeded: the run is to be made under a parent made before
@@ -636,7 +733,7 @@ func (r *runtime) settledElsewhere(runID string) {
 	if n == 0 {
 		return
 	}
-	r.track(func() {
+	r.track("", func() {
 		if ri, err := r.get(context.Background(), runID); err == nil && settledStatus(ri.Status) {
 			r.wake(ri)
 		}
@@ -696,7 +793,7 @@ func (r *runtime) cancelChild(ctx context.Context, runID, parentGen string) erro
 	}
 	_, err := r.processIf(ctx, runID, anyRun, []wasmcore.Event{{Kind: "cancel", At: r.now(), Err: "cancelled"}}, nil, nil, func(row *RunRow) bool {
 		return row != nil && row.ParentGeneration == parentGen
-	})
+	}, false)
 	return err
 }
 
@@ -774,6 +871,9 @@ func (r *runtime) tick(ctx context.Context) error {
 	// One run that cannot go on does not stop the others (ADR 0060): it is
 	// logged, and put off a lease period, so that it does not stay first of
 	// what each tick takes up.
+	r.mu.Lock()
+	r.unreached = map[string]LeaseRow{}
+	r.mu.Unlock()
 	for _, l := range leases {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -781,8 +881,14 @@ func (r *runtime) tick(ctx context.Context) error {
 		var err error
 		if l.Act == 0 {
 			// A workflow's driver stopped (ADR 0059).
+			r.mu.Lock()
+			r.unreached[l.Run] = l // before what may reach it is driven
+			r.mu.Unlock()
 			var ok bool
-			ok, err = r.mayAdvance(ctx, l.Run)
+			ok, err = r.mayAdvance(ctx, l.Run, true)
+			if ok {
+				r.takeUnreached(l.Run)
+			}
 			if err == nil && ok && r.lostDrive != nil {
 				err = skipUnknownPlan(r.lostDrive(ctx, l))
 			}
@@ -973,7 +1079,7 @@ func skipUnknownPlan(err error) error {
 
 // recover: the process that ran l's step stopped; its outcome is unknown.
 func (r *runtime) recover(ctx context.Context, l LeaseRow) error {
-	ok, err := r.mayAdvance(ctx, l.Run)
+	ok, err := r.mayAdvance(ctx, l.Run, false)
 	if err != nil || !ok {
 		return err
 	}
@@ -1026,7 +1132,7 @@ func (r *runtime) recover(ctx context.Context, l LeaseRow) error {
 				}
 				in, err := r.inspectRun(row)
 				return err == nil && slices.Contains(in.Waiting, l.Act)
-			})
+			}, false)
 			return err
 		}
 	}
@@ -1085,7 +1191,7 @@ func (r *runtime) unknownOutcome(ctx context.Context, l LeaseRow) error {
 }
 
 func (r *runtime) fire(ctx context.Context, t TimerRow) error {
-	ok, err := r.mayAdvance(ctx, t.Run)
+	ok, err := r.mayAdvance(ctx, t.Run, false)
 	if err != nil || !ok {
 		return err
 	}
@@ -1170,6 +1276,19 @@ func (r *runtime) reach(runID, parentGen string, on bool) {
 	r.mu.Unlock()
 }
 
+// takeUnreached is the lease the last tick left of child workflow id, as no
+// replay had reached it (nil: none), once.
+func (r *runtime) takeUnreached(id string) *LeaseRow {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	l, ok := r.unreached[id]
+	if !ok {
+		return nil
+	}
+	delete(r.unreached, id)
+	return &l
+}
+
 // reachedBy: whether a replay of the parent run of generation parentGen
 // reached child run runID.
 func (r *runtime) reachedBy(runID, parentGen string) bool {
@@ -1179,7 +1298,9 @@ func (r *runtime) reachedBy(runID, parentGen string) bool {
 }
 
 // mayAdvance gates recovery of a child run on its parent's current replay.
-func (r *runtime) mayAdvance(ctx context.Context, runID string) (bool, error) {
+// drive: it is for its drive lease. No replay reaches a child started from
+// outside: that lease is lostDrive's to judge (ADR 0065).
+func (r *runtime) mayAdvance(ctx context.Context, runID string, drive bool) (bool, error) {
 	row, err := r.store.Get(ctx, runID)
 	if err != nil || row == nil || row.Parent == "" {
 		return true, err
@@ -1200,7 +1321,7 @@ func (r *runtime) mayAdvance(ctx context.Context, runID string) (bool, error) {
 	}
 	// Reached by a replay of the parent run it was made under, not of an
 	// earlier run of the parent's id (ADR 0097).
-	if !r.reachedBy(runID, row.ParentGeneration) {
+	if !r.reachedBy(runID, row.ParentGeneration) && !(drive && externallyAttached(row.Input)) {
 		if r.wakeTree != nil {
 			r.wakeTree(row.Parent, root)
 		}
@@ -1305,7 +1426,7 @@ func (r *runtime) renew() {
 					case <-stop:
 						return
 					case <-t.C:
-						if err := r.store.RenewLeases(context.Background(), r.owner, r.now()+r.leaseMs); err != nil {
+						if err := r.store.RenewLeases(context.Background(), r.owner, r.now()+r.leaseMs, r.drivesHeld()); err != nil {
 							r.logger.Warn("kairo: renewing leases", "err", err)
 						}
 					}
@@ -1355,7 +1476,7 @@ func (r *runtime) recordIntent(ctx context.Context, t task) (bool, error) {
 	report, err := r.processIf(ctx, t.RunID, t.Generation, []wasmcore.Event{{Kind: "intent", At: r.now(), Act: t.Act, Attempt: t.Attempt}}, nil, nil, func(*RunRow) bool {
 		stopping = r.isStopping()
 		return !stopping
-	})
+	}, false)
 	if err == nil && stopping {
 		err = errStopping
 	}
@@ -1384,13 +1505,16 @@ func (r *runtime) processReported(ctx context.Context, runID, gen string, events
 	return r.processReportedWithRates(ctx, runID, gen, events, start, nil)
 }
 
-func (r *runtime) processWithRates(ctx context.Context, runID, gen string, events []wasmcore.Event, rates []SharedRateSettlement) (bool, error) {
-	report, err := r.processReportedWithRates(ctx, runID, gen, events, nil, rates)
-	return report.existing, err
+// processOutcome applies the outcome of a step this process ran. Until it
+// returns, the step is counted as under way (track): a replay that waits for
+// it has not begun to read (quiet).
+func (r *runtime) processOutcome(ctx context.Context, runID, gen string, ev wasmcore.Event, rates []SharedRateSettlement) error {
+	_, err := r.processIf(ctx, runID, gen, []wasmcore.Event{ev}, nil, rates, nil, true)
+	return err
 }
 
 func (r *runtime) processReportedWithRates(ctx context.Context, runID, gen string, events []wasmcore.Event, start *startInfo, rates []SharedRateSettlement) (processReport, error) {
-	return r.processIf(ctx, runID, gen, events, start, rates, nil)
+	return r.processIf(ctx, runID, gen, events, start, rates, nil, false)
 }
 
 // adopted is row given generation gen (ADR 0097): written as it is, with
@@ -1430,9 +1554,11 @@ func (r *runtime) ensureGeneration(ctx context.Context, runID string) (string, e
 // apply to that run only, checked in the same transaction; anyRun for
 // whichever run has the id; "" (work that carries none) for no run.
 // Work for another run changes nothing of it, and returns errStaleRun.
-func (r *runtime) processIf(ctx context.Context, runID, gen string, events []wasmcore.Event, start *startInfo, rates []SharedRateSettlement, when func(*RunRow) bool) (processReport, error) {
+// own: as processOutcome.
+func (r *runtime) processIf(ctx context.Context, runID, gen string, events []wasmcore.Event, start *startInfo, rates []SharedRateSettlement, when func(*RunRow) bool, own bool) (processReport, error) {
 	var (
 		existing, settled, applied, stale bool
+		changes                           *Changes
 		commands                          []wasmcore.Command
 		newRow                            *RunRow
 		withIntent                        map[string]bool
@@ -1451,7 +1577,7 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 	defer release()
 	reached := false // the start is checked, or made: its reach is published once committed
 	err := r.store.WithRun(ctx, runID, func(row *RunRow) (*Changes, error) {
-		existing, settled, stale, commands, newRow, runGen, reached = false, false, false, nil, nil, "", false
+		existing, settled, stale, commands, newRow, runGen, reached, changes = false, false, false, nil, nil, "", false, nil
 		withIntent = map[string]bool{}
 		// A step's outcome ends its lease; a stale one only if no attempt
 		// of its step is out now, as the lease then is a newer attempt's
@@ -1700,19 +1826,19 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 		if start != nil {
 			reached = true // made: reached by the replay that made it
 		}
-		// The parent's replay reached it: published, or (a run made now, its
-		// reach published once this commits) the start says so.
-		parentIsDriving := r.reachedBy(runID, next.ParentGeneration) || start != nil && start.reach != nil
-		if settled && next.Parent != "" && r.leaseParents && !parentIsDriving {
+		if settled && next.Parent != "" && r.leaseParents {
 			// Its workflow is to be driven on: by this process, or, if it
-			// stops first, by whichever takes the lease up (ADR 0059).
+			// stops first, by whichever takes the lease up (ADR 0059). Left
+			// out only if a replay here is sure to read it, under a drive
+			// lease that is still this process's (ADR 0107).
+			ch.ReadBy, ch.ReadNested = r.readerOf(runID, next.ParentGeneration, own)
 			token, tokenErr := r.random.token()
 			if tokenErr != nil {
 				return nil, tokenErr
 			}
-			ch.SetLeases = append(ch.SetLeases, LeaseRow{Run: next.Parent, Act: 0, Attempt: token, Owner: r.owner, Until: at + r.leaseMs, Generation: next.ParentGeneration})
+			ch.SetLeases = append(ch.SetLeases, LeaseRow{Run: next.Parent, Act: 0, Attempt: token, Until: at + r.leaseMs, Generation: next.ParentGeneration})
 		}
-		newRow = next
+		newRow, changes = next, ch
 		if start != nil && start.genOut != nil {
 			*start.genOut = runGen
 		}
@@ -1723,6 +1849,9 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 		// (its step, carried out below) can settle it or be recovered.
 		r.reach(runID, start.reach.gen, true)
 		start.reach.on = true
+		if start.workflow == "" {
+			r.reads(runID, start.reach, false)
+		}
 	}
 	closed := !held && r.isClosed()
 	for k, finish := range admitted {
@@ -1755,7 +1884,7 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 		defer close(rest)
 		for _, c := range commands {
 			if c.Kind == "dispatch" && withIntent[stepKey(c.Act, c.Attempt)] {
-				r.track(func() {
+				r.track(runID, func() {
 					select {
 					case <-rest:
 					case <-r.closedCh:
@@ -1778,12 +1907,14 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 	if settled && newRow != nil {
 		r.observe(Observation{Kind: ObsRunSettled, RunID: runID, Parent: newRow.Parent, Plan: newRow.Plan, Workflow: newRow.Workflow,
 			Status: newRow.Status, Error: newRow.Error})
-		r.wake(info(newRow))
+		ri := info(newRow)
+		ri.read = changes.Read
+		r.wake(ri)
 	}
 	// Along the way: what no process is doing (at most once a lease period).
 	if r.now()-r.lastSweep.Load() >= r.leaseMs && !r.draining.Load() && !r.isStopping() {
 		r.lastSweep.Store(r.now())
-		r.track(func() {
+		r.track("", func() {
 			if err := r.tick(context.Background()); err != nil {
 				r.logger.Warn("kairo: sweeping", "err", err)
 			}
@@ -1798,7 +1929,7 @@ func (r *runtime) processIf(ctx context.Context, runID, gen string, events []was
 func (r *runtime) carryOut(runID, gen string, c wasmcore.Command) {
 	switch c.Kind {
 	case "dispatch":
-		r.track(func() { r.dispatch(runID, gen, c, false) })
+		r.track(runID, func() { r.dispatch(runID, gen, c, false) })
 	case "timer":
 		if r.manualTimers || r.draining.Load() || r.isStopping() {
 			return // fired by Tick only, or by another process
@@ -1815,7 +1946,7 @@ func (r *runtime) carryOut(runID, gen string, c wasmcore.Command) {
 			closed := r.closed
 			r.mu.Unlock()
 			if !closed {
-				r.track(func() {
+				r.track(runID, func() {
 					if err := skipUnknownPlan(r.fire(context.Background(), t)); err != nil && !errors.Is(err, errParentNotReached) {
 						r.logger.Warn("kairo: firing a timer", "run", runID, "err", err)
 					}
@@ -1907,7 +2038,7 @@ func (r *runtime) dispatch(runID, gen string, c wasmcore.Command, intent bool) {
 	}
 	ev := outcome(res, c.Act, c.Attempt, r.now())
 	for delay := 100 * time.Millisecond; !r.isClosed(); delay = min(delay*2, 5*time.Second) {
-		if _, err := r.processWithRates(context.Background(), runID, gen, []wasmcore.Event{ev}, rates); err == nil || errors.Is(err, errStaleRun) {
+		if err := r.processOutcome(context.Background(), runID, gen, ev, rates); err == nil || errors.Is(err, errStaleRun) {
 			break
 		} else if !retryWorkflow(err) {
 			r.logger.Warn("kairo: applying a step's outcome", "run", runID, "err", err)

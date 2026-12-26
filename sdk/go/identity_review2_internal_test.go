@@ -122,7 +122,7 @@ func TestReachIsPublishedAfterCommit(t *testing.T) {
 		s.runs["p/call"] = &RunRow{ID: "p/call", Generation: "winner", Parent: "p", ParentGeneration: "g", Plan: planWait + "go",
 			Status: "running", Input: json.RawMessage(`{"in":1}`), InputDigestVersion: 1, InputDigest: mustRequest(t, requestWait, "go", nil, "1").digest}
 		s.mu.Unlock()
-		advance, advanceErr = k.rt.mayAdvance(ctx, "p/call")
+		advance, advanceErr = k.rt.mayAdvance(ctx, "p/call", false)
 	}
 	_, err = k.callRun(c, planWait+"go", waitRoot("go", 0), json.RawMessage("null"), "p/call")
 	if advance || !errors.Is(advanceErr, errParentNotReached) {

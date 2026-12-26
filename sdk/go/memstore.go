@@ -3,6 +3,7 @@ package kairo
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -119,6 +120,10 @@ func (m *MemStore) WithRun(_ context.Context, id string, fn func(*RunRow) (*Chan
 			}
 		}
 	}
+	if ch.ReadBy != nil {
+		cur, ok := m.leases[ch.ReadBy.Run][0]
+		ch.Read = ok && cur.Owner == ch.ReadBy.Owner && cur.Generation == ch.ReadBy.Generation
+	}
 	if ch.Clear {
 		delete(m.timers, id)
 		delete(m.leases, id)
@@ -140,6 +145,14 @@ func (m *MemStore) WithRun(_ context.Context, id string, fn func(*RunRow) (*Chan
 		}
 	}
 	for _, l := range ch.SetLeases {
+		if l.Act == 0 && l.Run != id {
+			if ch.Read {
+				m.noteHeld(l, ch.ReadBy.Run)
+			} else {
+				m.driveOn(l)
+			}
+			continue
+		}
 		if m.leases[l.Run] == nil {
 			m.leases[l.Run] = map[uint32]LeaseRow{}
 		}
@@ -150,6 +163,38 @@ func (m *MemStore) WithRun(_ context.Context, id string, fn func(*RunRow) (*Chan
 		m.leases[l.Run][l.Act] = l
 	}
 	return nil
+}
+
+// driveOn leaves that workflow l.Run is to be driven on in its drive lease,
+// and in those held above it (Changes.SetLeases).
+func (m *MemStore) driveOn(l LeaseRow) {
+	if cur, ok := m.leases[l.Run][0]; !ok || cur.Owner == "" && cur.Generation == l.Generation {
+		if m.leases[l.Run] == nil {
+			m.leases[l.Run] = map[uint32]LeaseRow{}
+		}
+		until := l.Until
+		if ok {
+			until = min(until, cur.Until)
+		}
+		m.leases[l.Run][0] = LeaseRow{Run: l.Run, Until: until, Generation: l.Generation}
+	}
+	m.noteHeld(l, "")
+}
+
+// noteHeld notes in the drive leases held on workflow l.Run and above it,
+// but but's, that a run settled.
+func (m *MemStore) noteHeld(l LeaseRow, but string) {
+	for run := l.Run; run != ""; {
+		if cur, ok := m.leases[run][0]; ok && cur.Owner != "" && run != but {
+			cur.Attempt = l.Attempt
+			m.leases[run][0] = cur
+		}
+		row := m.runs[run]
+		if row == nil {
+			return
+		}
+		run = row.Parent
+	}
 }
 
 func (m *MemStore) Get(_ context.Context, id string) (*RunRow, error) {
@@ -227,10 +272,10 @@ func (m *MemStore) Recoverable(_ context.Context, run string, now int64) ([]Leas
 	return leases, timers, nil
 }
 
-func (m *MemStore) setUntil(owner string, until int64) {
+func (m *MemStore) setUntil(owner string, until int64, of func(LeaseRow) bool) {
 	for run, ls := range m.leases {
 		for act, l := range ls {
-			if l.Owner == owner {
+			if l.Owner == owner && of(l) {
 				l.Until = until
 				m.leases[run][act] = l
 			}
@@ -238,17 +283,17 @@ func (m *MemStore) setUntil(owner string, until int64) {
 	}
 }
 
-func (m *MemStore) RenewLeases(_ context.Context, owner string, until int64) error {
+func (m *MemStore) RenewLeases(_ context.Context, owner string, until int64, drives []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.setUntil(owner, until)
+	m.setUntil(owner, until, func(l LeaseRow) bool { return l.Act != 0 || slices.Contains(drives, l.Run) })
 	return nil
 }
 
 func (m *MemStore) ExpireLeases(_ context.Context, owner string, now int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.setUntil(owner, now-1)
+	m.setUntil(owner, now-1, func(LeaseRow) bool { return true })
 	return nil
 }
 
@@ -325,7 +370,7 @@ func (m *MemStore) ClaimDrive(_ context.Context, l LeaseRow, now int64) (bool, e
 	if run := m.runs[l.Run]; run == nil || run.Generation != l.Generation {
 		return false, nil
 	}
-	if cur, ok := m.leases[l.Run][0]; ok && cur.Owner != l.Owner && cur.Until >= now && cur.Generation == l.Generation {
+	if cur, ok := m.leases[l.Run][0]; ok && cur.Owner != l.Owner && cur.Until >= now && cur.Generation == l.Generation && (cur.Owner != "" || cur.Attempt != 0) {
 		return false, nil
 	}
 	if m.leases[l.Run] == nil {
@@ -341,10 +386,14 @@ func (m *MemStore) EndDrive(_ context.Context, l LeaseRow, now int64, resume boo
 	defer m.mu.Unlock()
 	run := l.Run
 	cur, ok := m.leases[run][0]
-	if !ok || cur.Owner != l.Owner || cur.Attempt != l.Attempt || cur.Generation != l.Generation {
+	if !ok || cur.Owner != l.Owner || cur.Generation != l.Generation {
 		return nil
 	}
-	if resume {
+	settled := cur.Attempt != l.Attempt // during the drive (ADR 0107)
+	if settled {
+		cur.Attempt = 0
+	}
+	if resume || settled {
 		cur.Until, cur.Owner = now-1, ""
 		m.leases[run][0] = cur
 	} else {

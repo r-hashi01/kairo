@@ -258,7 +258,7 @@ type Kairo struct {
 	workflows    map[string]*workflowDef
 	planned      map[string]bool
 	driving      map[*drive]struct{}
-	drivingIDs   map[string]bool
+	drivingIDs   map[string]int // the drives here of each run (driveKey)
 	cancelReqs   map[string]*cancelRequest
 	treeCancels  map[string]int
 	redriving    map[string]bool
@@ -453,7 +453,7 @@ func Open(ctx context.Context, opts Options) (*Kairo, error) {
 	}
 	rt.metrics = newMetricEmitter(opts.Metrics)
 	k := &Kairo{rt: rt, mode: opts.Mode, wake: opts.Wake, nowFn: nowFn, http: opts.HTTP, actions: map[string]*actionDef{}, workflows: map[string]*workflowDef{},
-		planned: map[string]bool{}, driving: map[*drive]struct{}{}, drivingIDs: map[string]bool{}, cancelReqs: map[string]*cancelRequest{}, treeCancels: map[string]int{}, redriving: map[string]bool{}, again: map[string]bool{},
+		planned: map[string]bool{}, driving: map[*drive]struct{}{}, drivingIDs: map[string]int{}, cancelReqs: map[string]*cancelRequest{}, treeCancels: map[string]int{}, redriving: map[string]bool{}, again: map[string]bool{},
 		owned: map[string]bool{}, waking: map[string]bool{}, concurrency: opts.Concurrency, ownerCheck: opts.OwnerCheck, limits: map[string]*limiter{}, limitFor: opts.DestinationLimits,
 		tickSlot: make(chan struct{}, 1), driveChanged: make(chan struct{})}
 	if rates, ok := opts.Store.(SharedRateStore); ok {
@@ -461,6 +461,8 @@ func Open(ctx context.Context, opts Options) (*Kairo, error) {
 	}
 	k.tickSlot <- struct{}{}
 	k.runs = rt
+	// Not of Start: a workflow may run before it.
+	rt.drivesHeld, rt.leaseParents = k.drivesHeld, k.mode == Suspend
 	k.bgCtx, k.bgCancel = context.WithCancel(context.Background())
 	k.redriveCond = sync.NewCond(&k.redriveMu)
 	k.client = k.httpClient()
@@ -770,7 +772,6 @@ func (k *Kairo) Start(ctx context.Context) error {
 	// A real step's intent goes with its dispatch only if it passes its
 	// limits at once; one that waits records it once it passes (ADR 0085).
 	k.rt.admitNow = k.admitNow
-	k.rt.leaseParents = k.mode == Suspend
 	k.rt.mu.Unlock()
 	if k.remote != nil {
 		return nil // kairod takes up what stopped processes left
@@ -779,7 +780,7 @@ func (k *Kairo) Start(ctx context.Context) error {
 		// A call that settles drives its workflow on (its id is the
 		// workflow's id, "/", the call's key).
 		k.stopHook = k.rt.onSettled(func(r RunInfo) {
-			if i := strings.LastIndex(r.RunID, "/"); i > 0 {
+			if i := strings.LastIndex(r.RunID, "/"); i > 0 && !r.read {
 				k.redrive(r.RunID[:i])
 			}
 		})
@@ -1314,7 +1315,7 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			return nil, errStaleRun
 		}
 		k.remote.hold(*claim)
-		res, err := k.runAs(ctx, name, in, id, parent, nil, "", "", claim.Run.Generation)
+		res, err := k.runAs(ctx, name, in, id, parent, nil, "", "", claim.Run.Generation, nil)
 		if ctx.Err() != nil || errors.Is(err, ErrStopped) {
 			// Graceful process stop hands it back for replay. A crash is covered
 			// by the same claim's ordinary expiry.
@@ -1354,6 +1355,10 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			return nil, err
 		}
 	}
+	k.holdDrive(id, gen)
+	defer k.letDriveGo(id, gen)
+	// Of a child started from outside: with its start, or as recorded.
+	external := parent != "" && k.mode == Suspend
 	if token == 0 {
 		ri, err := k.rt.getGen(ctx, id, gen) // the run driven, not one of the id after it
 		if err != nil {
@@ -1362,6 +1367,7 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 		if ri.Finished() {
 			return done(id, ri)
 		}
+		external = external && externallyAttached(ri.Input)
 		if wname, version, _, ok := workflowOf(ri.Input); ok && k.fnFor(wname, version) == nil {
 			return nil, notHere(wname, version) // not claimed: another process's
 		}
@@ -1375,6 +1381,11 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 		now := k.rt.now()
 		ok, err := k.rt.store.ClaimDrive(ctx, LeaseRow{Run: id, Attempt: token, Owner: k.rt.owner, Until: now + k.rt.leaseMs, Generation: gen}, now)
 		if err != nil {
+			// Claimed all the same, maybe: that lease expires, not renewed once
+			// the drive let go.
+			if external {
+				k.later(k.rt.leaseMs+50, func() { k.redrive(id) })
+			}
 			return nil, err
 		}
 		if !ok {
@@ -1383,15 +1394,23 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 	}
 	k.rt.driving(true)
 	defer k.rt.driving(false)
-	res, err := k.runAs(ctx, name, in, id, parent, nil, gen, "", "")
+	held := &driveHold{lease: LeaseRow{Run: id, Generation: gen}, child: parent != ""}
+	res, err := k.runAs(ctx, name, in, id, parent, nil, gen, "", "", held)
 	if err != nil {
+		stopped, failed := held.hidden()
+		if errors.Is(err, ErrSuspended) && failed != nil {
+			err = failed
+		}
 		if retryWorkflow(err) {
 			retryAt := k.rt.now() + k.rt.leaseMs
-			// RenewLeases updates every lease owned by this process. Hand this
-			// one to nobody so unrelated work cannot keep it alive; its ordinary
-			// expiry then drives the replay (ADR 0063).
+			// Handed to nobody, its expiry drives the replay (ADR 0063). If a
+			// run settled meanwhile it is not, and expires as any other.
 			if eerr := k.rt.store.HandOver(context.Background(), LeaseRow{Run: id, Attempt: token, Owner: "", Until: retryAt, Generation: gen}); eerr != nil {
 				k.rt.logger.Warn("kairo: handing over a workflow for retry", "workflow", id, "err", eerr)
+			}
+			if external && !stuckDrive(err) {
+				// A tick would leave it to who started it (ADR 0065).
+				k.later(k.rt.leaseMs+50, func() { k.redrive(id) })
 			}
 			if !stuckDrive(err) {
 				k.rt.logger.Warn("kairo: retrying a workflow after a transient error", "workflow", id, "err", err, "retry_at", time.UnixMilli(retryAt))
@@ -1408,12 +1427,78 @@ func (k *Kairo) drive(ctx context.Context, id, gen, name string, in json.RawMess
 			}
 			return nil, err
 		}
-		resume := !errors.Is(err, ErrSuspended)
-		if eerr := k.rt.store.EndDrive(context.Background(), LeaseRow{Run: id, Owner: k.rt.owner, Attempt: token, Generation: gen}, k.rt.now(), resume); eerr != nil {
-			k.rt.logger.Warn("kairo: ending a drive lease", "workflow", id, "err", eerr)
+		k.mu.Lock()
+		// Another drive of it here has the lease from now on, or had it: the
+		// token tells what settled during the later one only.
+		beside := k.drivingIDs[driveKey(id, gen)] > 1
+		if stopped && ctx.Err() != nil && k.mode == Suspend {
+			k.again[id] = true // its caller left, not the process (letDriveGo)
 		}
+		k.mu.Unlock()
+		k.endDrive(id, gen, token, !errors.Is(err, ErrSuspended) || stopped || beside)
 	}
 	return res, err
+}
+
+// endDrive ends this process's drive lease on workflow id (Store.EndDrive).
+// One the store did not end is ended later, until the process closes.
+func (k *Kairo) endDrive(id, gen string, token int32, resume bool) {
+	err := k.rt.store.EndDrive(context.Background(), LeaseRow{Run: id, Owner: k.rt.owner, Attempt: token, Generation: gen}, k.rt.now(), resume)
+	if err != nil {
+		k.rt.logger.Warn("kairo: ending a drive lease", "workflow", id, "err", err)
+		k.later(k.rt.leaseMs/3, func() { k.endDrive(id, gen, token, resume) })
+	}
+}
+
+// later does fn ms from now, unless the process closes first.
+func (k *Kairo) later(ms int64, fn func()) {
+	time.AfterFunc(time.Duration(max(ms, 10))*time.Millisecond, func() {
+		k.mu.Lock()
+		if k.closing.Load() {
+			k.mu.Unlock()
+			return
+		}
+		k.bgWG.Add(1)
+		k.mu.Unlock()
+		defer k.bgWG.Done()
+		fn()
+	})
+}
+
+// holdDrive counts a drive of the run of id of generation gen here, until
+// letDriveGo: a request to drive it on meanwhile is kept for its end.
+func (k *Kairo) holdDrive(id, gen string) {
+	k.mu.Lock()
+	k.drivingIDs[driveKey(id, gen)]++
+	k.mu.Unlock()
+}
+
+// drivesHeld are the workflows driven here (their ids).
+func (k *Kairo) drivesHeld() []string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	ids := make([]string, 0, len(k.drivingIDs))
+	for key := range k.drivingIDs {
+		id, _, _ := strings.Cut(key, "\x00")
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func (k *Kairo) letDriveGo(id, gen string) {
+	k.mu.Lock()
+	key := driveKey(id, gen)
+	k.drivingIDs[key]--
+	asked := false
+	if k.drivingIDs[key] == 0 {
+		delete(k.drivingIDs, key)
+		// Of a redrive that goes on by itself, or asked during this drive.
+		asked = k.again[id] && !k.redriving[id]
+	}
+	k.mu.Unlock()
+	if asked {
+		k.redrive(id)
+	}
 }
 
 func (k *Kairo) supportedWorkflows() map[string][]string {
@@ -1433,10 +1518,11 @@ func (k *Kairo) supportedWorkflows() map[string][]string {
 
 // runChildAs creates/reaches a child before claiming it. Top-level Run has
 // already done that in start; a Child call reaches it during parent replay.
-// parentGen is the generation of the parent run driven (ADR 0097).
-func (k *Kairo) runChildAs(ctx context.Context, name string, in json.RawMessage, id, parent, parentGen string, parentCancelled func() bool) (json.RawMessage, error) {
+// parentGen is the generation of the parent run driven (ADR 0097), and under
+// the drive its replay runs in (Context.drive).
+func (k *Kairo) runChildAs(ctx context.Context, name string, in json.RawMessage, id, parent, parentGen string, under *driveHold, parentCancelled func() bool) (json.RawMessage, error) {
 	if k.remote == nil {
-		return k.runAs(ctx, name, in, id, parent, parentCancelled, "", parentGen, "")
+		return k.runAs(ctx, name, in, id, parent, parentCancelled, "", parentGen, "", under)
 	}
 	version, ok := k.currentVersion(name)
 	if !ok {
@@ -1478,7 +1564,7 @@ func (k *Kairo) runChildAs(ctx context.Context, name string, in json.RawMessage,
 		return nil, errStaleRun
 	}
 	k.remote.hold(*claim)
-	res, runErr := k.runAs(ctx, name, in, id, parent, parentCancelled, "", "", claim.Run.Generation)
+	res, runErr := k.runAs(ctx, name, in, id, parent, parentCancelled, "", "", claim.Run.Generation, nil)
 	if ctx.Err() != nil || errors.Is(runErr, ErrStopped) {
 		_ = k.remote.release(context.Background(), *claim, true)
 		return res, runErr
@@ -1542,9 +1628,12 @@ func (k *Kairo) lostDrive(ctx context.Context, l LeaseRow) error {
 	if !ok {
 		return nil
 	}
-	if externallyAttached(ri.Input) {
+	if externallyAttached(ri.Input) && (l.Owner != "" || l.Attempt != 0) {
 		// An external re-submission is this workflow's replay reach. A drive
-		// lease expiring by itself must not invent that reach (ADR 0065).
+		// lease expiring by itself must not invent that reach (ADR 0065). One
+		// left as a drive ended, for a run that settled during it, is not
+		// that: the process the run settled in would have driven it on, had
+		// the drive ended before (ADR 0107).
 		return k.rt.store.EndDrive(ctx, l, k.rt.now(), false)
 	}
 	if k.fnFor(name, version) == nil {
@@ -1567,7 +1656,8 @@ func (k *Kairo) lostDrive(ctx context.Context, l LeaseRow) error {
 // drive (its claim). That run is found as it is, not submitted again: a
 // submission naming the parent without its generation would reach it by
 // the parent's id, were it unreached again by a restart (ADR 0103).
-func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, parent string, parentCancelled func() bool, gen, parentGen, driven string) (json.RawMessage, error) {
+// under is the drive it is driven in (Context.drive).
+func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, parent string, parentCancelled func() bool, gen, parentGen, driven string, under *driveHold) (json.RawMessage, error) {
 
 	current, ok := k.currentVersion(name)
 	if !ok {
@@ -1593,12 +1683,8 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 		if parent != "" {
 			// Reached by the parent's replay once checked, or made (ADR
 			// 0062, 0099).
-			reach = &reachMark{gen: parentGen}
-			defer func() {
-				if reach.on {
-					k.rt.reach(id, parentGen, false)
-				}
-			}()
+			reach = under.reach(parent, parentGen)
+			defer k.rt.unreach(id, reach)
 		}
 	}
 	var made string
@@ -1658,12 +1744,22 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	d := &drive{id: id, cancel: cancel}
+	k.holdDrive(id, gen)
+	defer k.letDriveGo(id, gen)
+	if reach != nil && k.mode == Suspend {
+		// A drive lease of its own, expired, asked for a replay to reach it:
+		// this one, which has read nothing yet (ADR 0107).
+		if l := k.rt.takeUnreached(id); l != nil {
+			if err := k.rt.store.EndDrive(ctx, *l, k.rt.now(), false); err != nil {
+				return nil, err
+			}
+		}
+	}
 	k.mu.Lock()
 	if req := k.cancelReqs[id]; req != nil {
 		d.cancelReq = req
 	}
 	k.driving[d] = struct{}{}
-	k.drivingIDs[driveKey(id, gen)] = true
 	// Closing: Close has stopped the drives already, and would not stop this one.
 	cancelling := d.cancelReq != nil || k.treeCancels[id] > 0 || k.closing.Load()
 	close(k.driveChanged)
@@ -1675,7 +1771,6 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 	defer func() {
 		k.mu.Lock()
 		delete(k.driving, d)
-		delete(k.drivingIDs, driveKey(id, gen))
 		close(k.driveChanged)
 		k.driveChanged = make(chan struct{})
 		k.mu.Unlock()
@@ -1698,7 +1793,7 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 			}
 		}()
 	}
-	c := &Context{Context: cctx, k: k, id: id, gen: gen, kairodGen: ri.kairodGen, seen: map[string]int{}, cancelled: cancelled, div: newDivergence()}
+	c := &Context{Context: cctx, k: k, id: id, gen: gen, drive: under, kairodGen: ri.kairodGen, seen: map[string]int{}, cancelled: cancelled, div: newDivergence()}
 	value, err := k.callOrLeave(fn, c, in)
 	if derr := c.div.diverged(); derr != nil {
 		// Left its record (ADR 0084), or reached a call or child made for
@@ -1756,7 +1851,7 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 			}
 			return k.workflowOutcome(ctx, id, gen, err)
 		}
-		if signalErr := k.finishWorkflow(ctx, id, gen, map[string]any{"ok": false, "error": err.Error()}); signalErr != nil {
+		if signalErr := k.finishWorkflow(ctx, id, gen, reach, map[string]any{"ok": false, "error": err.Error()}); signalErr != nil {
 			return nil, signalErr
 		}
 		return k.workflowOutcome(ctx, id, gen, err)
@@ -1766,7 +1861,7 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 		return nil, err
 	}
 	cancel() // no branch left may start another child while the tree settles
-	if err := k.finishWorkflow(ctx, id, gen, map[string]any{"ok": true, "value": json.RawMessage(js)}); err != nil {
+	if err := k.finishWorkflow(ctx, id, gen, reach, map[string]any{"ok": true, "value": json.RawMessage(js)}); err != nil {
 		return nil, err
 	}
 	return k.workflowOutcome(ctx, id, gen, nil)
@@ -1775,8 +1870,13 @@ func (k *Kairo) runAs(ctx context.Context, name string, in json.RawMessage, id, 
 // finishWorkflow closes the race between the last descendant scan and the
 // terminal event. A child that entered first makes the store reject that
 // event; settle it, then try the terminal transaction again (ADR 0065).
-// gen: the generation of the run of id driven (ADR 0097).
-func (k *Kairo) finishWorkflow(ctx context.Context, id, gen string, payload any) error {
+// gen: the generation of the run of id driven (ADR 0097). reach: of the
+// replay of its parent that drives it, and reads how it finished (nil:
+// driven on its own).
+func (k *Kairo) finishWorkflow(ctx context.Context, id, gen string, reach *reachMark, payload any) error {
+	if reach != nil {
+		k.rt.reads(id, reach, true)
+	}
 	for {
 		if err := k.settleDescendants(ctx, id, gen); err != nil {
 			return err
@@ -2035,12 +2135,8 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 		if q, err = callRequest(plan, in, destination); err != nil {
 			return nil, err
 		}
-		reach = &reachMark{gen: c.gen}
-		defer func() {
-			if reach.on {
-				k.rt.reach(runID, c.gen, false)
-			}
-		}()
+		reach = c.drive.reach(c.id, c.gen)
+		defer k.rt.unreach(runID, reach)
 	}
 	var made string
 	existing, err := k.runs.run(c, plan, runInput, runID, runSpec{parent: c.id, parentGen: c.parentGen(), genOut: &made, request: q, check: q != nil, reach: reach})
@@ -2075,10 +2171,10 @@ func (k *Kairo) callRunTo(c *Context, plan string, root map[string]any, in json.
 	}
 	var r RunInfo
 	if k.mode == Suspend {
-		// Whatever this process can do for the call is done once it is
-		// idle; a call still going then waits for a timer or a signal.
+		// Once what this process does for the call is done, a call still
+		// going waits for a timer or a signal.
 		if k.remote == nil {
-			if !k.rt.quiet() {
+			if !k.rt.quiet(runID, reach) {
 				return nil, fmt.Errorf("call %s: %w", runID, ErrStopped)
 			}
 			if made != "" {
@@ -2569,7 +2665,7 @@ func (k *Kairo) Tick(ctx context.Context) (next time.Time, ok bool, err error) {
 				continue
 			}
 			k.remote.hold(*claim)
-			_, driveErr := k.runAs(ctx, name, input, claim.Run.RunID, claim.Run.Parent, nil, "", "", claim.Run.Generation)
+			_, driveErr := k.runAs(ctx, name, input, claim.Run.RunID, claim.Run.Parent, nil, "", "", claim.Run.Generation, nil)
 			if ctx.Err() != nil || errors.Is(driveErr, ErrStopped) {
 				k.remote.drop(claim.Run.RunID)
 				return time.Time{}, false, driveErr
@@ -2697,7 +2793,7 @@ func (k *Kairo) wakeRoot(id string) {
 		// the id (ADR 0097).
 		key := driveKey(id, gen)
 		k.mu.Lock()
-		if k.owned[key] || k.drivingIDs[key] || k.closing.Load() {
+		if k.owned[key] || k.drivingIDs[key] > 0 || k.closing.Load() {
 			k.mu.Unlock()
 			return
 		}
@@ -2757,9 +2853,6 @@ func (k *Kairo) redrive(id string) {
 	go func() {
 		defer k.bgWG.Done()
 		defer func() {
-			k.mu.Lock()
-			delete(k.redriving, id)
-			k.mu.Unlock()
 			k.redriveMu.Lock()
 			k.redrivesN--
 			if k.redrivesN == 0 {
@@ -2767,43 +2860,61 @@ func (k *Kairo) redrive(id string) {
 			}
 			k.redriveMu.Unlock()
 		}()
-		for {
+		for more := true; more; {
 			k.mu.Lock()
 			delete(k.again, id)
 			k.mu.Unlock()
-			ri, err := k.runs.get(k.bgCtx, id)
-			if err != nil || ri.Plan != planWorkflow || ri.Finished() {
-				return
-			}
-			name, _, input, ok := workflowOf(ri.Input)
-			if !ok {
-				return
-			}
-			// Driven here already: by this run's drive, not an earlier run's
-			// of the id (ADR 0097).
-			gen := ri.generation
-			if gen == "" && k.remote == nil {
-				if gen, err = k.rt.ensureGeneration(k.bgCtx, id); err != nil {
-					return
-				}
-			}
+			driving := k.driveOn(id)
+			// Ended, or asked again meanwhile, in one step: no request falls
+			// between (issue #286). Driven here already, it goes on as that
+			// drive ends (letDriveGo).
 			k.mu.Lock()
-			driving := k.drivingIDs[driveKey(id, gen)]
-			k.mu.Unlock()
-			if driving {
-				return
+			if driving != "" && k.drivingIDs[driving] > 0 {
+				k.again[id] = true
+				more = false
+			} else {
+				more = (driving != "" || k.again[id]) && !k.closing.Load()
 			}
-			// Suspended again, failed (recorded), cancelled, driven
-			// elsewhere, or of a version not here.
-			_, _ = k.drive(context.WithValue(k.bgCtx, leavable{}, true), id, gen, name, input, ri.Parent, 0)
-			k.mu.Lock()
-			more := k.again[id]
-			k.mu.Unlock()
-			if !more || k.closing.Load() {
-				return
+			if !more {
+				delete(k.redriving, id)
 			}
+			k.mu.Unlock()
 		}
 	}()
+}
+
+// driveOn drives workflow id on, for redrive. If a drive of its run is here
+// already, it does not: it returns that run's key (driveKey).
+func (k *Kairo) driveOn(id string) (driving string) {
+	ri, err := k.runs.get(k.bgCtx, id)
+	if err != nil {
+		return "" // what settled is in the store: a tick takes it up
+	}
+	if ri.Plan != planWorkflow || ri.Finished() {
+		return ""
+	}
+	name, _, input, ok := workflowOf(ri.Input)
+	if !ok {
+		return ""
+	}
+	// Driven here already: by this run's drive, not an earlier run's of the
+	// id (ADR 0097).
+	gen := ri.generation
+	if gen == "" && k.remote == nil {
+		if gen, err = k.rt.ensureGeneration(k.bgCtx, id); err != nil {
+			return ""
+		}
+	}
+	k.mu.Lock()
+	here := k.drivingIDs[driveKey(id, gen)] > 0
+	k.mu.Unlock()
+	if here {
+		return driveKey(id, gen)
+	}
+	// Suspended again, failed (recorded), cancelled, of a version not here,
+	// or driven elsewhere: that process sees that a run settled (ADR 0107).
+	_, _ = k.drive(context.WithValue(k.bgCtx, leavable{}, true), id, gen, name, input, ri.Parent, 0)
+	return ""
 }
 
 // Drain stops this process at the edges of its steps, before Close: no
