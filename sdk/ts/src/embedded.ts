@@ -148,6 +148,10 @@ export class Embedded {
 	readonly ownerCheckMs: number;
 	private readonly keepMs: number;
 	private renewal?: ReturnType<typeof setInterval>;
+	/** A renewal is under way. */
+	private renewing = false;
+	/** One more came due meanwhile. */
+	private renewalDue = false;
 	private lastSweep = 0;
 	private unlisten?: () => Promise<void>;
 	/** Workflows driven by this process now: their drive leases are renewed with its steps' (ADR 0059). */
@@ -934,13 +938,34 @@ export class Embedded {
 	/** Renews this process's leases while it runs steps; one timer for all of them. */
 	private renew(): void {
 		if ((this.running.size > 0 || this.drives > 0) && !this.closed) {
-			this.renewal ??= setInterval(() => {
-				this.background(this.store.renewLeases(this.owner, this.now() + this.leaseMs), 'kairo: renewing leases');
-			}, Math.max(this.leaseMs / 3, 10));
+			this.renewal ??= setInterval(() => this.renewNow(), Math.max(this.leaseMs / 3, 10));
 			return;
 		}
 		clearInterval(this.renewal);
 		this.renewal = undefined;
+	}
+
+	/**
+	 * Renews them once, one renewal at a time: those that come due while the
+	 * store is slow to answer are one more after it, not a queue of updates
+	 * of the same rows (issue #280).
+	 */
+	private renewNow(): void {
+		if (this.renewing) {
+			this.renewalDue = true;
+			return;
+		}
+		this.renewing = true;
+		this.renewalDue = false;
+		const once = async () => {
+			try {
+				await this.store.renewLeases(this.owner, this.now() + this.leaseMs);
+			} finally {
+				this.renewing = false;
+				if (this.renewalDue && this.renewal) this.renewNow();
+			}
+		};
+		this.background(once(), 'kairo: renewing leases');
 	}
 
 	private track<T>(p: Promise<T>, among = this.busy): Promise<T> {
