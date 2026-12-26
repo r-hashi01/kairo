@@ -21,7 +21,7 @@ import type { Result, Task } from './protocol.ts';
 import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 
 import { consoleLogger, observe, stepStatus, type Logger, type Observation, type Observer } from './observe.ts';
-import { isWorkflowRetry, ParentUnavailableError, retryingStore, StaleRunError, type LeaseRow, type ListFilter, type RunRow, type SharedRateRequest, type SharedRateSettlement, type Store, type TimerRow } from './store.ts';
+import { isWorkflowRetry, ParentUnavailableError, retryingStore, StaleRunError, type Changes, type LeaseRow, type ListFilter, type RunRow, type SharedRateRequest, type SharedRateSettlement, type Store, type TimerRow } from './store.ts';
 import { INPUT_DIGEST_VERSION, inputRequest, refused, verifyRequest, type RunRequest } from './identity.ts';
 import type { Liveness } from './liveness.ts';
 import type { TaskContext } from './worker.ts';
@@ -118,6 +118,33 @@ export const EFFECT_WEAKENED = 'a real attempt is out and its action is no longe
 
 const PLAN_WORKFLOW = 'kairo.workflow';
 
+/**
+ * A drive here that claimed workflow run's drive lease: the replays within it
+ * (of run, and of the child workflows it reaches) run under that lease.
+ */
+export interface Drive {
+	run: string;
+	generation: string;
+	/** The run is a child itself: a replay of its parent may drive it, too, under another lease. */
+	child: boolean;
+	/** It ended: nothing more is read by it. */
+	over: boolean;
+	/** Runs whose drive-on was left out for this drive to read them (Changes.readBy), not read yet (ADR 0107). */
+	readonly unread: Set<Reach>;
+	/** What a call within it ended with that is neither an outcome nor a wait: stopped, or (kept first) a transient error. */
+	failed?: Error;
+}
+
+/** The reach of a child run by a replay of its parent run of generation gen (on: published). */
+export interface Reach {
+	gen: string;
+	on: boolean;
+	/** The drive the replay is within. */
+	drive?: Drive;
+	/** The replay settles the run itself, and then reads it. */
+	settles?: boolean;
+}
+
 export class Embedded {
 	private readonly core: Core;
 	private readonly store: Store;
@@ -128,14 +155,24 @@ export class Embedded {
 	private handler?: ActionHandler;
 	private readonly waiters = new Map<string, Set<(r: RunInfo) => void>>();
 	/** Called with each run that settles in this process. */
-	private readonly settledHooks = new Set<(r: RunInfo) => void>();
+	private readonly settledHooks = new Set<(r: RunInfo, read: boolean) => void>();
 	/** Called with each run heard of settling in another process. */
 	private readonly heardHooks = new Set<(runId: string) => void>();
 	private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
 	private readonly running = new Map<string, AbortController>();
 	private readonly reached = new Map<string, number>();
+	/** Suspend mode: the replays here yet to read how a child run settles, by the run (reachKey). */
+	private readonly readers = new Map<string, Set<Reach>>();
+	/**
+	 * Expired drive leases of child workflows the last tick left, as no replay
+	 * had reached them, by workflow id. The replay that reaches one ends its
+	 * lease: it reads what settled before (ADR 0107).
+	 */
+	private readonly unreached = new Map<string, LeaseRow>();
 	/** Work started by this runtime (steps, timers): close waits for it. */
 	private readonly busy = new Set<Promise<unknown>>();
+	/** Of which, by the run it is for. */
+	private readonly busyOf = new Map<string, Set<Promise<unknown>>>();
 	/** Transactions under way, whoever began them: each may start a step (quiet). */
 	private readonly writing = new Set<Promise<unknown>>();
 	private closed = false;
@@ -157,13 +194,15 @@ export class Embedded {
 	/** Workflows driven by this process now: their drive leases are renewed with its steps' (ADR 0059). */
 	private drives = 0;
 	/**
-	 * Set by Kairo (ADR 0059). leaseParents: a run that settles leases its
-	 * parent workflow to this process, to be driven on (suspend mode).
-	 * lostDrive takes up a drive lease whose owner stopped. planFor gives
+	 * Set by Kairo (ADR 0059). leaseParents: a run that settles leaves in its
+	 * parent's drive lease that it is to be driven on (suspend mode).
+	 * lostDrive takes up a drive lease whose owner stopped. drivesHeld gives
+	 * the workflows driven here, whose leases are renewed. planFor gives
 	 * the definition of a plan not registered here (a wait made elsewhere).
 	 */
 	leaseParents = false;
 	lostDrive?: (l: LeaseRow) => Promise<void>;
+	drivesHeld: () => string[] = () => [];
 	/**
 	 * Wakes the drive that can reach a child its parent's replay has not reached: the root's in wait mode, its
 	 * parent's in suspend mode (ADR 0062, decision 1).
@@ -195,16 +234,23 @@ export class Embedded {
 		observe(this.observer, this.logger, this.now, o);
 	}
 
-	/** Tracks background work p, logging what goes wrong in it (but a run whose plan is another process's). */
-	private background(p: Promise<unknown>, msg: string, attrs: Record<string, unknown> = {}): void {
-		this.track(p.catch((e) => {
+	/** Tracks background work p, for run (none: ""), logging what goes wrong in it (but a run whose plan is another process's). */
+	private background(p: Promise<unknown>, msg: string, run = ''): void {
+		const work = this.track(p.catch((e) => {
 			if (e instanceof ParentNotReached) return;
 			try {
 				skipUnknownPlan(e);
 			} catch {
-				this.logger.warn(msg, { ...attrs, err: e });
+				this.logger.warn(msg, { ...(run ? { run } : {}), err: e });
 			}
 		}));
+		if (!run) return;
+		const of = this.busyOf.get(run) ?? new Set();
+		this.busyOf.set(run, of.add(work));
+		void work.finally(() => {
+			of.delete(work);
+			if (of.size === 0 && this.busyOf.get(run) === of) this.busyOf.delete(run);
+		});
 	}
 
 	static async open(opts: EmbeddedOptions): Promise<Embedded> {
@@ -243,8 +289,8 @@ export class Embedded {
 		return () => this.heardHooks.delete(hook);
 	}
 
-	/** Calls hook with each run that settles in this process; returns how to stop. */
-	onSettled(hook: (r: RunInfo) => void): () => void {
+	/** Calls hook with each run that settles in this process, and whether a replay here is sure to read it (Changes.read); returns how to stop. */
+	onSettled(hook: (r: RunInfo, read: boolean) => void): () => void {
 		this.settledHooks.add(hook);
 		return () => this.settledHooks.delete(hook);
 	}
@@ -252,6 +298,16 @@ export class Embedded {
 	/** Returns once the work started here (steps, timers that fired) is done. */
 	async idle(): Promise<void> {
 		while (this.busy.size > 0) await Promise.allSettled([...this.busy]);
+	}
+
+	/**
+	 * idle, for the work of run runId alone: the replay of reach reads the run
+	 * next, under a drive lease that keeps other processes from driving. What
+	 * settles the run from now on, it may miss (ADR 0107).
+	 */
+	async idleOf(runId: string, reach: Reach): Promise<void> {
+		for (let of; (of = this.busyOf.get(runId)); ) await Promise.allSettled([...of]);
+		this.unreads(runId, reach);
 	}
 
 	/** idle, and no transaction is under way either: no step is about to start. */
@@ -464,6 +520,53 @@ export class Embedded {
 		if (on) this.reached.set(key, n + 1);
 		else if (n <= 1) this.reached.delete(key);
 		else this.reached.set(key, n - 1);
+	}
+
+	/** Ends the reach of child run runId by the replay of reach, if it was published. */
+	unreach(runId: string, reach: Reach): void {
+		this.unreads(runId, reach);
+		if (reach.on) this.reach(runId, reach.gen, false);
+	}
+
+	/**
+	 * Notes that the replay of reach is yet to read how child run runId
+	 * settles, if a step this process runs settles it; or (settles) if the
+	 * replay does itself, a child workflow it drives.
+	 */
+	reads(runId: string, reach: Reach, settles: boolean): void {
+		if (!this.leaseParents) return;
+		reach.settles = settles;
+		const key = reachKey(runId, reach.gen);
+		const of = this.readers.get(key);
+		if (of) of.add(reach);
+		else this.readers.set(key, new Set([reach]));
+	}
+
+	private unreads(runId: string, reach: Reach): void {
+		const key = reachKey(runId, reach.gen);
+		const of = this.readers.get(key);
+		if (of?.delete(reach) && of.size === 0) this.readers.delete(key);
+	}
+
+	/**
+	 * The drive lease of a replay sure to read that child run runId, made
+	 * under parent's run of generation parentGen, settles now. own: by the
+	 * outcome of a step this process runs, which the replay waits for (idle).
+	 */
+	private readerOf(runId: string, parent: string, parentGen: string, own: boolean): Changes<unknown>['readBy'] {
+		for (const r of this.readers.get(reachKey(runId, parentGen)) ?? []) {
+			if (!r.drive || r.drive.over || !(own || r.settles)) continue;
+			r.drive.unread.add(r);
+			return { run: r.drive.run, generation: r.drive.generation, owner: this.owner, nested: r.drive.child || r.drive.run !== parent };
+		}
+		return undefined;
+	}
+
+	/** The lease the last tick left of child workflow id, as no replay had reached it; once. */
+	takeUnreached(id: string): LeaseRow | undefined {
+		const l = this.unreached.get(id);
+		this.unreached.delete(id);
+		return l;
 	}
 
 	/**
@@ -697,11 +800,16 @@ export class Embedded {
 		let leases = await this.store.expiredLeases(this.now(), 1000);
 		// Of runs made before generations: given theirs first, and read again (ADR 0097).
 		if (await this.adoptRuns(leases.filter((l) => !l.generation).map((l) => l.run))) leases = await this.store.expiredLeases(this.now(), 1000);
+		this.unreached.clear();
 		for (const l of leases) {
 			if (this.stopping) return;
+			if (l.act === 0) this.unreached.set(l.run, l); // before what may reach it is driven
 			// A workflow's driver stopped (ADR 0059).
 			const p = l.act === 0
-				? this.advance(l.run, async () => { await this.lostDrive?.(l); })
+				? this.advance(l.run, async () => {
+					this.unreached.delete(l.run);
+					await this.lostDrive?.(l);
+				}, true)
 				: this.recover(l);
 			if (await this.stuck(l.run, p))
 				await this.store.handOver({ ...l, owner: '', until: this.now() + this.leaseMs }).catch((e) => this.logger.warn('kairo: putting off a lease', { run: l.run, err: e }));
@@ -843,9 +951,11 @@ export class Embedded {
 	 * Applies apply to run runId if it may go on: one with a parent only once
 	 * a replay of the parent run it was made under reached it (ADR 0062,
 	 * 0097). One whose parent (or a run above it) is gone, finished, or made
-	 * again since is cancelled instead.
+	 * again since is cancelled instead. drive: it is for its drive lease. No
+	 * replay reaches a child started from outside: that lease is lostDrive's to
+	 * judge (ADR 0065).
 	 */
-	private async advance<T>(runId: string, apply: () => Promise<T>): Promise<T | false> {
+	private async advance<T>(runId: string, apply: () => Promise<T>, drive = false): Promise<T | false> {
 		const row = await this.store.get(runId);
 		if (!row?.parent) return apply();
 		let root = row.parent;
@@ -864,7 +974,7 @@ export class Embedded {
 		}
 		// Reached by a replay of the parent run it was made under, not of an
 		// earlier run of the parent's id (ADR 0097).
-		if (!this.reachedBy(runId, row.parentGeneration ?? '')) {
+		if (!this.reachedBy(runId, row.parentGeneration ?? '') && !(drive && startedOutside(row))) {
 			this.wakeTree?.(row.parent, root);
 			throw new ParentNotReached('the parent replay has not reached this child');
 		}
@@ -959,7 +1069,7 @@ export class Embedded {
 		this.renewalDue = false;
 		const once = async () => {
 			try {
-				await this.store.renewLeases(this.owner, this.now() + this.leaseMs);
+				await this.store.renewLeases(this.owner, this.now() + this.leaseMs, this.drivesHeld());
 			} finally {
 				this.renewing = false;
 				if (this.renewalDue && this.renewal) this.renewNow();
@@ -984,8 +1094,8 @@ export class Embedded {
 	 * whichever run has the id; "" (work that carries none) for no run.
 	 * Work for another run changes nothing of it, and throws StaleRunError.
 	 */
-	private async process(runId: string, gen: string, events: CoreEvent[], start?: RunStart & { plan: Compiled; at: number }, sharedRates: SharedRateSettlement[] = []): Promise<boolean> {
-		return (await this.processReported(runId, gen, events, start, sharedRates)).existing;
+	private async process(runId: string, gen: string, events: CoreEvent[], start?: RunStart & { plan: Compiled; at: number }): Promise<boolean> {
+		return (await this.processReported(runId, gen, events, start)).existing;
 	}
 
 	/**
@@ -1024,13 +1134,14 @@ export class Embedded {
 		start?: RunStart & { plan: Compiled; at: number },
 		sharedRates: SharedRateSettlement[] = [],
 		when?: (row: RunRow | undefined) => boolean,
+		own = false,
 	): Promise<{ existing: boolean; applied: boolean; generation: string }> {
 		// Steps admitted at once, in any try of the transaction below: given
 		// back unless carried out.
 		const admitted = new Map<string, { c: CoreCommand; gen: string }>();
 		let out: Awaited<ReturnType<Embedded["transact"]>>;
 		try {
-			out = await this.transact(runId, gen, events, start, sharedRates, admitted, when);
+			out = await this.transact(runId, gen, events, start, sharedRates, admitted, when, own);
 		} catch (e) {
 			for (const a of admitted.values()) this.unadmit?.(runId, a.gen, a.c);
 			throw e;
@@ -1047,20 +1158,24 @@ export class Embedded {
 			// be recovered.
 			this.reach(runId, start.reach.gen, true);
 			start.reach.on = true;
+			if (!start.workflow) this.reads(runId, start.reach, false);
 		}
 		return { ...this.afterTransaction(runId, out), generation: out.generation };
 	}
 
-	private transact(
+	/** own: events are the outcome of a step this process ran (dispatch). Until its transaction ends, the step is under way (idle). */
+	private async transact(
 		runId: string,
 		gen: string,
 		events: CoreEvent[],
 		start: (RunStart & { plan: Compiled; at: number }) | undefined,
 		sharedRates: SharedRateSettlement[],
 		admitted: Map<string, { c: CoreCommand; gen: string }>,
-		when?: (row: RunRow | undefined) => boolean,
+		when: ((row: RunRow | undefined) => boolean) | undefined,
+		own: boolean,
 	) {
-		return this.store.withRun(runId, (row) => {
+		const written: { changes?: Changes<unknown> } = {};
+		const out = await this.store.withRun(runId, (row) => {
 			// Of a drive that stopped with the runtime: it makes nothing more.
 			if (this.stopping && start?.signal?.aborted && !start.submitted) throw new Error('kairo: the runtime stops');
 			// A step's outcome ends its lease; a stale one only if no attempt of
@@ -1194,14 +1309,16 @@ export class Embedded {
 			// Driven by this process from its start (ADR 0059).
 			if (!row && start?.drive && !done) setLeases.push({ run: runId, act: 0, attempt: start.drive, owner: this.owner, until: at + this.leaseMs, generation: runGen });
 			const settled = SETTLED.has(res.status) && res.status !== row?.status;
-			// The parent's replay reached it: published, or (a run made now, its
-			// reach published once this commits) the start says so.
-			const parentIsDriving = this.reachedBy(runId, next.parentGeneration ?? '') || !!start?.reach;
 			// Its workflow is to be driven on: by this process, or, if it
-			// stops first, by whichever takes the lease up (ADR 0059).
-			if (settled && next.parent && this.leaseParents && !parentIsDriving)
-				setLeases.push({ run: next.parent, act: 0, attempt: newToken(), owner: this.owner, until: at + this.leaseMs, generation: next.parentGeneration });
-			return {
+			// stops first, by whichever takes the lease up (ADR 0059). Left out
+			// only if a replay here is sure to read it, under a drive lease that
+			// is still this process's (ADR 0107).
+			let readBy: Changes<unknown>['readBy'];
+			if (settled && next.parent && this.leaseParents) {
+				setLeases.push({ run: next.parent, act: 0, attempt: newToken(), owner: '', until: at + this.leaseMs, generation: next.parentGeneration });
+				readBy = this.readerOf(runId, next.parent, next.parentGeneration ?? '', own);
+			}
+			const changes = {
 				notify: settled,
 				events: recorded,
 				row: next,
@@ -1213,6 +1330,7 @@ export class Embedded {
 				clearTimers: done,
 				endLeases: ended,
 				setLeases,
+				...(readBy ? { readBy } : {}),
 				generation: runGen,
 				adoptGeneration: adopt,
 				// A retry after an ambiguously successful COMMIT sees the outcome
@@ -1220,7 +1338,10 @@ export class Embedded {
 				sharedRates,
 				result: { ...nothing, applied: true, started: !row, reached: !row && !!start, settled, commands, row: next, generation: runGen },
 			};
+			written.changes = changes;
+			return changes;
 		});
+		return { ...out, read: !!written.changes?.read };
 	}
 
 	private afterTransaction(runId: string, out: Awaited<ReturnType<Embedded['transact']>>): { existing: boolean; applied: boolean } {
@@ -1233,7 +1354,7 @@ export class Embedded {
 			this.observe({ kind: 'run.settled', runId, ...runAttrs(row), status: row.status, ...(row.error ? { error: row.error } : {}) });
 			const r = info(row);
 			for (const w of this.waiters.get(runId) ?? []) w(r);
-			for (const h of this.settledHooks) h(r);
+			for (const h of this.settledHooks) h(r, out.read);
 		}
 		// Along the way: what no process is doing (at most once a lease period).
 		if (this.now() - this.lastSweep >= this.leaseMs && !this.draining) this.background(this.tick(), 'kairo: sweeping');
@@ -1269,7 +1390,7 @@ export class Embedded {
 		switch (c.kind) {
 			case 'dispatch':
 				if (this.stopping && !c.intent) return;
-				this.background(this.dispatch(runId, gen, c), "kairo: applying a step's outcome", { run: runId });
+				this.background(this.dispatch(runId, gen, c), "kairo: applying a step's outcome", runId);
 				return;
 			case 'timer': {
 				if (this.manualTimers || this.draining) return; // fired by tick only, or by another process
@@ -1278,7 +1399,7 @@ export class Embedded {
 				const t: TimerRow = { run: runId, timer: c.timer!, act: c.act ?? 0, at: c.at!, generation: gen };
 				this.timers.set(tk, setTimeout(() => {
 					this.timers.delete(tk);
-					if (!this.closed) this.background(this.fire(t), 'kairo: firing a timer', { run: runId });
+					if (!this.closed) this.background(this.fire(t), 'kairo: firing a timer', runId);
 				}, Math.max(0, c.at! - this.now())));
 				return;
 			}
@@ -1372,7 +1493,7 @@ export class Embedded {
 		const ev = outcome(res, c.act!, c.attempt ?? 0, this.now());
 		for (let delay = 100; !this.closed; delay = Math.min(delay * 2, 5000)) {
 			try {
-				await this.process(runId, gen, [ev], undefined, res.sharedRate ? [res.sharedRate] : []);
+				await this.processReported(runId, gen, [ev], undefined, res.sharedRate ? [res.sharedRate] : [], undefined, true);
 				break;
 			} catch (e) {
 				// For an earlier run of the id: it changed nothing, and is not tried again (ADR 0097).
@@ -1466,7 +1587,7 @@ export interface RunStart {
 	 * made it, has committed (on); not before, and not if it did not. In that
 	 * transaction the start itself says the parent's replay reached it.
 	 */
-	reach?: { gen: string; on: boolean };
+	reach?: Reach;
 	/**
 	 * A submission from outside a drive (run, submit; embedded). A run it
 	 * finds is refused, before anything of it is written, if it is under
@@ -1486,6 +1607,16 @@ export interface RunStart {
  */
 function reachKey(runId: string, parentGen: string): string {
 	return `${runId}\0${parentGen}`;
+}
+
+/** Whether drive lease l was left by a drive that ended, a run having settled during it (Store.endDrive, ADR 0107). */
+export function settledInDrive(l: LeaseRow): boolean {
+	return l.owner === '' && l.attempt === 0;
+}
+
+/** Whether workflow run row joined its parent from outside a workflow (ADR 0065). */
+function startedOutside(row: RunRow): boolean {
+	return (JSON.parse(row.input ?? 'null') as { external_parent?: unknown } | null)?.external_parent === true;
 }
 
 /** A drive lease's token: a nonzero int32 (ADR 0059). */

@@ -152,7 +152,32 @@ export interface Changes<T> {
 	 * it), they are its.
 	 */
 	adoptGeneration?: boolean;
+	/**
+	 * Written over the leases there, of the same generation. The drive lease
+	 * (act 0) of another run than the one changed is different: the run
+	 * settled, and its parent is to be driven on (ADR 0107). If a process holds
+	 * that lease (its owner is not empty), expired or not, only its attempt
+	 * changes: its drive, as it ends, sees that a run settled meanwhile
+	 * (endDrive). So it is, too, for each drive lease held on a workflow above
+	 * that parent, whose replay drives the parent within its own. Held by none,
+	 * it is written with no owner and attempt 0, which any process may claim at
+	 * once (claimDrive); one there ends no later than it did.
+	 */
 	setLeases?: LeaseRow[];
+	/**
+	 * The drive lease (run, generation, owner) of a replay that is sure to
+	 * read that the run settled. If that owner still holds it, read in this
+	 * transaction once the run's row is locked, the parent's lease in
+	 * setLeases is left out, and read set (ADR 0107): but every other lease held
+	 * on that parent and above it is noted as in setLeases, for its replay may
+	 * have missed it. nested: there may be such, as that parent is a child
+	 * itself. A store that knows nothing of it writes the lease each time. The
+	 * replay of a process that took the lease over finds the run by withRun,
+	 * and so waits for the transactions on it that did not see the lease move.
+	 */
+	readBy?: Pick<LeaseRow, 'run' | 'generation' | 'owner'> & { nested?: boolean };
+	/** Set by the store: readBy was found held. */
+	read?: boolean;
 	/** Steps (acts) whose leases end: their outcome is in. Only leases of generation end (ADR 0097). */
 	endLeases?: number[];
 	/** The generation of the run the changes are for (ADR 0097). */
@@ -204,8 +229,14 @@ export interface Store {
 	 * transaction per tree; at most limit trees. Returns how many.
 	 */
 	removeFinished(cutoff: number, limit: number): Promise<number>;
-	/** Extends owner's leases to until; one that ends later (taken since this was sent) keeps its end. */
-	renewLeases(owner: string, until: number): Promise<void>;
+	/**
+	 * Extends owner's leases to until: its steps', and the drive leases (act 0)
+	 * of the workflows drives, which it drives now. Another drive lease in its
+	 * name (of a process before it, or whose claim's answer was lost) ends, for
+	 * a tick to take up (ADR 0107). One that ends later (taken since this was
+	 * sent) keeps its end.
+	 */
+	renewLeases(owner: string, until: number, drives: string[]): Promise<void>;
 	/**
 	 * Hands a step's lease to l.owner until l.until (ADR 0052: the step runs
 	 * elsewhere). Nothing if the lease is gone (its outcome is in already),
@@ -232,13 +263,17 @@ export interface Store {
 	 * Sets the drive lease l (act 0) unless another owner holds it unexpired
 	 * at now; whether it did (ADR 0059). Only for the run of l.generation,
 	 * checked in the same statement; a lease of another generation is an
-	 * earlier run's, and does not hold it (ADR 0097).
+	 * earlier run's, and does not hold it (ADR 0097). Nor does one with no
+	 * owner and attempt 0: a run settled, and none drives its workflow on yet
+	 * (ADR 0107).
 	 */
 	claimDrive(l: LeaseRow, now: number): Promise<boolean>;
 	/**
 	 * Ends the drive lease l (run, owner, attempt: its token, and
 	 * generation, all as held): removed, or (resume) left expired and
-	 * ownerless at now, for a tick to take up.
+	 * ownerless at now, for a tick to take up. If the owner holds it with
+	 * another attempt, a run settled during the drive (Changes.setLeases): it
+	 * is left expired in either case, with attempt 0 (ADR 0107).
 	 */
 	endDrive(l: LeaseRow, now: number, resume: boolean): Promise<void>;
 	/** Root runs (no parent) in creation order (ADR 0059). */
@@ -399,10 +434,81 @@ const CLAIM = (p: string, ph: (i: number) => string) =>
 	`INSERT INTO ${p}lease (run, act, attempt, owner, until, generation)
 	 SELECT CAST(${ph(1)} AS TEXT), 0, CAST(${ph(2)} AS BIGINT), CAST(${ph(3)} AS TEXT), CAST(${ph(4)} AS BIGINT), CAST(${ph(5)} AS TEXT) WHERE EXISTS (SELECT 1 FROM ${p}run WHERE id = ${ph(6)} AND generation = ${ph(7)})
 	 ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until, generation = excluded.generation
-	 WHERE ${p}lease.owner = excluded.owner OR ${p}lease.until < ${ph(8)} OR COALESCE(${p}lease.generation, '') <> excluded.generation`;
+	 WHERE ${p}lease.owner = excluded.owner OR ${p}lease.until < ${ph(8)} OR (${p}lease.owner = '' AND ${p}lease.attempt = 0) OR COALESCE(${p}lease.generation, '') <> excluded.generation`;
 
+/** Parameters: run, owner, generation. */
 const DRIVE_WHERE = (ph: (i: number) => string, from: number) =>
-	`WHERE run = ${ph(from)} AND act = 0 AND owner = ${ph(from + 1)} AND attempt = ${ph(from + 2)} AND COALESCE(generation, '') = ${ph(from + 3)}`;
+	`WHERE run = ${ph(from)} AND act = 0 AND owner = ${ph(from + 1)} AND COALESCE(generation, '') = ${ph(from + 2)}`;
+
+/** Ends a drive (endDrive), but for one during which a run settled. Parameters: run, owner, generation, attempt. */
+const END_DRIVE = (p: string, ph: (i: number) => string) => `DELETE FROM ${p}lease ${DRIVE_WHERE(ph, 1)} AND attempt = ${ph(4)}`;
+
+/** Leaves a drive to be driven on: asked to, or a run settled during it. Parameters: until, attempt, run, owner, generation. */
+const RESUME_DRIVE = (p: string, ph: (i: number) => string) =>
+	`UPDATE ${p}lease SET until = ${ph(1)}, owner = '', attempt = CASE WHEN attempt = ${ph(2)} THEN attempt ELSE 0 END ${DRIVE_WHERE(ph, 3)}`;
+
+/** A workflow (its parameter) and those above it by parent, a CTE. */
+const ABOVE = (p: string, run: string) => `above(id, depth) AS (
+	SELECT CAST(${run} AS TEXT), 0
+	UNION ALL SELECT r.parent, a.depth + 1 FROM ${p}run r JOIN above a ON r.id = a.id WHERE r.parent IS NOT NULL
+)`;
+
+/** The drive leases (act 0) processes hold, but the one of a run (its parameter). */
+const HELD_BUT = (run: string) => `act = 0 AND owner <> '' AND run <> ${run}`;
+
+/**
+ * Whether Changes.readBy is held (parameters: run, owner, generation); and
+ * for a nested one (parameters: the parent, those three, run) whether another
+ * drive lease is, on the parent or above. The transaction holds the lock of
+ * the run's row by then, and the statement sees what was committed before it
+ * began (PostgreSQL: READ COMMITTED). So if another process took the lease
+ * over, or has one of the others, and its replay found the run before that
+ * lock, it sees so; a replay that finds the run after waits for the lock, and
+ * reads how the run settled (ADR 0107). cte: one before, whose parameters
+ * end before from.
+ */
+const READ_BY = (p: string, ph: (i: number) => string, nested: boolean, from = 1, cte = '') => {
+	const at = nested ? from + 1 : from;
+	const ctes = [...(cte ? [cte] : []), ...(nested ? [ABOVE(p, ph(from))] : [])];
+	return `${ctes.length > 0 ? `WITH RECURSIVE ${ctes.join(', ')} ` : ''}SELECT EXISTS (SELECT 1 FROM ${p}lease ${DRIVE_WHERE(ph, at)}) AS held${
+		nested ? `, EXISTS (SELECT 1 FROM ${p}lease WHERE ${HELD_BUT(ph(at + 3))} AND run IN (SELECT id FROM above)) AS others` : ''}`;
+};
+
+/** Tells the drives that hold a lease on a workflow or above it that a run settled (Changes.setLeases). Parameters: workflow, attempt, but (a run). */
+const NOTE_HELD = (p: string, ph: (i: number) => string) =>
+	`WITH RECURSIVE ${ABOVE(p, ph(1))} ${NOTE(p, ph)} AND run IN (SELECT id FROM above)`;
+
+const NOTE = (p: string, ph: (i: number) => string) => `UPDATE ${p}lease SET attempt = ${ph(2)} WHERE ${HELD_BUT(ph(3))}`;
+
+/**
+ * Leaves that a workflow is to be driven on in its drive lease (Changes.setLeases).
+ * One of another generation is not replaced (ADR 0097). Parameters: run,
+ * until, generation, attempt.
+ */
+const DRIVE_ON = (p: string, ph: (i: number) => string, from = 1) =>
+	`INSERT INTO ${p}lease (run, act, attempt, owner, until, generation)
+	 SELECT CAST(${ph(from)} AS TEXT), 0, 0, '', CAST(${ph(from + 1)} AS BIGINT), CAST(${ph(from + 2)} AS TEXT) WHERE true
+	 ON CONFLICT (run, act) DO UPDATE SET attempt = CASE WHEN ${p}lease.owner = '' THEN 0 ELSE ${ph(from + 3)} END,
+	  until = CASE WHEN ${p}lease.owner = '' AND ${p}lease.until > excluded.until THEN excluded.until ELSE ${p}lease.until END
+	 WHERE COALESCE(${p}lease.generation, '') = COALESCE(excluded.generation, '')`;
+
+/**
+ * NOTE_HELD, its leases locked from the workflow up before any is written, as
+ * each settlement in the tree does: none waits for another in a circle. put:
+ * a CTE done first, whose parameters begin at 4. PostgreSQL only.
+ */
+const PG_NOTE_HELD = (p: string, put = '') => `WITH RECURSIVE ${put ? `put AS (${put} RETURNING run), ` : ''}${ABOVE(p, '$1')}, locked AS MATERIALIZED (
+	SELECT l.run FROM ${put ? '(SELECT count(*) FROM put) first, ' : ''}${p}lease l JOIN above a ON l.run = a.id
+	WHERE l.act = 0 AND l.owner <> '' AND l.run <> $3 ORDER BY a.depth FOR UPDATE OF l
+) ${NOTE(p, dollar)} AND run IN (SELECT run FROM locked)`;
+
+/**
+ * DRIVE_ON and NOTE_HELD in one statement. The workflow's own lease first,
+ * though there be none yet: locked after those above it, it would be waited
+ * for in a circle. Parameters: workflow, attempt, workflow, and those of
+ * DRIVE_ON.
+ */
+const PG_DRIVE_ON = (p: string) => PG_NOTE_HELD(p, DRIVE_ON(p, dollar, 4));
 
 /** A step's or drive's lease, written with its generation; one of another generation is not replaced (ADR 0097). */
 const SET_LEASE = (p: string, ph: (i: number) => string) =>
@@ -593,8 +699,12 @@ export class SQLiteStore implements Store {
 			put: this.db.prepare(PUT(p, qmark)),
 			adopt: ADOPT(p, qmark).map((q) => this.db.prepare(q)),
 			claim: this.db.prepare(CLAIM(p, qmark)),
-			endDrive: this.db.prepare(`DELETE FROM ${p}lease ${DRIVE_WHERE(qmark, 1)}`),
-			resumeDrive: this.db.prepare(`UPDATE ${p}lease SET until = ?, owner = '' ${DRIVE_WHERE(qmark, 2)}`),
+			endDrive: this.db.prepare(END_DRIVE(p, qmark)),
+			resumeDrive: this.db.prepare(RESUME_DRIVE(p, qmark)),
+			readBy: this.db.prepare(READ_BY(p, qmark, false)),
+			readNested: this.db.prepare(READ_BY(p, qmark, true)),
+			noteHeld: this.db.prepare(NOTE_HELD(p, qmark)),
+			driveOn: this.db.prepare(DRIVE_ON(p, qmark)),
 			event: this.db.prepare(`INSERT INTO ${p}event (run, seq, body) VALUES (?, ?, ?)`),
 			setTimer: this.db.prepare(SET_TIMER(p, qmark)),
 			delTimer: this.db.prepare(`DELETE FROM ${p}timer WHERE run = ? AND timer = ? AND COALESCE(generation, '') = ?`),
@@ -604,7 +714,7 @@ export class SQLiteStore implements Store {
 			endLease: this.db.prepare(`DELETE FROM ${p}lease WHERE run = ? AND act = ? AND COALESCE(generation, '') = ?`),
 			clearLeases: this.db.prepare(`DELETE FROM ${p}lease WHERE run = ?`),
 			expired: this.db.prepare(`SELECT run, act, attempt, owner, until, COALESCE(generation, '') AS generation FROM ${p}lease WHERE until < ? ORDER BY until LIMIT ?`),
-			renew: this.db.prepare(`UPDATE ${p}lease SET until = ? WHERE owner = ? AND until < ?`),
+			renew: this.db.prepare(`UPDATE ${p}lease SET until = ? WHERE owner = ? AND until < ? AND (act <> 0 OR run IN (SELECT value FROM json_each(?)))`),
 			expire: this.db.prepare(`UPDATE ${p}lease SET until = ? WHERE owner = ?`),
 			leaseOwners: this.db.prepare(`SELECT DISTINCT owner FROM ${p}lease WHERE until >= ? AND owner <> ''`),
 			nextTimer: this.db.prepare(`SELECT MIN(at) AS t FROM ${p}timer`),
@@ -689,10 +799,21 @@ export class SQLiteStore implements Store {
 				this.q.clearTimers.run(id);
 				this.q.clearLeases.run(id);
 			}
+			const by = c.readBy;
+			const found = by && (by.nested
+				? this.q.readNested.get(c.row!.parent, by.run, by.owner, by.generation ?? '', by.run)
+				: this.q.readBy.get(by.run, by.owner, by.generation ?? ''));
+			if (found) c.read = !!found.held;
 			for (const t of c.deleteTimers ?? []) this.q.delTimer.run(id, t, c.generation ?? '');
 			for (const t of c.setTimers ?? []) this.q.setTimer.run(t.run, t.timer, t.act, t.at, nullGen(t.generation));
 			for (const a of c.endLeases ?? []) this.q.endLease.run(id, a, c.generation ?? '');
-			for (const l of c.setLeases ?? []) this.q.setLease.run(l.run, l.act, l.attempt, l.owner, l.until, nullGen(l.generation));
+			for (const l of c.setLeases ?? []) {
+				if (l.act !== 0 || l.run === id) this.q.setLease.run(l.run, l.act, l.attempt, l.owner, l.until, nullGen(l.generation));
+				else if (!c.read) {
+					this.q.noteHeld.run(l.run, l.attempt, l.run);
+					this.q.driveOn.run(l.run, l.until, nullGen(l.generation), l.attempt);
+				} else if (found.others) this.q.noteHeld.run(l.run, l.attempt, by!.run);
+			}
 			if (c.sharedRates?.length) {
 				const now = this.storeNow();
 				for (const rate of [...c.sharedRates].sort((a, b) => a.destination.localeCompare(b.destination))) this.settleRate(rate, now);
@@ -798,8 +919,8 @@ export class SQLiteStore implements Store {
 		};
 	}
 
-	async renewLeases(owner: string, until: number): Promise<void> {
-		this.q.renew.run(until, owner, until);
+	async renewLeases(owner: string, until: number, drives: string[]): Promise<void> {
+		this.q.renew.run(until, owner, until, JSON.stringify(drives));
 	}
 
 	async nextWake(): Promise<number | null> {
@@ -828,8 +949,9 @@ export class SQLiteStore implements Store {
 	}
 
 	async endDrive(l: LeaseRow, now: number, resume: boolean): Promise<void> {
-		if (resume) this.q.resumeDrive.run(now - 1, l.run, l.owner, l.attempt, l.generation ?? '');
-		else this.q.endDrive.run(l.run, l.owner, l.attempt, l.generation ?? '');
+		const gen = l.generation ?? '';
+		if (!resume && Number(this.q.endDrive.run(l.run, l.owner, gen, l.attempt).changes) > 0) return;
+		this.q.resumeDrive.run(now - 1, l.attempt, l.run, l.owner, gen);
 	}
 
 	async list(f: ListFilter): Promise<RunRow[]> {
@@ -1061,15 +1183,27 @@ export class PostgresStore implements Store {
 				xid = put.rows[0]?.xid;
 				if (ch.adoptGeneration && r.generation) for (const q of ADOPT(p, dollar)) await c.query(q, [r.generation, id]);
 			}
+			const by = ch.readBy;
+			const nested = !!by?.nested;
+			const byArgs = by && [...(nested ? [ch.row!.parent] : []), by.run, by.owner, by.generation ?? '', ...(nested ? [by.run] : [])];
+			let found: { held: boolean; others?: boolean } | undefined;
 			if (ch.clearTimers) {
 				await c.query(`DELETE FROM ${p}timer WHERE run = $1`, [id]);
-				await c.query(`DELETE FROM ${p}lease WHERE run = $1`, [id]);
-			}
+				const clear = `DELETE FROM ${p}lease WHERE run = $1`;
+				// Read with the same statement: no round trip of its own.
+				if (byArgs) found = (await c.query(READ_BY(p, dollar, nested, 2, `ended AS (${clear})`), [id, ...byArgs])).rows[0];
+				else await c.query(clear, [id]);
+			} else if (byArgs) found = (await c.query(READ_BY(p, dollar, nested), byArgs)).rows[0];
+			if (found) ch.read = found.held;
 			for (const t of ch.deleteTimers ?? [])
 				await c.query(`DELETE FROM ${p}timer WHERE run = $1 AND timer = $2 AND COALESCE(generation, '') = $3`, [id, t, ch.generation ?? '']);
 			for (const t of ch.setTimers ?? []) await c.query(SET_TIMER(p, dollar), [t.run, t.timer, t.act, t.at, nullGen(t.generation)]);
 			for (const a of ch.endLeases ?? []) await c.query(`DELETE FROM ${p}lease WHERE run = $1 AND act = $2 AND COALESCE(generation, '') = $3`, [id, a, ch.generation ?? '']);
-			for (const l of ch.setLeases ?? []) await c.query(SET_LEASE(p, dollar), [l.run, l.act, l.attempt, l.owner, l.until, nullGen(l.generation)]);
+			for (const l of ch.setLeases ?? []) {
+				if (l.act !== 0 || l.run === id) await c.query(SET_LEASE(p, dollar), [l.run, l.act, l.attempt, l.owner, l.until, nullGen(l.generation)]);
+				else if (!ch.read) await c.query(PG_DRIVE_ON(p), [l.run, l.attempt, l.run, l.run, l.until, nullGen(l.generation), l.attempt]);
+				else if (found!.others) await c.query(PG_NOTE_HELD(p), [l.run, l.attempt, by!.run]);
+			}
 			if (ch.sharedRates?.length) {
 				const now = await this.storeNow(c);
 				for (const rate of [...ch.sharedRates].sort((a, b) => a.destination.localeCompare(b.destination))) await this.settleRate(c, rate, now);
@@ -1211,8 +1345,15 @@ export class PostgresStore implements Store {
 		return { leases: leases.rows.map(lease), timers: timers.rows.map(timerRow) };
 	}
 
-	async renewLeases(owner: string, until: number): Promise<void> {
-		await this.pool.query(`UPDATE ${this.p}lease SET until = $1 WHERE owner = $2 AND until < $1`, [until, owner]);
+	async renewLeases(owner: string, until: number, drives: string[]): Promise<void> {
+		// It waits for no lease while it holds others (PG_DRIVE_ON): those locked
+		// now are left out, and renewed after, each by itself.
+		const lease = `${this.p}lease`;
+		const mine = `owner = $2 AND until < $1 AND (act <> 0 OR run IN (SELECT jsonb_array_elements_text($3::jsonb)))`;
+		const { rows } = await this.pool.query(`WITH free AS MATERIALIZED (SELECT run, act FROM ${lease} WHERE ${mine} FOR UPDATE SKIP LOCKED),
+			 renewed AS (UPDATE ${lease} l SET until = $1 FROM free WHERE l.run = free.run AND l.act = free.act)
+			SELECT run, act FROM ${lease} WHERE ${mine} EXCEPT SELECT run, act FROM free`, [until, owner, JSON.stringify(drives)]);
+		for (const l of rows) await this.pool.query(`UPDATE ${lease} SET until = $1 WHERE run = $2 AND act = $3 AND owner = $4 AND until < $1`, [until, l.run, l.act, owner]);
 	}
 
 	async expireLeases(owner: string, now: number): Promise<void> {
@@ -1236,8 +1377,8 @@ export class PostgresStore implements Store {
 
 	async endDrive(l: LeaseRow, now: number, resume: boolean): Promise<void> {
 		const gen = l.generation ?? '';
-		if (resume) await this.pool.query(`UPDATE ${this.p}lease SET until = $1, owner = '' ${DRIVE_WHERE(dollar, 2)}`, [now - 1, l.run, l.owner, l.attempt, gen]);
-		else await this.pool.query(`DELETE FROM ${this.p}lease ${DRIVE_WHERE(dollar, 1)}`, [l.run, l.owner, l.attempt, gen]);
+		if (!resume && (await this.pool.query(`${END_DRIVE(this.p, dollar)} RETURNING run`, [l.run, l.owner, gen, l.attempt])).rows.length > 0) return;
+		await this.pool.query(RESUME_DRIVE(this.p, dollar), [now - 1, l.attempt, l.run, l.owner, gen]);
 	}
 
 	async list(f: ListFilter): Promise<RunRow[]> {

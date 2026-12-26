@@ -9,7 +9,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { HttpBackend, type Backend, type DriveClaim } from './backend.ts';
 import { BodyTooLargeError, SignatureError, checkURL, normalizeMaxBody, post, readBody, sign, verify } from './http.ts';
 import { KairoError, finished, type EffectName, type NodeSpec, type RunInfo } from './client.ts';
-import { EffectWeakenedError, Embedded, generationsOf, info as rowInfo, newToken, ParentGenNeededError, type RunStart } from './embedded.ts';
+import { EffectWeakenedError, Embedded, generationsOf, info as rowInfo, newToken, ParentGenNeededError, settledInDrive, type Drive, type Reach, type RunStart } from './embedded.ts';
 import {
 	CALL_ID_RULE,
 	callIdRuleOf,
@@ -689,9 +689,10 @@ export class Kairo {
 	readonly suspend: boolean;
 	/**
 	 * Workflows being driven here, by driveKey (the run of the id of a
-	 * generation, ADR 0097); suspend mode: those to drive again after.
+	 * generation, ADR 0097), and by how many drives; suspend mode: those to
+	 * drive again after.
 	 */
-	private readonly drivingIds = new Set<string>();
+	private readonly drivingIds = new Map<string, number>();
 	private readonly redriving = new Set<string>();
 	private readonly again = new Set<string>();
 	private readonly redrives = new Set<Promise<void>>();
@@ -740,6 +741,9 @@ export class Kairo {
 			this.rt = rt;
 			if (opts.logger) rt.logger = opts.logger;
 			if (opts.observe) rt.observer = opts.observe;
+			// Before start, too: a workflow may be run by then.
+			rt.leaseParents = this.suspend;
+			rt.drivesHeld = () => [...this.drivingIds.keys()].map((key) => key.slice(0, key.lastIndexOf('\0')));
 			// A process that lost its liveness mark may have had its work taken
 			// up already: it stops, as a process that stops (ADR 0086).
 			rt.onLost = () => {
@@ -847,14 +851,13 @@ export class Kairo {
 			// #193). In suspend mode each workflow is driven on its own.
 			rt.wakeTree = (parent, root) => this.redrive(this.suspend ? parent : root);
 			rt.planFor = waitPlan;
-			rt.leaseParents = this.suspend;
 		}
 		if (this.suspend && rt) {
 			// A call that settles drives its workflow on (its id is the
 			// workflow's id, "/", the call's key).
-			this.stopHook = this.backend.onSettled!((r) => {
+			this.stopHook = this.backend.onSettled!((r, read) => {
 				const i = r.run_id.lastIndexOf('/');
-				if (i > 0) this.redrive(r.run_id.slice(0, i));
+				if (i > 0 && !read) this.redrive(r.run_id.slice(0, i));
 			});
 		} else if (rt) {
 			// Wait mode: a resident process takes up, once a lease period, what
@@ -1079,33 +1082,93 @@ export class Kairo {
 		this.redriving.add(id);
 		const p = (async () => {
 			try {
-				do {
+				for (let more = true; more; ) {
 					this.again.delete(id);
-					let info: RunInfo;
-					try {
-						info = await this.backend.get(id);
-					} catch {
-						return;
-					}
-					const w = workflowOf(info.input);
-					if (info.plan !== PLAN_WORKFLOW || finished(info) || !w) return;
-					try {
-						// Driven here already: by this run's drive, not an earlier
-						// run's of the id (ADR 0097).
-						const gen = await this.generationOf(id, info);
-						if (this.drivingIds.has(driveKey(id, gen))) return;
-						await this.drive(id, gen, w.name, w.input, info.parent, 0);
-					} catch {
-						// Suspended again, failed (recorded), cancelled, driven
-						// elsewhere, or of a version not here.
-					}
-				} while (this.again.has(id) && !this.closing);
+					const driving = await this.driveOn(id);
+					// Ended, or asked again meanwhile, in one step: no request
+					// falls between (issue #286). Driven here already, it goes on
+					// as that drive ends (letDriveGo).
+					if (driving && this.drivingIds.has(driving)) {
+						this.again.add(id);
+						more = false;
+					} else more = (!!driving || this.again.has(id)) && !this.closing;
+				}
 			} finally {
 				this.redriving.delete(id);
 			}
 		})();
 		this.redrives.add(p);
 		void p.finally(() => this.redrives.delete(p));
+	}
+
+	/**
+	 * Drives workflow id on, for redrive. If a drive of its run is here already
+	 * (this run's, not an earlier run's of the id, ADR 0097), it does not, and
+	 * returns that run's key (driveKey).
+	 */
+	private async driveOn(id: string): Promise<string | undefined> {
+		try {
+			const info = await this.backend.get(id);
+			const w = workflowOf(info.input);
+			if (info.plan !== PLAN_WORKFLOW || finished(info) || !w) return undefined;
+			const gen = await this.generationOf(id, info);
+			if (this.drivingIds.has(driveKey(id, gen))) return driveKey(id, gen);
+			await this.drive(id, gen, w.name, w.input, info.parent, 0);
+		} catch {
+			// Suspended again, failed (recorded), cancelled, of a version not
+			// here, or the store failed: what settled is in the store, and a
+			// tick takes it up. Or driven elsewhere: that process sees that a
+			// run settled (ADR 0107).
+		}
+		return undefined;
+	}
+
+	/** Counts a drive of the run of id of generation gen here, until letDriveGo: a request to drive it on meanwhile is kept for its end. */
+	private holdDrive(id: string, gen: string): void {
+		const key = driveKey(id, gen);
+		this.drivingIds.set(key, (this.drivingIds.get(key) ?? 0) + 1);
+	}
+
+	private letDriveGo(id: string, gen: string): void {
+		const key = driveKey(id, gen);
+		const n = (this.drivingIds.get(key) ?? 1) - 1;
+		if (n > 0) {
+			this.drivingIds.set(key, n);
+			return;
+		}
+		this.drivingIds.delete(key);
+		// Of a redrive that goes on by itself, or asked during this drive.
+		if (this.again.has(id) && !this.redriving.has(id)) this.redrive(id);
+	}
+
+	/**
+	 * Ends this process's drive lease on workflow id (Store.endDrive). One the
+	 * store did not end is ended later, until the process closes: it would keep
+	 * every other from driving the workflow on until it expires.
+	 */
+	private async endDrive(id: string, gen: string, token: number, resume: boolean): Promise<void> {
+		try {
+			await this.rt!.endDrive(id, token, gen, resume);
+		} catch (err) {
+			this.logger.warn('kairo: ending a drive lease', { workflow: id, err });
+			this.later(this.rt!.lease / 3, () => this.endDrive(id, gen, token, resume));
+		}
+	}
+
+	/**
+	 * Suspend mode: drives workflow id, a child started from outside, on once
+	 * the lease this process has, or handed over, expired: a tick would only
+	 * end that, and leave it to who started it (ADR 0065).
+	 */
+	private driveLater(id: string): void {
+		if (this.suspend) this.later(this.rt!.lease + 50, () => this.redrive(id));
+	}
+
+	/** Does fn ms from now, unless the process closes first. */
+	private later(ms: number, fn: () => Promise<void> | void): void {
+		setTimeout(() => {
+			if (!this.closing) void this.hold(Promise.resolve(fn()));
+		}, Math.max(ms, 10)).unref();
 	}
 
 	private async plan(name: string, root: unknown, vars?: Record<string, unknown>): Promise<void> {
@@ -1832,9 +1895,18 @@ export class Kairo {
 	 * later run of the id is this one's (ADR 0103).
 	 */
 	private async drive(id: string, gen: string, name: string, input: unknown, parent: string | undefined, token: number): Promise<unknown> {
+		if (this.rt && !gen) gen = await this.rt.currentGeneration(id);
+		this.holdDrive(id, gen);
+		try {
+			return await this.driveHeld(id, gen, name, input, parent, token);
+		} finally {
+			this.letDriveGo(id, gen);
+		}
+	}
+
+	private async driveHeld(id: string, gen: string, name: string, input: unknown, parent: string | undefined, token: number): Promise<unknown> {
 		const rt = this.rt;
 		const remote = this.backend instanceof HttpBackend ? this.backend : undefined;
-		if (rt && !gen) gen = await rt.currentGeneration(id);
 		if (remote) {
 			const info = await this.backend.get(id, { input: true });
 			this.ofKairodGen(id, info, gen);
@@ -1860,6 +1932,7 @@ export class Kairo {
 			this.ofKairodGen(id, await this.backend.get(id), gen);
 			throw new StaleRunError(`kairo: the work is for an earlier run of the same id: workflow ${id}`);
 		}
+		let outside = !!parent; // started from outside: a child that starts with a drive of its own
 		if (rt && token === 0) {
 			const info = await rt.getGen(id, gen); // the run driven, not one of the id after it
 			if (finished(info)) return done(id, info);
@@ -1874,12 +1947,24 @@ export class Kairo {
 				throw e;
 			}
 			token = newToken();
-			if (!(await rt.claimDrive(id, token, gen))) throw new DrivenElsewhere(`workflow ${id} is driven by another process`);
+			outside = !!w?.externalParent;
+			const claimed = await rt.claimDrive(id, token, gen).catch((e) => {
+				if (outside) this.driveLater(id); // it may be claimed all the same
+				throw e;
+			});
+			if (!claimed) throw new DrivenElsewhere(`workflow ${id} is driven by another process`);
 		}
 		rt?.driving(true);
+		const drive: Drive | undefined = rt && { run: id, generation: gen, child: !!parent, over: false, unread: new Set() };
 		try {
-			return await this.runAs(name, input, id, parent ? { id: parent } : undefined, gen, claim?.run.generation ?? '');
-		} catch (e) {
+			return await this.runAs(name, input, id, parent ? { id: parent } : undefined, gen, claim?.run.generation ?? '', drive);
+		} catch (err) {
+			let e = err;
+			if (drive) {
+				drive.over = true;
+				// Not a wait's alone: Promise.allSettled may hide what else ended it.
+				if (e instanceof Suspended && isWorkflowRetry(drive.failed)) e = drive.failed;
+			}
 			if ((this.draining || this.closing) && remote && claim) {
 				await remote.releaseWorkflow(claim, true);
 				claim = undefined;
@@ -1907,6 +1992,7 @@ export class Kairo {
 				}
 				const retry = rt.retryDrive(id, token, gen);
 				await retry.done.catch((err) => this.logger.warn('kairo: handing over a workflow for retry', { workflow: id, err }));
+				if (releaseRetry(e) && outside) this.driveLater(id);
 				if (releaseRetry(e)) this.logger.warn('kairo: retrying a workflow after a transient error', { workflow: id, err: e, retryAt: retry.at });
 				if (this.suspend) {
 					// Stopped at a call or child made for another request (ADR
@@ -1919,7 +2005,16 @@ export class Kairo {
 				}
 				throw e;
 			}
-			if (rt) await rt.endDrive(id, token, gen, !(e instanceof Suspended)).catch((err) => this.logger.warn('kairo: ending a drive lease', { workflow: id, err }));
+			if (drive) {
+				// Suspended, not having read a run it was to read: driven again,
+				// as if that run had settled during it (token 0 is not its own).
+				const missed = e instanceof Suspended && drive.unread.size > 0;
+				if (missed) this.again.add(id);
+				// Beside another drive of it here, which has the lease from now
+				// on, or had it: the token tells what settled during the later one.
+				const beside = this.suspend && this.drivingIds.get(driveKey(id, gen))! > 1;
+				await this.endDrive(id, gen, missed ? 0 : token, missed || beside || !!drive.failed || !(e instanceof Suspended));
+			}
 			if (remote && claim) {
 				await remote.releaseWorkflow(claim, e instanceof StoppedError);
 				claim = undefined;
@@ -1986,8 +2081,11 @@ export class Kairo {
 		}
 		const w = workflowOf(info.input);
 		if (!w) return;
-		if (w.externalParent) {
-			// An external re-submission is this workflow's replay reach.
+		if (w.externalParent && !settledInDrive(l)) {
+			// An external re-submission is this workflow's replay reach. A lease
+			// left for a run that settled during a drive is not one that only
+			// expired: had the drive ended before, the process the run settled in
+			// would have driven it on (ADR 0107).
 			await rt.endDrive(l.run, l.attempt, l.generation ?? '', false, l.owner);
 			return;
 		}
@@ -2187,6 +2285,8 @@ export class Kairo {
 	 * to drive (its claim). That run is found as it is, not submitted again:
 	 * a submission naming the parent without its generation would reach it
 	 * by the parent's id, were it unreached again by a restart (ADR 0103).
+	 *
+	 * drive, embedded: the drive this is, or is within.
 	 */
 	private async runAs(
 		name: string,
@@ -2195,15 +2295,18 @@ export class Kairo {
 		parent?: { id: string; gen?: string; signal?: AbortSignal; cancelled?: () => boolean; text?: string },
 		gen = '',
 		driven = '',
+		drive?: Drive,
 	): Promise<unknown> {
 		// The reach of the run, once published: by the parent's replay that
 		// checked or made it (mark), or by a drive of a child run (parentGen).
-		const reached: { parentGen?: string; mark?: { gen: string; on: boolean } } = {};
+		// gen: the run is held as driven here (holdDrive).
+		const reached: Reached = {};
 		try {
-			return await this.runAsReached(name, input, id, parent, gen, reached, driven);
+			return await this.runAsReached(name, input, id, parent, gen, reached, driven, drive);
 		} finally {
 			if (this.rt && reached.parentGen !== undefined) this.rt.reach(id, reached.parentGen, false);
-			if (this.rt && reached.mark?.on) this.rt.reach(id, reached.mark.gen, false);
+			if (this.rt && reached.mark) this.rt.unreach(id, reached.mark);
+			if (reached.gen !== undefined) this.letDriveGo(id, reached.gen);
 		}
 	}
 
@@ -2213,8 +2316,9 @@ export class Kairo {
 		id: string,
 		parent: { id: string; gen?: string; signal?: AbortSignal; cancelled?: () => boolean; text?: string } | undefined,
 		gen: string,
-		reached: { parentGen?: string; mark?: { gen: string; on: boolean } },
+		reached: Reached,
 		driven: string,
+		drive: Drive | undefined,
 	): Promise<unknown> {
 		const current = this.currentVersion(name);
 		if (current === undefined) throw new Error(`no workflow ${name}`);
@@ -2230,7 +2334,7 @@ export class Kairo {
 		if (this.rt && !gen) {
 			request = newRequest(REQUEST_WORKFLOW, name, null, text);
 			// Reached by the parent's replay once checked, or made (ADR 0062, 0099).
-			if (parent) reached.mark = { gen: parent.gen ?? '', on: false };
+			if (parent) reached.mark = { gen: parent.gen ?? '', on: false, drive };
 		}
 		// A new run starts with the current version; one that exists goes on
 		// with the version it started with (ADR 0060). Of a run of the id (gen
@@ -2298,6 +2402,16 @@ export class Kairo {
 		// (Whether its calls' records may be gone is kairod's to judge, by its
 		// own retention and clock, as it gives the drive and makes each call:
 		// ADR 0105. The embedded runtime keeps them while it runs, ADR 0054.)
+		if (reached.mark || !drive) { // else held already (drive)
+			this.holdDrive(id, gen);
+			reached.gen = gen;
+		}
+		if (reached.mark && this.suspend) {
+			// A drive lease of its own, expired, asked for a replay to reach it:
+			// this one, which has read nothing yet (ADR 0107).
+			const l = this.rt!.takeUnreached(id);
+			if (l) await this.rt!.endDrive(id, l.attempt, l.generation ?? '', false, l.owner);
+		}
 		// Closing: close has stopped the drives already, and would not stop
 		// this one (issue #116). The workflow goes on where it is driven next.
 		if (this.closing) throw new StoppedError(`workflow ${id}: not driven here any more`);
@@ -2323,11 +2437,10 @@ export class Kairo {
 				}
 			}, () => {});
 		}
-		this.drivingIds.add(driveKey(id, gen));
 		const div = new Divergence(id, () => this.backend.children(id), (r) => this.hasEffect(id, r));
 		// On kairod, the generation of the run driven: its calls and children
 		// are made and reached under it (ADR 0103).
-		const ctx = new Context(this, id, abort.signal, cancelled, div, gen, rule, this.rt ? '' : (info.generation ?? ''));
+		const ctx = new Context(this, id, abort.signal, cancelled, div, gen, rule, this.rt ? '' : (info.generation ?? ''), drive);
 		// Left its record (ADR 0084): nothing more was made, and no outcome
 		// is recorded, even if the workflow caught the error. The drive is
 		// given up for a lease period, as for a transient error (ADR 0063).
@@ -2394,12 +2507,12 @@ export class Kairo {
 					return await this.workflowOutcome(id, gen, cause);
 				}
 				const error = String((cause as Error)?.message ?? cause);
-				await this.finishWorkflow(id, gen, { ok: false, error });
-				return await this.workflowOutcome(id, gen, cause);
+				await this.finishWorkflow(id, gen, { ok: false, error }, reached.mark);
+				return await this.workflowOutcome(id, gen, cause, reached.mark);
 			}
 			abort.abort();
-			await this.finishWorkflow(id, gen, { ok: true, value: value ?? null });
-			return await this.workflowOutcome(id, gen);
+			await this.finishWorkflow(id, gen, { ok: true, value: value ?? null }, reached.mark);
+			return await this.workflowOutcome(id, gen, undefined, reached.mark);
 		} finally {
 			parent?.signal?.removeEventListener('abort', stop);
 			this.driving.delete(abort);
@@ -2408,13 +2521,17 @@ export class Kairo {
 				this.driveIdleWaiters.clear();
 			}
 			if (this.drivingById.get(id) === abort) this.drivingById.delete(id);
-			this.drivingIds.delete(driveKey(id, gen));
 			abort.abort();
 		}
 	}
 
-	/** Atomically finishes after the last descendant scan (ADR 0065). gen: the generation of the run of id driven (ADR 0097). */
-	private async finishWorkflow(id: string, gen: string, payload: unknown): Promise<void> {
+	/**
+	 * Atomically finishes after the last descendant scan (ADR 0065). gen: the
+	 * generation of the run of id driven (ADR 0097). reach: of the replay of its
+	 * parent that drives it, and reads how it finished (none: driven on its own).
+	 */
+	private async finishWorkflow(id: string, gen: string, payload: unknown, reach?: Reach): Promise<void> {
+		if (reach) this.rt!.reads(id, reach, true);
 		for (;;) {
 			await this.settleDescendants(id, gen);
 			try {
@@ -2499,8 +2616,10 @@ export class Kairo {
 	 * (ADR 0061). Embedded, gen is the generation of the run of id driven: its
 	 * outcome, not that of a run of the id made after it (ADR 0097).
 	 */
-	private async workflowOutcome(id: string, gen: string, cause?: unknown): Promise<unknown> {
-		return done(id, this.rt && gen ? await this.rt.waitGen(id, gen) : await this.backend.wait(id), cause);
+	private async workflowOutcome(id: string, gen: string, cause?: unknown, reach?: Reach): Promise<unknown> {
+		const info = this.rt && gen ? await this.rt.waitGen(id, gen) : await this.backend.wait(id);
+		if (reach) reach.drive?.unread.delete(reach);
+		return done(id, info, cause);
 	}
 
 	/**
@@ -2574,7 +2693,7 @@ export class Kairo {
 		// checked, or made: not before, so that a call made for another
 		// request is not recovered (ADR 0062, 0099).
 		const request = rt ? callRequest(plan, text, destination) : undefined;
-		const reach = rt ? { gen: ctx.gen, on: false } : undefined;
+		const reach: Reach | undefined = rt ? { gen: ctx.gen, on: false, drive: ctx.drive } : undefined;
 		const parentGen = parentGenOf(ctx, !!rt);
 		try {
 			// Kept and removed with the workflow that makes it (ADR 0054), made
@@ -2600,24 +2719,25 @@ export class Kairo {
 			}
 			// The outcome of the call made or checked, not of another run of its
 			// id (ADR 0097, 0099).
-			return await this.callOutcome(plan, runId, ctx, made.generation ?? '');
+			return await this.callOutcome(plan, runId, ctx, made.generation ?? '', reach);
 		} finally {
-			if (reach?.on) rt!.reach(runId, reach.gen, false);
+			if (reach) rt!.unreach(runId, reach);
 		}
 	}
 
 	/** The outcome of call runId of ctx: of its run of generation gen ("": whichever run has the id), the embedded runtime's or kairod's (ADR 0103). */
-	private async callOutcome(plan: string, runId: string, ctx: Context, gen: string): Promise<unknown> {
+	private async callOutcome(plan: string, runId: string, ctx: Context, gen: string, reach?: Reach): Promise<unknown> {
 		const rt = this.rt;
 		let r: RunInfo;
 		if (this.suspend) {
-			// Whatever this process can do for the call is done once it is
-			// idle; a call still going then waits for a timer or a signal.
+			// Whatever this process can do for the call is done once its run
+			// is idle here; a call still going then waits for a timer or a signal.
 			if (this.backend instanceof HttpBackend) r = await this.backend.waitQuiescent(runId, ctx.signal);
 			else {
-				await this.backend.idle!();
+				await (rt && reach ? rt.idleOf(runId, reach) : this.backend.idle!());
 				try {
 					r = rt && gen ? await rt.getGen(runId, gen) : await this.backend.get(runId);
+					if (reach) reach.drive?.unread.delete(reach);
 				} catch (e) {
 					throw await this.lostCallRun(runId, ctx, e);
 				}
@@ -2721,7 +2841,7 @@ export class Kairo {
 			return this.drive(id, made.generation ?? '', name, JSON.parse(text), ctx.id, 0);
 		}
 		// Close stops the parent's drive, which leaves this one behind.
-		return this.hold(this.runAs(name, JSON.parse(text), id, { id: ctx.id, gen: ctx.gen, signal: ctx.signal, cancelled: ctx.cancelled, text }));
+		return this.hold(this.runAs(name, JSON.parse(text), id, { id: ctx.id, gen: ctx.gen, signal: ctx.signal, cancelled: ctx.cancelled, text }, '', '', ctx.drive));
 	}
 }
 
@@ -2732,6 +2852,13 @@ export class Kairo {
  */
 function parentGenOf(ctx: Context, embedded: boolean): string {
 	return embedded ? ctx.gen : ctx.kairodGen;
+}
+
+/** What a runAs of a run undoes as it ends. */
+interface Reached {
+	parentGen?: string;
+	mark?: Reach;
+	gen?: string;
 }
 
 /**
@@ -3048,8 +3175,13 @@ export class Context {
 	 * @internal
 	 */
 	readonly kairodGen: string;
+	/**
+	 * Embedded: the drive the replay is within.
+	 * @internal
+	 */
+	readonly drive: Drive | undefined;
 
-	constructor(k: Kairo, id: string, signal: AbortSignal, cancelled: () => boolean = () => false, div?: Divergence, gen = '', rule: CallIdRule = 'json', kairodGen = '') {
+	constructor(k: Kairo, id: string, signal: AbortSignal, cancelled: () => boolean = () => false, div?: Divergence, gen = '', rule: CallIdRule = 'json', kairodGen = '', drive?: Drive) {
 		this.k = k;
 		this.id = id;
 		this.signal = signal;
@@ -3058,6 +3190,55 @@ export class Context {
 		this.gen = gen;
 		this.rule = rule;
 		this.kairodGen = kairodGen;
+		this.drive = drive;
+	}
+
+	/**
+	 * Makes a call. What ended it, if neither an outcome nor a wait (refused
+	 * by a drain, a transient error), is kept for the end of the drive; not
+	 * once the function ended, or its drive is stopped, which ends it so.
+	 */
+	private async ask<T>(call: () => Promise<T>): Promise<T> {
+		try {
+			return await this.last(call);
+		} catch (e) {
+			const retry = isWorkflowRetry(e) && !(e instanceof Suspended);
+			if (this.drive && !this.signal.aborted && (retry || (e instanceof StoppedError && !this.drive.failed))) this.drive.failed = e as Error;
+			throw e;
+		}
+	}
+
+	/** Calls under way: not answered, nor waiting in last. */
+	private calls = 0;
+	private lastWaits: (() => void)[] = [];
+
+	/**
+	 * Makes call; one that suspends does so last, once no other call of this
+	 * replay is under way (embedded, suspend mode). Promise.all rejects with
+	 * the first: the drive would end with a branch beside it that has its step's
+	 * outcome, and has not made its next call. What a branch awaits of its own
+	 * between two calls is not seen, and not waited for. Any other error is
+	 * thrown at once, and ends the function; so does an abort (runAs).
+	 */
+	private async last<T>(call: () => Promise<T>): Promise<T> {
+		if (!this.drive || !this.k.suspend) return call();
+		this.calls++;
+		let suspended: Suspended;
+		try {
+			return await call();
+		} catch (e) {
+			if (!(e instanceof Suspended)) throw e;
+			suspended = e;
+		} finally {
+			this.calls--;
+			for (const look of this.lastWaits.splice(0)) look();
+		}
+		do {
+			if (this.calls > 0) await new Promise<void>((r) => this.lastWaits.push(r));
+			// What the calls answered lead to is called in microtasks.
+			await new Promise((r) => setImmediate(r));
+		} while (this.calls > 0);
+		throw suspended;
 	}
 
 	/** What the id of a call of input, made JSON as text, is of: by the run's rule. */
@@ -3080,7 +3261,7 @@ export class Context {
 		// digest, row and handler all have this text (ADR 0099).
 		const text = jsonText(input);
 		const id = this.next(kind, this.idValue(input, text));
-		return (await this.k.callRun(PLAN_CALL + action, null, text, id, this, destination)) as O;
+		return (await this.ask(() => this.k.callRun(PLAN_CALL + action, null, text, id, this, destination))) as O;
 	}
 
 	/** Runs the calls at once; their results in order. */
@@ -3099,7 +3280,7 @@ export class Context {
 		const id = this.next(PLAN_WAIT + name, null);
 		const ms = Math.floor(opts.timeout ?? 0);
 		const plan = ms > 0 ? `${PLAN_WAIT}${name}@${ms}` : PLAN_WAIT + name;
-		const out = (await this.k.callRun(plan, waitRoot(name, ms), 'null', id, this)) as { timed_out?: boolean; payload: P };
+		const out = (await this.ask(() => this.k.callRun(plan, waitRoot(name, ms), 'null', id, this))) as { timed_out?: boolean; payload: P };
 		if (out.timed_out) throw new TimedOutError(`wait for ${name} timed out`);
 		return out.payload;
 	}
@@ -3123,6 +3304,6 @@ export class Context {
 	async workflow<O = any>(name: string, input: unknown = null): Promise<O> {
 		const text = jsonText(input); // made once (ADR 0099)
 		const id = this.next('kairo.workflow/' + name, this.idValue(input, text));
-		return (await this.k.childWorkflow(name, text, id, this)) as O;
+		return (await this.ask(() => this.k.childWorkflow(name, text, id, this))) as O;
 	}
 }
