@@ -155,6 +155,7 @@ impl Hooks {
             Arc::new(|| false),
             None,
             Default::default(),
+            Default::default(),
         );
         let root = plan
             .strip_prefix(crate::kairo::PLAN_WAIT)
@@ -172,7 +173,7 @@ impl Hooks {
     /// Whether the recovery of run run_id may go on now (ADR 0062): Ok(true),
     /// or an error that its parent's replay has not reached it.
     pub async fn may_advance(&self, run_id: &str) -> Result<bool, Error> {
-        self.0.may_advance(run_id).await
+        self.0.may_advance(run_id, false).await
     }
 
     /// Settles the tree of the run of id of generation gen.

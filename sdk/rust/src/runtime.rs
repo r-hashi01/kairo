@@ -8,14 +8,16 @@
 use crate::core::{Command, Compiled, Event, Inspection};
 use crate::error::{Error, Internal};
 use crate::identity::{verify_request, Request, INPUT_DIGEST_VERSION};
-use crate::kairo::{workflow_of, Inner, PLAN_CALL, PLAN_WAIT, PLAN_WORKFLOW};
+use crate::kairo::{
+    externally_attached, workflow_of, Inner, Mode, PLAN_CALL, PLAN_WAIT, PLAN_WORKFLOW,
+};
 use crate::store::{done_status, settled_status, Changes, LeaseRow, RunRow, Store, TimerRow};
-use crate::sync::{BusyGuard, CancelToken, CatchUnwind};
+use crate::sync::{Busy, BusyGuard, CancelToken, CatchUnwind};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -47,6 +49,9 @@ pub struct RunInfo {
     pub updated_at: i64,
     pub(crate) generation: String,
     pub(crate) parent_generation: String,
+    /// Settled in this process, a replay here being sure to read it: its
+    /// workflow is not to be driven on for it (Changes::read).
+    pub(crate) read: bool,
 }
 
 impl RunInfo {
@@ -90,6 +95,7 @@ pub(crate) fn info(row: &RunRow) -> RunInfo {
         updated_at: row.updated_at,
         generation: row.generation.clone(),
         parent_generation: row.parent_generation.clone(),
+        read: false,
     }
 }
 
@@ -169,14 +175,56 @@ pub(crate) struct RunSpec {
 pub(crate) struct ReachMark {
     pub(crate) gen: String,
     pub(crate) on: AtomicBool,
+    root: Arc<RootDrive>,
+    /// The replay settles the run itself, and then reads it (ADR 0107).
+    settles: AtomicBool,
+    /// The run settled, or was about to, with this replay named as its
+    /// reader (Inner::reader_of), and the replay has not read it.
+    unread: AtomicBool,
 }
 
 impl ReachMark {
-    pub(crate) fn new(gen: &str) -> Arc<ReachMark> {
+    pub(crate) fn new(gen: &str, root: &Arc<RootDrive>) -> Arc<ReachMark> {
         Arc::new(ReachMark {
             gen: gen.to_string(),
-            on: AtomicBool::new(false),
+            root: root.clone(),
+            ..Default::default()
         })
+    }
+
+    /// The replay read how the run settled.
+    pub(crate) fn read(&self) {
+        self.unread.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The drive a replay runs under, by its drive lease (run, generation): of
+/// the workflow, or, driven within a replay of its parent, of that one's.
+#[derive(Debug, Default)]
+pub(crate) struct RootDrive {
+    pub(crate) run: String,
+    pub(crate) gen: String,
+    /// A call was stopped, or the application dropped one (tokio::select!,
+    /// tokio::try_join!) that was to read how its run settled: even if the
+    /// function's result is that it waits, the workflow is to go on (ADR
+    /// 0107).
+    pub(crate) missed: AtomicBool,
+    /// So it is, later, as a call ended for a transient error: this one.
+    pub(crate) failed: Mutex<Option<Error>>,
+}
+
+impl RootDrive {
+    /// Notes err, that a call or child workflow of the replay ended with, if
+    /// it is neither its outcome nor that it waits: the function may return
+    /// what a call beside it did (Context::parallel).
+    pub(crate) fn note(&self, err: &Error) {
+        // Of a version not here: put off as a transient error is (ADR 0060).
+        if err.is_retry() || err.is_unknown_plan() {
+            let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+            *failed = Some(Error::retry_workflow(err.clone()));
+        } else if err.is_stopped() {
+            self.missed.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -189,8 +237,36 @@ pub(crate) struct ReachGuard(
 
 impl Drop for ReachGuard {
     fn drop(&mut self) {
+        unread(&mut self.0.rt(), &self.1, &self.2);
+        if self.2.unread.load(Ordering::SeqCst) {
+            self.2.root.missed.store(true, Ordering::SeqCst);
+        }
         if self.2.on.load(Ordering::SeqCst) {
             self.0.reach(&self.1, &self.2.gen, false);
+        }
+    }
+}
+
+/// Work of a run started here (Inner::track), until dropped.
+struct UnderWay(Arc<Inner>, String, Arc<Busy>);
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        let mut st = self.0.rt();
+        self.2.done();
+        if self.2.count() == 0 {
+            st.under_way.remove(&self.1);
+        }
+    }
+}
+
+/// Ends Inner::reads.
+fn unread(st: &mut RtState, run_id: &str, reach: &Arc<ReachMark>) {
+    let key = reach_key(run_id, &reach.gen);
+    if let Some(ms) = st.readers.get_mut(&key) {
+        ms.retain(|m| !Arc::ptr_eq(m, reach));
+        if ms.is_empty() {
+            st.readers.remove(&key);
         }
     }
 }
@@ -304,6 +380,8 @@ struct Txn {
     gen_out: String,
     /// The start is checked, or made: its reach is published once committed.
     reached: bool,
+    /// Changes::read of what it wrote.
+    read: Arc<AtomicBool>,
 }
 
 /// The events applied so far in one transaction.
@@ -329,15 +407,23 @@ impl Inner {
         }
     }
 
-    /// Runs `f` as work started here: `idle` waits for it.
-    pub(crate) fn track<F>(self: &Arc<Self>, f: F)
+    /// Runs `f` as work started here: `idle` waits for it, and `quiet` if it
+    /// is of the run it waits for ("": of none).
+    pub(crate) fn track<F>(self: &Arc<Self>, run_id: &str, f: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         self.busy.add();
+        let of_run = {
+            let mut st = self.rt();
+            let b = st.under_way.entry(run_id.to_string()).or_default();
+            b.add();
+            UnderWay(self.clone(), run_id.to_string(), b.clone())
+        };
         let inner = self.clone();
         self.active.spawn(async move {
             let _g = BusyGuard(&inner.busy);
+            let _of_run = of_run;
             f.await;
         });
     }
@@ -346,6 +432,59 @@ impl Inner {
     /// done, including work that work started.
     pub(crate) async fn idle(&self) {
         self.busy.idle().await;
+    }
+
+    /// idle, of the work of run run_id only, for a replay that reads it next:
+    /// what settles it from now on it may miss (ADR 0107). It does not wait
+    /// for other runs' work: it holds its workflow's drive lease meanwhile,
+    /// and a busy process may never be idle.
+    pub(crate) async fn quiet(&self, run_id: &str, reach: &Arc<ReachMark>) {
+        loop {
+            let under_way = {
+                let mut st = self.rt();
+                // In one step with reader_of: a step whose outcome names this
+                // replay as its reader is counted until that has committed.
+                match st.under_way.get(run_id) {
+                    Some(b) => b.clone(),
+                    None => return unread(&mut st, run_id, reach),
+                }
+            };
+            under_way.idle().await;
+        }
+    }
+
+    /// Notes that the replay of reach is yet to read how child run run_id
+    /// settles, if a step this process runs settles it; or (settles) if the
+    /// replay does itself, a child workflow it drives.
+    pub(crate) fn reads(&self, run_id: &str, reach: &Arc<ReachMark>, settles: bool) {
+        if self.mode != Mode::Suspend {
+            return;
+        }
+        let mut st = self.rt();
+        reach.settles.store(settles, Ordering::SeqCst);
+        st.readers
+            .entry(reach_key(run_id, &reach.gen))
+            .or_default()
+            .push(reach.clone());
+    }
+
+    /// The drive lease of a replay sure to read that child run run_id, made
+    /// under the parent run of generation parent_gen, settles now. own: by
+    /// the outcome of a step this process runs.
+    fn reader_of(&self, run_id: &str, parent_gen: &str, own: bool) -> Option<LeaseRow> {
+        let st = self.rt();
+        let m = st
+            .readers
+            .get(&reach_key(run_id, parent_gen))?
+            .iter()
+            .find(|m| own || m.settles.load(Ordering::SeqCst))?;
+        m.unread.store(true, Ordering::SeqCst);
+        Some(LeaseRow {
+            run: m.root.run.clone(),
+            generation: m.root.gen.clone(),
+            owner: self.owner.clone(),
+            ..Default::default()
+        })
     }
 
     pub(crate) fn plan(&self, name: &str) -> Option<Compiled> {
@@ -538,7 +677,7 @@ impl Inner {
         for ch in chs {
             let _ = ch.try_send(ri.clone());
         }
-        if self.settle_hook.load(Ordering::SeqCst) {
+        if self.settle_hook.load(Ordering::SeqCst) && !ri.read {
             if let Some(i) = ri.run_id.rfind('/') {
                 if i > 0 {
                     self.redrive(ri.run_id[..i].to_string());
@@ -626,6 +765,7 @@ impl Inner {
         if self.adopt_runs(&runs).await? {
             leases = self.store.expired_leases(self.now(), 1000).await?;
         }
+        self.rt().unreached.clear();
         // One run that cannot go on does not stop the others (ADR 0060): it
         // is logged, and put off a lease period, so that it does not stay
         // first of what each tick takes up.
@@ -635,8 +775,13 @@ impl Inner {
             }
             let res = if l.act == 0 {
                 // A workflow's driver stopped (ADR 0059).
-                match self.may_advance(&l.run).await {
-                    Ok(true) => skip_unknown_plan(self.lost_drive(&l).await),
+                // Noted before what may reach it is driven.
+                self.rt().unreached.insert(l.run.clone(), l.clone());
+                match self.may_advance(&l.run, true).await {
+                    Ok(true) => {
+                        self.take_unreached(&l.run);
+                        skip_unknown_plan(self.lost_drive(&l).await)
+                    }
                     Ok(false) => Ok(()),
                     Err(e) => Err(e),
                 }
@@ -795,7 +940,7 @@ impl Inner {
 
     /// The process that ran l's step stopped; its outcome is unknown.
     pub(crate) async fn recover(self: &Arc<Self>, l: &LeaseRow) -> Result<(), Error> {
-        if !self.may_advance(&l.run).await? {
+        if !self.may_advance(&l.run, false).await? {
             return Ok(());
         }
         // A real step whose intent was recorded may have acted: its outcome
@@ -896,7 +1041,7 @@ impl Inner {
     }
 
     pub(crate) async fn fire(self: &Arc<Self>, t: &TimerRow) -> Result<(), Error> {
-        if !self.may_advance(&t.run).await? {
+        if !self.may_advance(&t.run, false).await? {
             return Ok(());
         }
         let ev = Event {
@@ -991,8 +1136,21 @@ impl Inner {
             .is_some_and(|n| *n > 0)
     }
 
+    /// The lease the last sweep left of child workflow id, as no replay had
+    /// reached it, once.
+    pub(crate) fn take_unreached(&self, id: &str) -> Option<LeaseRow> {
+        self.rt().unreached.remove(id)
+    }
+
     /// Gates recovery of a child run on its parent's current replay.
-    pub(crate) async fn may_advance(self: &Arc<Self>, run_id: &str) -> Result<bool, Error> {
+    /// drive: for its own drive lease. A child started from outside, that no
+    /// replay of its parent reaches, does not wait for one then: lost_drive
+    /// says what becomes of it (ADR 0065).
+    pub(crate) async fn may_advance(
+        self: &Arc<Self>,
+        run_id: &str,
+        drive: bool,
+    ) -> Result<bool, Error> {
         let row = match self.store.get(run_id).await? {
             Some(r) if !r.parent.is_empty() => r,
             _ => return Ok(true),
@@ -1024,7 +1182,9 @@ impl Inner {
         }
         // Reached by a replay of the parent run it was made under, not of an
         // earlier run of the parent's id (ADR 0097).
-        if !self.reached_by(run_id, &row.parent_generation) {
+        if !self.reached_by(run_id, &row.parent_generation)
+            && !(drive && externally_attached(row.input.as_deref()))
+        {
             self.wake_tree(&row.parent, &root);
             return Err(Error::internal(Internal::ParentNotReached));
         }
@@ -1049,7 +1209,7 @@ impl Inner {
                             _ = stop.cancelled() => return,
                             _ = t.tick() => {
                                 let until = inner.now() + inner.lease_ms;
-                                if let Err(e) = inner.store.renew_leases(&inner.owner, until).await {
+                                if let Err(e) = inner.store.renew_leases(&inner.owner, until, &inner.drives()).await {
                                     inner.warn(format!("kairo: renewing leases err={e}"));
                                 }
                             }
@@ -1111,13 +1271,17 @@ impl Inner {
         Ok(gen)
     }
 
-    pub(crate) async fn process(
+    /// Applies the outcome of a step. own: of one this process ran. Until
+    /// this returns that step is counted as under way (track): a replay that
+    /// waits for it has not begun to read (quiet).
+    async fn process_outcome(
         self: &Arc<Self>,
         run_id: &str,
         gen: &str,
-        events: Vec<Event>,
+        ev: Event,
+        own: bool,
     ) -> Result<ProcessReport, Error> {
-        self.process_if(run_id, gen, events, None, None).await
+        Box::pin(self.process_if_now(run_id, gen, vec![ev], None, None, own)).await
     }
 
     /// Applies events to run run_id in one transaction, then carries out the
@@ -1136,7 +1300,7 @@ impl Inner {
         start: Option<&'a StartInfo>,
         when: Option<When<'a>>,
     ) -> crate::store::BoxFuture<'a, Result<ProcessReport, Error>> {
-        Box::pin(self.process_if_now(run_id, gen, events, start, when))
+        Box::pin(self.process_if_now(run_id, gen, events, start, when, false))
     }
 
     async fn process_if_now(
@@ -1146,11 +1310,12 @@ impl Inner {
         events: Vec<Event>,
         start: Option<&StartInfo>,
         when: Option<When<'_>>,
+        own: bool,
     ) -> Result<ProcessReport, Error> {
         let mut t = Txn::default();
         let res = {
             let mut f = |row: Option<&RunRow>| {
-                self.transaction(run_id, gen, &events, start, when, row, &mut t)
+                self.transaction(run_id, gen, &events, start, when, own, row, &mut t)
             };
             self.store.with_run(run_id, &mut f).await
         };
@@ -1163,6 +1328,9 @@ impl Inner {
                     // does next (its step, carried out below) can settle it
                     // or be recovered.
                     self.reach(run_id, &m.gen, true);
+                    if start.is_some_and(|s| s.spec.workflow.is_empty()) {
+                        self.reads(run_id, m, false);
+                    }
                 }
             }
         }
@@ -1186,7 +1354,9 @@ impl Inner {
         // Settled by this transaction (not a run found settled already).
         if t.settled {
             if let Some(row) = &t.new_row {
-                self.wake(&info(row));
+                let mut ri = info(row);
+                ri.read = t.read.load(Ordering::SeqCst);
+                self.wake(&ri);
             }
         }
         // Along the way: what no process is doing (at most once a lease
@@ -1194,7 +1364,7 @@ impl Inner {
         if self.now() - self.last_sweep.load(Ordering::SeqCst) >= self.lease_ms {
             self.last_sweep.store(self.now(), Ordering::SeqCst);
             let inner = self.clone();
-            self.track(async move {
+            self.track("", async move {
                 if let Err(e) = inner.sweep().await {
                     inner.warn(format!("kairo: sweeping err={e}"));
                 }
@@ -1212,6 +1382,7 @@ impl Inner {
         events: &[Event],
         start: Option<&StartInfo>,
         when: Option<When<'_>>,
+        own: bool,
         row: Option<&RunRow>,
         t: &mut Txn,
     ) -> Result<Option<Changes>, Error> {
@@ -1487,23 +1658,20 @@ impl Inner {
         if start.is_some() {
             t.reached = true; // made: reached by the replay that made it
         }
-        // The parent's replay reached it: published, or (a run made now, its
-        // reach published once this commits) the start says so.
-        let parent_is_driving = self.reached_by(run_id, &next.parent_generation)
-            || start.is_some_and(|s| s.spec.reach.is_some());
-        if t.settled
-            && !next.parent.is_empty()
-            && self.lease_parents.load(Ordering::SeqCst)
-            && !parent_is_driving
-        {
+        if t.settled && !next.parent.is_empty() && self.mode == Mode::Suspend {
             // Its workflow is to be driven on: by this process, or, if it
-            // stops first, by whichever takes the lease up (ADR 0059).
+            // does not, by whichever takes the lease up (ADR 0059): it is
+            // nobody's until claimed. Left out only if a replay here is sure
+            // to read it, under a drive lease that is still this process's
+            // (ADR 0107).
+            ch.read_by = self.reader_of(run_id, &next.parent_generation, own);
+            t.read = ch.read.clone();
             let token = self.random.token()?;
             ch.set_leases.push(LeaseRow {
                 run: next.parent.clone(),
                 act: 0,
                 attempt: token,
-                owner: self.owner.clone(),
+                owner: String::new(),
                 until: at + self.lease_ms,
                 generation: next.parent_generation.clone(),
             });
@@ -1565,8 +1733,8 @@ impl Inner {
         match c.kind.as_str() {
             "dispatch" => {
                 let inner = self.clone();
-                let (run_id, gen) = (run_id.to_string(), gen.to_string());
-                self.track(async move { inner.dispatch(run_id, gen, c).await });
+                let (id, gen) = (run_id.to_string(), gen.to_string());
+                self.track(run_id, async move { inner.dispatch(id, gen, c).await });
             }
             "timer" => {
                 if self.manual_timers {
@@ -1595,8 +1763,8 @@ impl Inner {
                         st.closed
                     };
                     if !closed {
-                        let me = inner.clone();
-                        inner.track(async move {
+                        let (me, run_id) = (inner.clone(), t.run.clone());
+                        inner.track(&run_id, async move {
                             let r = skip_unknown_plan(me.fire(&t).await);
                             if let Err(e) = r {
                                 if !e.is_parent_not_reached() {
@@ -1657,7 +1825,7 @@ impl Inner {
         let ev = outcome(&res, c.act, c.attempt, self.now());
         let mut delay = Duration::from_millis(100);
         while !self.is_closed() {
-            match self.process(&run_id, &gen, vec![ev.clone()]).await {
+            match self.process_outcome(&run_id, &gen, ev.clone(), true).await {
                 Ok(_) => break,
                 Err(e) if e.is_stale_run() => break,
                 Err(e) if !e.is_retry() => {
@@ -1694,7 +1862,9 @@ impl Inner {
         res: &StepResult,
     ) -> Result<(), Error> {
         let ev = outcome(res, act, attempt, self.now());
-        self.process(run_id, gen, vec![ev]).await.map(|_| ())
+        self.process_outcome(run_id, gen, ev, false)
+            .await
+            .map(|_| ())
     }
 
     pub(crate) async fn next_wake(&self) -> Result<Option<i64>, Error> {
@@ -1715,6 +1885,15 @@ pub(crate) struct RtState {
     /// Child runs reached by workflow functions here, by (run, parent
     /// generation) (ADR 0062, 0097).
     pub(crate) reached: HashMap<String, usize>,
+    /// The work started here, by the run it is of (Inner::track).
+    under_way: HashMap<String, Arc<Busy>>,
+    /// The replays here yet to read how a child run settles, by the run
+    /// (reach_key). In suspend mode only (ADR 0107).
+    readers: HashMap<String, Vec<Arc<ReachMark>>>,
+    /// Expired drive leases of child workflows the last sweep left, as no
+    /// replay had reached them, by workflow id. The replay that reaches one
+    /// ends its lease: it reads what settled before (ADR 0107).
+    unreached: HashMap<String, LeaseRow>,
     pub(crate) closed: bool,
     pub(crate) renew_stop: Option<CancelToken>,
     pub(crate) drives: i64,

@@ -268,10 +268,15 @@ impl Store for TestStore {
     ) -> BoxFuture<'a, Result<(Vec<LeaseRow>, Vec<TimerRow>), Error>> {
         self.mem.recoverable(run, now)
     }
-    fn renew_leases<'a>(&'a self, owner: &'a str, until: i64) -> BoxFuture<'a, Result<(), Error>> {
+    fn renew_leases<'a>(
+        &'a self,
+        owner: &'a str,
+        until: i64,
+        drives: &'a [String],
+    ) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             let _s = self.serial.lock().await;
-            self.mem.renew_leases(owner, until).await
+            self.mem.renew_leases(owner, until, drives).await
         })
     }
     fn expire_leases<'a>(&'a self, owner: &'a str, now: i64) -> BoxFuture<'a, Result<(), Error>> {

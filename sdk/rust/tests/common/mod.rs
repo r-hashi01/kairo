@@ -223,13 +223,18 @@ impl Store for Wrapped {
     ) -> BoxFuture<'a, Result<(Vec<LeaseRow>, Vec<TimerRow>), Error>> {
         self.s().recoverable(run, now)
     }
-    fn renew_leases<'a>(&'a self, owner: &'a str, until: i64) -> BoxFuture<'a, Result<(), Error>> {
+    fn renew_leases<'a>(
+        &'a self,
+        owner: &'a str,
+        until: i64,
+        drives: &'a [String],
+    ) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             self.dead()?;
             if let Some(r) = &self.renewed {
                 raise(r, until);
             }
-            self.s().renew_leases(owner, until).await
+            self.s().renew_leases(owner, until, drives).await
         })
     }
     fn expire_leases<'a>(&'a self, owner: &'a str, now: i64) -> BoxFuture<'a, Result<(), Error>> {

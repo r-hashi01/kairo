@@ -854,8 +854,9 @@ mod replay {
             &'a self,
             owner: &'a str,
             until: i64,
+            drives: &'a [String],
         ) -> BoxFuture<'a, Result<(), Error>> {
-            self.mem.renew_leases(owner, until)
+            self.mem.renew_leases(owner, until, drives)
         }
         fn expire_leases<'a>(
             &'a self,

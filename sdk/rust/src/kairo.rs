@@ -13,7 +13,8 @@ use crate::error::{Error, Internal, ResultLostError, StepError, WorkflowError};
 use crate::identity::{call_request, new_request, REQUEST_WORKFLOW};
 use crate::random::{RandomFn, RandomSource, GENERATED_ID_ATTEMPTS};
 use crate::runtime::{
-    info, or_any, raw, ReachGuard, ReachMark, RtState, RunInfo, RunSpec, StepResult, Task, ANY_RUN,
+    info, or_any, raw, ReachGuard, ReachMark, RootDrive, RtState, RunInfo, RunSpec, StepResult,
+    Task, ANY_RUN,
 };
 use crate::store::{LeaseRow, RetryStore, Store};
 use crate::sync::{Active, Busy, BusyGuard, CancelToken};
@@ -258,8 +259,8 @@ pub(crate) struct KState {
     planned: HashSet<String>,
     driving: HashMap<u64, DriveEntry>,
     next_drive: u64,
-    /// Drives here, by (id, generation) (ADR 0097).
-    driving_ids: HashSet<String>,
+    /// How many drives of each run are here, by (id, generation) (ADR 0097).
+    driving_ids: HashMap<String, usize>,
     cancel_reqs: HashMap<String, Arc<CancelRequest>>,
     tree_cancels: HashMap<String, usize>,
     redriving: HashSet<String>,
@@ -288,9 +289,6 @@ pub(crate) struct Inner {
     /// The runtime's work in progress (the models' replays wait on it).
     pub(crate) active: Active,
     pub(crate) last_sweep: AtomicI64,
-    /// A run that settles leases its parent workflow to this process, to be
-    /// driven on (suspend mode).
-    pub(crate) lease_parents: AtomicBool,
     /// Suspend mode, started: a call that settles drives its workflow on.
     pub(crate) settle_hook: AtomicBool,
     pub(crate) closed_tok: CancelToken,
@@ -305,6 +303,9 @@ pub(crate) struct Inner {
     bg_tasks: Busy,
     sweep_stop: CancelToken,
     tick_slot: tokio::sync::Mutex<()>,
+    /// Where work goes on that a future the application dropped leaves,
+    /// wherever it is dropped.
+    tokio: tokio::runtime::Handle,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -534,6 +535,43 @@ impl<F: FnMut()> Drop for Unmark<F> {
     }
 }
 
+/// Counts a drive of a run here while it is: a request to drive the run on
+/// meanwhile is kept for its end (ADR 0107).
+struct HeldDrive {
+    k: Arc<Inner>,
+    id: String,
+    key: String,
+    root: Option<Arc<RootDrive>>,
+}
+
+impl Drop for HeldDrive {
+    fn drop(&mut self) {
+        let asked = {
+            let mut k = self.k.k();
+            let missed = |r: &Arc<RootDrive>| r.missed.load(Ordering::SeqCst);
+            if self.root.as_ref().is_some_and(missed) {
+                // What settled asked for no redrive, and was not read.
+                k.again.insert(self.id.clone());
+            }
+            match k.driving_ids.get_mut(&self.key) {
+                Some(n) if *n > 1 => {
+                    *n -= 1;
+                    false
+                }
+                _ => {
+                    k.driving_ids.remove(&self.key);
+                    // Of a redrive that goes on by itself, or asked during
+                    // this drive.
+                    k.again.contains(&self.id) && !k.redriving.contains(&self.id)
+                }
+            }
+        };
+        if asked {
+            self.k.redrive(self.id.clone());
+        }
+    }
+}
+
 /// Declares actions and workflows and drives them.
 #[derive(Clone)]
 pub struct Kairo {
@@ -593,7 +631,6 @@ impl Kairo {
             busy: Busy::default(),
             active: Active::default(),
             last_sweep: AtomicI64::new(0),
-            lease_parents: AtomicBool::new(false),
             settle_hook: AtomicBool::new(false),
             closed_tok: CancelToken::new(),
             mode: opts.mode,
@@ -605,6 +642,7 @@ impl Kairo {
             bg_tasks: Busy::default(),
             sweep_stop: CancelToken::new(),
             tick_slot: tokio::sync::Mutex::new(()),
+            tokio: tokio::runtime::Handle::current(),
         });
         inner.store.init().await?;
         if named {
@@ -726,9 +764,6 @@ impl Kairo {
             inner.k_plan(&format!("{PLAN_CALL}{a}"), root, None)?;
         }
         inner.plan_workflow()?;
-        inner
-            .lease_parents
-            .store(inner.mode == Mode::Suspend, Ordering::SeqCst);
         if inner.mode == Mode::Suspend {
             inner.settle_hook.store(true, Ordering::SeqCst);
             return Ok(());
@@ -1402,6 +1437,14 @@ impl Inner {
         } else {
             gen
         };
+        let root = Arc::new(RootDrive {
+            run: id.to_string(),
+            gen: gen.clone(),
+            ..Default::default()
+        });
+        let _held = self.hold_drive(id, &gen, Some(root.clone()));
+        // Started from outside: no replay of its parent drives it (ADR 0065).
+        let mut external = !parent.is_empty() && self.mode == Mode::Suspend;
         let mut token = token;
         if token == 0 {
             // The run driven, not one of the id after it.
@@ -1420,6 +1463,7 @@ impl Inner {
             // lease is left as it is, for a process that knows the rule, as
             // one of a version not here.
             callrule::check(id, ri.input.as_deref())?;
+            external = external && externally_attached(ri.input.as_deref());
             token = self.random.token()?;
             let now = self.now();
             let l = LeaseRow {
@@ -1430,8 +1474,15 @@ impl Inner {
                 until: now + self.lease_ms,
                 generation: gen.clone(),
             };
-            if !self.store.claim_drive(l, now).await? {
-                return Err(Error::internal(Internal::DrivenElsewhere));
+            match self.store.claim_drive(l, now).await {
+                Ok(true) => {}
+                Ok(false) => return Err(Error::internal(Internal::DrivenElsewhere)),
+                Err(e) => {
+                    if external {
+                        self.retry_external(id);
+                    }
+                    return Err(e);
+                }
             }
         }
         self.driving(true);
@@ -1447,9 +1498,20 @@ impl Inner {
                 None,
                 gen.clone(),
                 String::new(),
+                root.clone(),
                 Default::default(),
             )
             .await;
+        let res = match res {
+            // What the function returned hides a call that did not wait.
+            Err(e) if e.is_suspended() && !e.is_retry() => {
+                Err(lock(&root.failed).take().unwrap_or(e))
+            }
+            r => r,
+        };
+        if !matches!(&res, Err(e) if e.is_suspended() && !e.is_retry()) {
+            root.missed.store(false, Ordering::SeqCst); // finished, or goes on later
+        }
         if let Err(err) = &res {
             if err.is_retry() {
                 let retry_at = self.now() + self.lease_ms;
@@ -1468,6 +1530,9 @@ impl Inner {
                     self.warn(format!(
                         "kairo: handing over a workflow for retry workflow={id} err={e}"
                     ));
+                }
+                if external && !err.stops_drive() && !err.is_diverged() && !err.is_unknown_plan() {
+                    self.retry_external(id);
                 }
                 self.warn(format!(
                     "kairo: retrying a workflow after a transient error workflow={id} err={err} retry_at={retry_at}"
@@ -1488,19 +1553,100 @@ impl Inner {
                 }
                 return res;
             }
-            let resume = !err.is_suspended();
+            let missed = root.missed.load(Ordering::SeqCst);
+            // The lease knows the token of the last drive that began here:
+            // one still under way may miss what settled under this one.
+            let another = self.k().driving_ids.get(&drive_key(id, &gen)) > Some(&1);
+            let resume = missed || another || !err.is_suspended();
+            self.end_drive(id, &gen, token, resume).await;
+        }
+        res
+    }
+
+    /// root: of the drive itself, not of one within a replay of its parent.
+    fn hold_drive(
+        self: &Arc<Self>,
+        id: &str,
+        gen: &str,
+        root: Option<Arc<RootDrive>>,
+    ) -> HeldDrive {
+        let key = drive_key(id, gen);
+        *self.k().driving_ids.entry(key.clone()).or_insert(0) += 1;
+        HeldDrive {
+            k: self.clone(),
+            id: id.to_string(),
+            key,
+            root,
+        }
+    }
+
+    /// The workflows driven here now (Store::renew_leases).
+    pub(crate) fn drives(&self) -> Vec<String> {
+        let id = |key: &String| key.rsplit_once('\0').map(|(id, _)| id.to_string());
+        self.k().driving_ids.keys().filter_map(id).collect()
+    }
+
+    /// Ends this process's drive lease on workflow id (Store::end_drive).
+    /// One the store did not end keeps other processes from driving the
+    /// workflow on until it expires: it is ended later.
+    fn end_drive<'a>(
+        self: &'a Arc<Self>,
+        id: &'a str,
+        gen: &'a str,
+        token: i32,
+        resume: bool,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
             let l = LeaseRow {
                 run: id.to_string(),
                 owner: self.owner.clone(),
                 attempt: token,
-                generation: gen.clone(),
+                generation: gen.to_string(),
                 ..Default::default()
             };
             if let Err(e) = self.store.end_drive(l, self.now(), resume).await {
                 self.warn(format!("kairo: ending a drive lease workflow={id} err={e}"));
+                let (id, gen) = (id.to_string(), gen.to_string());
+                self.later(self.lease_ms / 3, move |me| {
+                    Box::pin(async move { me.end_drive(&id, &gen, token, resume).await })
+                });
             }
+        })
+    }
+
+    /// Drives child workflow id, started from outside, on again once the
+    /// lease that a transient error left has expired: a tick only ends that
+    /// (lost_drive).
+    fn retry_external(self: &Arc<Self>, id: &str) {
+        let id = id.to_string();
+        self.later(self.lease_ms + 50, |me| {
+            Box::pin(async move { me.redrive(id) })
+        });
+    }
+
+    /// Does f ms from now, unless the process closes first.
+    fn later(
+        self: &Arc<Self>,
+        ms: i64,
+        f: impl FnOnce(Arc<Self>) -> BoxFuture<'static, ()> + Send + 'static,
+    ) {
+        {
+            let _k = self.k(); // close waits for what is added before it takes this
+            if self.closing() {
+                return;
+            }
+            self.bg_tasks.add();
         }
-        res
+        let _in = self.tokio.enter();
+        let me = self.clone();
+        self.active.spawn(async move {
+            let _g = BusyGuard(&me.bg_tasks);
+            let wait = Duration::from_millis(ms.max(10) as u64);
+            tokio::select! {
+                _ = me.bg.cancelled() => {}
+                _ = tokio::time::sleep(wait) => f(me.clone()).await,
+            }
+        });
     }
 
     /// In wait mode, drives workflow id in the background, unless this
@@ -1571,10 +1717,12 @@ impl Inner {
         let Some((name, version, input)) = workflow_of(ri.input.as_deref()) else {
             return Ok(());
         };
-        if externally_attached(ri.input.as_deref()) {
+        if externally_attached(ri.input.as_deref()) && (!l.owner.is_empty() || l.attempt != 0) {
             // An external re-submission is this workflow's replay reach. A
             // drive lease expiring by itself must not invent that reach
-            // (ADR 0065).
+            // (ADR 0065). One left as a drive ended, for a run that settled
+            // during it, is not that: the process the run settled in would
+            // have driven it on, had the drive ended before (ADR 0107).
             return self.store.end_drive(l.clone(), self.now(), false).await;
         }
         if self.fn_for(&name, &version).is_none() {
@@ -1599,7 +1747,7 @@ impl Inner {
     /// that made this one was cancelled in kairo (None for a top-level one).
     /// gen is the generation of the run of id to drive ("": the run of id
     /// now), and parent_gen that of the parent run driven, for a child
-    /// workflow it reaches (ADR 0097).
+    /// workflow it reaches (ADR 0097). root is the drive it is part of.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_as(
         self: &Arc<Self>,
@@ -1611,6 +1759,7 @@ impl Inner {
         parent_cancelled: Option<CancelledFn>,
         gen: String,
         parent_gen: String,
+        root: Arc<RootDrive>,
         values: Values,
     ) -> BoxFuture<'static, Result<String, Error>> {
         let me = self.clone();
@@ -1624,6 +1773,7 @@ impl Inner {
                 parent_cancelled,
                 gen,
                 parent_gen,
+                root,
                 values,
             )
             .await
@@ -1641,6 +1791,7 @@ impl Inner {
         parent_cancelled: Option<CancelledFn>,
         gen: String,
         parent_gen: String,
+        root: Arc<RootDrive>,
         values: Values,
     ) -> Result<String, Error> {
         let current = self
@@ -1667,7 +1818,7 @@ impl Inner {
             if !parent.is_empty() {
                 // Reached by the parent's replay once checked, or made (ADR
                 // 0062, 0099).
-                let m = ReachMark::new(&parent_gen);
+                let m = ReachMark::new(&parent_gen, &root);
                 _unreach = Some(ReachGuard(self.clone(), id.clone(), m.clone()));
                 reach = Some(m);
             }
@@ -1738,7 +1889,14 @@ impl Inner {
             let c = cctx.clone();
             Unmark(move || c.cancel())
         };
-        let dkey = drive_key(&id, &gen);
+        let _held = self.hold_drive(&id, &gen, None);
+        if reach.is_some() && self.mode == Mode::Suspend {
+            // A drive lease of its own, expired, asked for a replay to reach
+            // it: this one, which has read nothing yet (ADR 0107).
+            if let Some(l) = self.take_unreached(&id) {
+                self.store.end_drive(l, self.now(), false).await?;
+            }
+        }
         let (dn, cancelling) = {
             let mut k = self.k();
             let req = k.cancel_reqs.get(&id).cloned();
@@ -1753,7 +1911,6 @@ impl Inner {
                     cancel_req: req,
                 },
             );
-            k.driving_ids.insert(dkey.clone());
             (dn, cancelling)
         };
         if cancelling {
@@ -1761,11 +1918,8 @@ impl Inner {
         }
         let _undrive = {
             let me = self.clone();
-            let dkey = dkey.clone();
             Unmark(move || {
-                let mut k = me.k();
-                k.driving.remove(&dn);
-                k.driving_ids.remove(&dkey);
+                me.k().driving.remove(&dn);
             })
         };
         // Cancelled in kairo (its run, or a workflow above it): only then
@@ -1811,6 +1965,7 @@ impl Inner {
             cctx.clone(),
             cancelled.clone(),
             None,
+            root,
             values,
         );
         let div = ctx.divergence();
@@ -1878,28 +2033,36 @@ impl Inner {
                     ("ok", "false".into()),
                     ("error", serde_json::to_string(&err.to_string())?),
                 ]);
-                self.finish_workflow(&stop, &id, &gen, payload).await?;
-                return self.workflow_outcome(&stop, &id, &gen, Some(err)).await;
+                return self
+                    .finish_workflow(&stop, &id, &gen, reach.as_ref(), payload, Some(err))
+                    .await;
             }
         };
         drop(cancel_on_end);
         cctx.cancel(); // no branch left may start another child while the tree settles
         let payload = json_obj(vec![("ok", "true".into()), ("value", value)]);
-        self.finish_workflow(&stop, &id, &gen, payload).await?;
-        self.workflow_outcome(&stop, &id, &gen, None).await
+        self.finish_workflow(&stop, &id, &gen, reach.as_ref(), payload, None)
+            .await
     }
 
     /// Closes the race between the last descendant scan and the terminal
     /// event: a child that entered first makes the store reject that event;
     /// settle it, then try again (ADR 0065). gen: the generation of the run
-    /// of id driven (ADR 0097).
+    /// of id driven (ADR 0097). reach: of the replay of its parent that
+    /// drives it, and reads how it finished (None: driven on its own). cause:
+    /// as workflow_outcome, which this returns.
     async fn finish_workflow(
         self: &Arc<Self>,
         stop: &CancelToken,
         id: &str,
         gen: &str,
+        reach: Option<&Arc<ReachMark>>,
         payload: String,
-    ) -> Result<(), Error> {
+        cause: Option<Error>,
+    ) -> Result<String, Error> {
+        if let Some(m) = reach {
+            self.reads(id, m, true);
+        }
         loop {
             self.settle_descendants(stop, id, gen).await?;
             match self
@@ -1907,9 +2070,17 @@ impl Inner {
                 .await
             {
                 Err(e) if e.is_children_unsettled() => continue,
-                r => return r.map(|_| ()),
+                r => {
+                    r?;
+                    break;
+                }
             }
         }
+        let out = self.workflow_outcome(stop, id, gen, cause).await;
+        if let (Some(m), Ok(_) | Err(Error::Workflow(_) | Error::Cancelled(_))) = (reach, &out) {
+            m.read();
+        }
+        out
     }
 
     fn walk<'a>(
@@ -2241,7 +2412,7 @@ impl Inner {
             let key = drive_key(&id, &gen);
             {
                 let mut k = me.k();
-                if k.owned.contains(&key) || k.driving_ids.contains(&key) || me.closing() {
+                if k.owned.contains(&key) || k.driving_ids.contains_key(&key) || me.closing() {
                     return;
                 }
                 k.owned.insert(key.clone());
@@ -2274,47 +2445,69 @@ impl Inner {
             k.redriving.insert(id.clone());
         }
         self.redrives.add();
+        let _in = self.tokio.enter();
         let me = self.clone();
         self.active.spawn(async move {
             let _done = {
                 let (me, id) = (me.clone(), id.clone());
                 Unmark(move || {
-                    me.k().redriving.remove(&id);
+                    if std::thread::panicking() {
+                        me.k().redriving.remove(&id);
+                    }
                     me.redrives.done();
                 })
             };
             loop {
                 me.k().again.remove(&id);
-                let ri = match me.get_info(&id).await {
-                    Ok(ri) if ri.plan == PLAN_WORKFLOW && !ri.finished() => ri,
-                    _ => return,
-                };
-                let Some((name, _, input)) = workflow_of(ri.input.as_deref()) else {
-                    return;
-                };
-                // Driven here already: by this run's drive, not an earlier
-                // run's of the id (ADR 0097).
-                let mut gen = ri.generation.clone();
-                if gen.is_empty() {
-                    match me.ensure_generation(&id).await {
-                        Ok(g) => gen = g,
-                        Err(_) => return,
-                    }
+                let driving = me.drive_on(&id).await;
+                // Ended, or asked again meanwhile, in one step: no request
+                // falls between (issue #286). Driven here already, it goes
+                // on as that drive ends (HeldDrive).
+                let mut k = me.k();
+                let held = driving
+                    .as_ref()
+                    .is_some_and(|d| k.driving_ids.contains_key(d));
+                if held {
+                    k.again.insert(id.clone());
                 }
-                if me.k().driving_ids.contains(&drive_key(&id, &gen)) {
-                    return;
-                }
-                // Suspended again, failed (recorded), cancelled, driven
-                // elsewhere, or of a version not here.
-                let _ = me
-                    .drive(&CancelToken::new(), &id, gen, &name, &input, &ri.parent, 0)
-                    .await;
-                let more = me.k().again.contains(&id);
-                if !more || me.closing() {
+                let more = driving.is_some() || k.again.contains(&id);
+                if held || !more || me.closing() {
+                    k.redriving.remove(&id);
                     return;
                 }
             }
         });
+    }
+
+    /// Drives workflow id on, for redrive. If a drive of its run is here
+    /// already, it does not: it returns that run's drive_key.
+    async fn drive_on(self: &Arc<Self>, id: &str) -> Option<String> {
+        let ri = match self.get_info(id).await {
+            Ok(ri) if ri.plan == PLAN_WORKFLOW && !ri.finished() => ri,
+            _ => return None,
+        };
+        let (name, _, input) = workflow_of(ri.input.as_deref())?;
+        // Driven here already: by this run's drive, not an earlier run's of
+        // the id (ADR 0097).
+        let mut gen = ri.generation.clone();
+        if gen.is_empty() {
+            match self.ensure_generation(id).await {
+                Ok(g) => gen = g,
+                Err(_) => return None,
+            }
+        }
+        let key = drive_key(id, &gen);
+        if self.k().driving_ids.contains_key(&key) {
+            return Some(key);
+        }
+        // Suspended again, failed (recorded), cancelled, driven elsewhere
+        // (that process sees that a run settled, ADR 0107), of a version not
+        // here, or not claimed as the store failed: the lease is a tick's to
+        // take up then.
+        let _ = self
+            .drive(&CancelToken::new(), id, gen, &name, &input, &ri.parent, 0)
+            .await;
+        None
     }
 
     /// In suspend mode, tells the wake function when something is next to

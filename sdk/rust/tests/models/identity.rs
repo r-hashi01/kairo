@@ -384,8 +384,13 @@ impl Store for IdStore {
     ) -> BoxFuture<'a, Result<(Vec<LeaseRow>, Vec<TimerRow>), Error>> {
         self.mem.recoverable(run, now)
     }
-    fn renew_leases<'a>(&'a self, owner: &'a str, until: i64) -> BoxFuture<'a, Result<(), Error>> {
-        self.mem.renew_leases(owner, until)
+    fn renew_leases<'a>(
+        &'a self,
+        owner: &'a str,
+        until: i64,
+        drives: &'a [String],
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        self.mem.renew_leases(owner, until, drives)
     }
     fn expire_leases<'a>(&'a self, owner: &'a str, now: i64) -> BoxFuture<'a, Result<(), Error>> {
         self.mem.expire_leases(owner, now)

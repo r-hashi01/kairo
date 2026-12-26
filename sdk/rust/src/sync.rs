@@ -8,7 +8,7 @@ use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context as TaskCx, Poll};
+use std::task::{Context as TaskCx, Poll, Wake, Waker};
 use tokio::sync::Notify;
 
 struct TokenInner {
@@ -127,6 +127,116 @@ pub(crate) struct BusyGuard<'a>(pub(crate) &'a Busy);
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
         self.0.done();
+    }
+}
+
+/// The calls of a workflow function under way: each from when it is first
+/// polled until it ends, is dropped, or is to suspend.
+#[derive(Default)]
+pub(crate) struct Calls {
+    under_way: Mutex<Vec<Arc<Call>>>,
+    changed: Notify,
+}
+
+/// A call of Calls, and the waker its future is polled with.
+pub(crate) struct Call {
+    calls: Arc<Calls>,
+    /// How often its future was polled, and that number as it was last
+    /// woken.
+    polls: AtomicUsize,
+    woken: AtomicUsize,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl Calls {
+    /// Runs f, a call.
+    pub(crate) async fn run<Fut: Future>(
+        self: &Arc<Self>,
+        f: impl FnOnce(Arc<Call>) -> Fut,
+    ) -> Fut::Output {
+        let call = Arc::new(Call {
+            calls: self.clone(),
+            polls: AtomicUsize::new(0),
+            woken: AtomicUsize::new(0),
+            waker: Mutex::new(None),
+        });
+        self.lock().push(call.clone());
+        struct End(Arc<Call>);
+        impl Drop for End {
+            fn drop(&mut self) {
+                self.0.calls.end(&self.0);
+            }
+        }
+        let _end = End(call.clone());
+        let waker = Waker::from(call.clone());
+        let mut fut = Box::pin(f(call.clone()));
+        std::future::poll_fn(|cx| {
+            *call.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+            call.polls.fetch_add(1, Ordering::SeqCst);
+            fut.as_mut().poll(&mut TaskCx::from_waker(&waker))
+        })
+        .await
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Call>>> {
+        self.under_way.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn end(&self, call: &Arc<Call>) {
+        self.lock().retain(|c| !Arc::ptr_eq(c, call));
+        self.changed.notify_waiters();
+    }
+
+    /// Ends call, which is to suspend, and returns once no other goes on. One
+    /// woken, and not polled for it, does not: the function keeps its future
+    /// and polls it no more.
+    pub(crate) async fn others(&self, call: &Arc<Call>) {
+        self.end(call);
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let woken: Vec<(Arc<Call>, usize)> = self
+                .lock()
+                .iter()
+                .map(|c| (c.clone(), c.polls.load(Ordering::SeqCst)))
+                .filter(|(c, polls)| c.woken.load(Ordering::SeqCst) == *polls)
+                .collect();
+            // What is polled beside this (tokio::join!) goes on, or begins,
+            // first.
+            let mut polled = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut polled, true) {
+                    return Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+            let unpolled = |c: &Arc<Call>| {
+                let polls = c.polls.load(Ordering::SeqCst);
+                woken.iter().any(|(w, n)| Arc::ptr_eq(w, c) && *n == polls)
+            };
+            if self.lock().iter().all(unpolled) {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+impl Wake for Call {
+    fn wake(self: Arc<Self>) {
+        let polls = self.polls.load(Ordering::SeqCst);
+        self.woken.store(polls, Ordering::SeqCst);
+        // Not of one that is to suspend: others itself is woken by it.
+        if self.calls.lock().iter().any(|c| Arc::ptr_eq(c, &self)) {
+            self.calls.changed.notify_waiters();
+        }
+        let w = self.waker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(w) = w {
+            w.wake();
+        }
     }
 }
 
