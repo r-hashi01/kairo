@@ -9,6 +9,7 @@ use crate::store::{
     MAX_CREATION_ORDER,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 
 #[derive(Default)]
@@ -226,6 +227,13 @@ impl MemStore {
                 }
             }
         }
+        let read = ch.read_by.as_ref().is_some_and(|by| {
+            m.leases
+                .get(&by.run)
+                .and_then(|ls| ls.get(&0))
+                .is_some_and(|cur| cur.owner == by.owner && cur.generation == by.generation)
+        });
+        ch.read.store(read, Ordering::SeqCst);
         if ch.clear {
             m.timers.remove(id);
             m.leases.remove(id);
@@ -251,6 +259,14 @@ impl MemStore {
             }
         }
         for l in &ch.set_leases {
+            if l.act == 0 && l.run != id {
+                let by = ch.read_by.as_ref().filter(|_| read);
+                if by.is_none() {
+                    MemStore::drive_on(&mut m, l);
+                }
+                MemStore::note_held(&mut m, l, by.map_or("", |by| &by.run));
+                continue;
+            }
             let ls = m.leases.entry(l.run.clone()).or_default();
             // A lease of another generation is not replaced (ADR 0097).
             if ls
@@ -264,10 +280,43 @@ impl MemStore {
         Ok(())
     }
 
-    fn set_until(m: &mut Mem, owner: &str, until: i64) {
+    /// Leaves that workflow l.run is to be driven on in its drive lease,
+    /// unless it is held (`Changes::set_leases`).
+    fn drive_on(m: &mut Mem, l: &LeaseRow) {
+        let ls = m.leases.entry(l.run.clone()).or_default();
+        let mut l = LeaseRow {
+            owner: String::new(),
+            attempt: 0,
+            ..l.clone()
+        };
+        if let Some(cur) = ls.get(&0) {
+            if !cur.owner.is_empty() || cur.generation != l.generation {
+                return;
+            }
+            l.until = l.until.min(cur.until);
+        }
+        ls.insert(0, l);
+    }
+
+    /// Notes that a run settled in the drive leases held on workflow l.run
+    /// and above it, but in that of workflow but.
+    fn note_held(m: &mut Mem, l: &LeaseRow, but: &str) {
+        let mut run = l.run.clone();
+        while !run.is_empty() {
+            if let Some(cur) = m.leases.get_mut(&run).and_then(|ls| ls.get_mut(&0)) {
+                let other = run == l.run && cur.generation != l.generation;
+                if !cur.owner.is_empty() && run != but && !other {
+                    cur.attempt = l.attempt;
+                }
+            }
+            run = m.runs.get(&run).map_or(String::new(), |r| r.parent.clone());
+        }
+    }
+
+    fn set_until(m: &mut Mem, owner: &str, until: i64, of: impl Fn(&LeaseRow) -> bool) {
         for ls in m.leases.values_mut() {
             for l in ls.values_mut() {
-                if l.owner == owner {
+                if l.owner == owner && of(l) {
                     l.until = until;
                 }
             }
@@ -375,16 +424,22 @@ impl Store for MemStore {
         })
     }
 
-    fn renew_leases<'a>(&'a self, owner: &'a str, until: i64) -> BoxFuture<'a, Result<(), Error>> {
+    fn renew_leases<'a>(
+        &'a self,
+        owner: &'a str,
+        until: i64,
+        drives: &'a [String],
+    ) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
-            MemStore::set_until(&mut self.lock(), owner, until);
+            let held = |l: &LeaseRow| l.act != 0 || drives.contains(&l.run);
+            MemStore::set_until(&mut self.lock(), owner, until, held);
             Ok(())
         })
     }
 
     fn expire_leases<'a>(&'a self, owner: &'a str, now: i64) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
-            MemStore::set_until(&mut self.lock(), owner, now - 1);
+            MemStore::set_until(&mut self.lock(), owner, now - 1, |_| true);
             Ok(())
         })
     }
@@ -458,7 +513,8 @@ impl Store for MemStore {
                 _ => return Ok(false),
             }
             if let Some(cur) = m.leases.get(&l.run).and_then(|ls| ls.get(&0)) {
-                if cur.owner != l.owner && cur.until >= now && cur.generation == l.generation {
+                let held = cur.until >= now && !(cur.owner.is_empty() && cur.attempt == 0);
+                if cur.owner != l.owner && held && cur.generation == l.generation {
                     return Ok(false);
                 }
             }
@@ -478,10 +534,14 @@ impl Store for MemStore {
             let Some(cur) = ls.get_mut(&0) else {
                 return Ok(());
             };
-            if cur.owner != l.owner || cur.attempt != l.attempt || cur.generation != l.generation {
+            if cur.owner != l.owner || cur.generation != l.generation {
                 return Ok(());
             }
-            if resume {
+            let settled = cur.attempt != l.attempt; // during the drive (ADR 0107)
+            if settled {
+                cur.attempt = 0;
+            }
+            if resume || settled {
                 cur.until = now - 1;
                 cur.owner.clear();
             } else {

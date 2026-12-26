@@ -7,6 +7,7 @@
 use crate::error::{Error, Internal};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 /// A boxed future, as the store's methods return (the trait is used as
@@ -112,7 +113,33 @@ pub struct Changes {
     /// Its timers and leases, and its children's parent_generation, that
     /// have none take it in the same transaction.
     pub adopt_generation: bool,
+    /// Written over the leases there, of the same generation. The drive
+    /// lease (act 0) of another run than the one changed is different: the
+    /// run settled, and its parent is to be driven on (ADR 0107). If anyone
+    /// holds that lease (its `owner` is not empty), expired or not, only its
+    /// `attempt` changes, to this one's: its drive, as it ends, sees that a
+    /// run settled meanwhile (`Store::end_drive`). Otherwise it is written
+    /// with no owner, attempt 0 and the earlier `until` of the two: driven by
+    /// nobody yet (`Store::claim_drive`). The attempt changes, too, of each
+    /// drive lease anyone holds on a workflow above that parent, whose replay
+    /// drives the parent within its own. A store that locks rows locks these
+    /// one after another from the parent up, the parent's even if it has to
+    /// make it first, and `Store::renew_leases` waits for none while it has
+    /// others locked: transactions would wait for each other otherwise.
     pub set_leases: Vec<LeaseRow>,
+    /// If set, the drive lease (run, generation, owner) of a replay that is
+    /// sure to read that the run settled. If that owner still holds it, read
+    /// in this transaction once the run's row is locked, the parent's lease
+    /// in `set_leases` is left out, and `read` set (ADR 0107): only the
+    /// attempt of every other drive lease held, on that parent or above it,
+    /// changes as in `set_leases`, as its replay may have missed that the run
+    /// settled. A store that knows nothing of it writes the lease each time.
+    /// The replay of a
+    /// process that took the lease over finds the run by `with_run`, and so
+    /// waits for the transactions on it that did not see the lease move.
+    pub read_by: Option<LeaseRow>,
+    /// Set by the store: `read_by` was found held.
+    pub read: Arc<AtomicBool>,
     /// Steps (acts) whose leases end; their outcome is in. Only leases of
     /// `generation` end (ADR 0097).
     pub end_leases: Vec<u32>,
@@ -153,7 +180,17 @@ pub trait Store: Send + Sync {
         run: &'a str,
         now: i64,
     ) -> BoxFuture<'a, Result<(Vec<LeaseRow>, Vec<TimerRow>), Error>>;
-    fn renew_leases<'a>(&'a self, owner: &'a str, until: i64) -> BoxFuture<'a, Result<(), Error>>;
+    /// Has owner hold its leases until `until`: its steps', and the drive
+    /// leases (act 0) of the workflows `drives`, those it drives now.
+    /// Another drive lease in its name nobody drives under (its claim's or
+    /// its end's answer was lost, or it is an earlier process's of the same
+    /// name): it expires, for a tick to take up (ADR 0107).
+    fn renew_leases<'a>(
+        &'a self,
+        owner: &'a str,
+        until: i64,
+        drives: &'a [String],
+    ) -> BoxFuture<'a, Result<(), Error>>;
     /// Ends owner's leases now (a process that knows its earlier self
     /// stopped).
     fn expire_leases<'a>(&'a self, owner: &'a str, now: i64) -> BoxFuture<'a, Result<(), Error>>;
@@ -167,12 +204,17 @@ pub trait Store: Send + Sync {
     /// Removes finished trees of runs (ADR 0054); at most limit; how many.
     fn remove_finished(&self, cutoff: i64, limit: usize) -> BoxFuture<'_, Result<usize, Error>>;
     /// Sets the drive lease l (act 0) unless another owner holds it
-    /// unexpired at now; whether it did (ADR 0059). Only for the run of
+    /// unexpired at now; whether it did (ADR 0059). One with no owner and
+    /// attempt 0 is held by nobody: a run settled, and its workflow is to be
+    /// driven on (`Changes::set_leases`, ADR 0107). Only for the run of
     /// l.generation, checked in the same statement (ADR 0097).
     fn claim_drive(&self, l: LeaseRow, now: i64) -> BoxFuture<'_, Result<bool, Error>>;
     /// Ends the drive lease l (run, owner, attempt: its token, and
     /// generation, all as held): removed, or (resume) left expired at now,
-    /// owned by none, for a tick to take up.
+    /// owned by none, for a tick to take up. If the owner holds it with
+    /// another attempt, a run settled during the drive
+    /// (`Changes::set_leases`): it is left expired in either case, with
+    /// attempt 0 (ADR 0107).
     fn end_drive(&self, l: LeaseRow, now: i64, resume: bool) -> BoxFuture<'_, Result<(), Error>>;
     fn close(&self) -> BoxFuture<'_, Result<(), Error>>;
 }
@@ -314,8 +356,13 @@ impl Store for RetryStore {
     ) -> BoxFuture<'a, Result<(Vec<LeaseRow>, Vec<TimerRow>), Error>> {
         Box::pin(async move { r(self.0.recoverable(run, now).await) })
     }
-    fn renew_leases<'a>(&'a self, owner: &'a str, until: i64) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async move { r(self.0.renew_leases(owner, until).await) })
+    fn renew_leases<'a>(
+        &'a self,
+        owner: &'a str,
+        until: i64,
+        drives: &'a [String],
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move { r(self.0.renew_leases(owner, until, drives).await) })
     }
     fn expire_leases<'a>(&'a self, owner: &'a str, now: i64) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move { r(self.0.expire_leases(owner, now).await) })

@@ -243,6 +243,7 @@ impl Kairo {
             Arc::new(|| false),
             Some(drive.clone()),
             Default::default(),
+            Default::default(),
         );
         let local = match CatchUnwind(Box::pin(f(ctx, input))).await {
             Ok(r) => r,
