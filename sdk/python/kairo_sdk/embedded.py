@@ -19,6 +19,7 @@ The same runtime as the TypeScript SDK's (sdk/ts/src/embedded.ts).
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextvars
 import dataclasses
 import json
@@ -178,6 +179,12 @@ def or_any(gen: str) -> str:
     return gen or ANY_RUN
 
 
+def externally_attached(input: Any) -> bool:
+    """Whether a workflow run's input is that of a child started from outside
+    (ADR 0065)."""
+    return isinstance(input, dict) and input.get("external_parent") is True
+
+
 def _reach_key(run_id: str, parent_gen: str) -> str:
     """Keys a replay's reach of child run run_id made under the parent run of
     generation parent_gen (ADR 0097): a replay of an earlier run of the
@@ -246,7 +253,15 @@ class Embedded:
         self._timers: dict[str, asyncio.TimerHandle] = {}
         self._running: dict[str, TaskContext] = {}
         self._reached: dict[str, int] = {}
+        # The replays here yet to read how a child run settles, by the run
+        # (_reach_key). In suspend mode only (ADR 0107).
+        self._readers: dict[str, list[ReachMark]] = {}
+        # Expired drive leases of child workflows the last tick left, as no
+        # replay had reached them, by workflow id. The replay that reaches one
+        # ends its lease: it reads what settled before (ADR 0107).
+        self._unreached: dict[str, LeaseRow] = {}
         self._busy: set[asyncio.Future[Any]] = set()
+        self._busy_of: dict[str, set[asyncio.Future[Any]]] = {}  # of which, by the run it is for
         # Transactions under way (_process_report), whoever asked for them.
         self._transactions: set[asyncio.Future[Any]] = set()
         self._renewal: asyncio.Task[None] | None = None
@@ -262,7 +277,7 @@ class Embedded:
         self._draining = False
         # Workflows driven by this process now: their drive leases are
         # renewed with its steps' (ADR 0059).
-        self._drives = 0
+        self._drives: collections.Counter[str] = collections.Counter()
         # Set by Kairo (ADR 0059). lease_parents: a run that settles leases
         # its parent workflow to this process, to be driven on (suspend
         # mode). lost_drive takes up a drive lease whose owner stopped.
@@ -325,12 +340,12 @@ class Embedded:
         self._hooks.add(hook)
         return lambda: self._hooks.discard(hook)
 
-    async def idle(self) -> None:
+    async def idle(self, run_id: str = "") -> None:
         """Returns once the work started here (steps, timers that fired) is
-        done. A caller that stops waiting does not cancel it (asyncio.wait,
-        not gather)."""
+        done: that for run run_id, if given. A caller that stops waiting does
+        not cancel it (asyncio.wait, not gather)."""
         while True:
-            pending = {f for f in self._busy if not f.done()}
+            pending = {f for f in (self._busy_of.get(run_id, ()) if run_id else self._busy) if not f.done()}
             if not pending:
                 return
             await asyncio.wait(pending)
@@ -471,9 +486,26 @@ class Embedded:
         await self.store.hand_over(LeaseRow(run, 0, token, "", at, generation))
         return at
 
-    def driving(self, on: bool) -> None:
-        """Counts a workflow driven here (its lease renewed) while it is."""
-        self._drives += 1 if on else -1
+    async def leave_drive(self, run: str, token: int, resume: bool, generation: str) -> None:
+        """end_drive of this process's lease. One the store did not end would
+        keep every process from driving the workflow on until it expires: it
+        is ended later, until the process stops."""
+        try:
+            await self.end_drive(run, token, resume, generation=generation)
+        except Exception as e:
+            self.logger.warning("kairo: workflow %s: ending its drive lease: %s", run, e)
+            self.later(self.lease_ms / 3, lambda: self._track(self.leave_drive(run, token, resume, generation)))
+
+    def later(self, ms: float, do: Callable[[], Any]) -> None:
+        """Does do ms from now, unless the process stops first."""
+        asyncio.get_running_loop().call_later(max(ms, 10) / 1000, lambda: None if self._stopping else do())
+
+    def driving(self, id: str, on: bool) -> None:
+        """Counts a workflow driven here (its lease renewed) while it is, from
+        before it is claimed."""
+        self._drives[id] += 1 if on else -1
+        if not self._drives[id]:
+            del self._drives[id]
         self._renew()
 
     async def list(self, **f: Any) -> list[dict[str, Any]]:
@@ -540,6 +572,33 @@ class Embedded:
         """Whether a replay of the parent run of generation parent_gen reached
         child run run_id."""
         return _reach_key(run_id, parent_gen) in self._reached
+
+    def reads(self, mark: ReachMark, settles: bool = False) -> None:
+        """The replay of mark is yet to read how its run settles, if a step
+        this process runs settles it; or (settles) if that replay does itself,
+        a child workflow it drives (ADR 0107)."""
+        if self.lease_parents and not mark.over:
+            mark.settles = settles
+            self._readers.setdefault(_reach_key(mark.run_id, mark.gen), []).append(mark)
+
+    def reads_now(self, mark: ReachMark) -> None:
+        """Ends reads: the replay reads the run next, or never will."""
+        mark.over = True
+        key = _reach_key(mark.run_id, mark.gen)
+        marks = [m for m in self._readers.pop(key, ()) if m is not mark]
+        if marks:
+            self._readers[key] = marks
+
+    def _reader_of(self, run_id: str, parent_gen: str, own: bool) -> ReachMark | None:
+        """A replay sure to read that child run run_id, made under the parent
+        run of generation parent_gen, settles now. own: by the outcome of a
+        step this process runs, which the replay waits for (idle)."""
+        return next((m for m in self._readers.get(_reach_key(run_id, parent_gen), ()) if own or m.settles), None)
+
+    def take_unreached(self, run_id: str) -> LeaseRow | None:
+        """The drive lease the last tick left of child workflow run_id, as no
+        replay had reached it, once."""
+        return self._unreached.pop(run_id, None)
 
     async def resume_reached(self, run_id: str, parent_gen: str = "", gen: str = "") -> None:
         """Processes this child's recovery work after its parent replay reaches
@@ -739,17 +798,11 @@ class Embedded:
         # again (ADR 0097).
         if await self._adopt_runs([x.run for x in leases if not x.generation]):
             leases = await self.store.expired_leases(self.now(), 1000)
+        self._unreached.clear()
         for lease in leases:
             if self._closed:
                 return
-            # A workflow's driver stopped (ADR 0059).
-            aw = (
-                self._recover(lease)
-                if lease.act
-                else self._advance(lease.run, lambda lease=lease: self.lost_drive(lease))
-                if self.lost_drive is not None
-                else None
-            )
+            aw = self._recover(lease) if lease.act else self._drive_lost(lease) if self.lost_drive is not None else None
             if aw is not None and await self._stuck(lease.run, aw):
                 try:
                     await self.store.hand_over(LeaseRow(lease.run, lease.act, lease.attempt, "", self.now() + self.lease_ms, lease.generation))
@@ -825,14 +878,23 @@ class Embedded:
 
     # --- internals ---------------------------------------------------------
 
-    def _track(self, aw: Awaitable[Any]) -> None:
+    def _track(self, aw: Awaitable[Any], of: str = "") -> None:
         fut = asyncio.ensure_future(aw)
         self._busy.add(fut)
         fut.add_done_callback(self._busy.discard)
+        if of:
+            self._busy_of.setdefault(of, set()).add(fut)
 
-    def _background(self, aw: Awaitable[Any], msg: str, *args: Any) -> None:
-        """Tracks background work aw, logging what goes wrong in it (but a
-        run whose plan is another process's)."""
+            def done(_: Any) -> None:
+                self._busy_of[of].discard(fut)
+                if not self._busy_of[of]:
+                    del self._busy_of[of]
+
+            fut.add_done_callback(done)
+
+    def _background(self, aw: Awaitable[Any], msg: str, *args: Any, of: str = "") -> None:
+        """Tracks background work aw (for run of), logging what goes wrong in
+        it (but a run whose plan is another process's)."""
 
         async def run() -> None:
             try:
@@ -842,7 +904,7 @@ class Embedded:
             except Exception as e:
                 self.logger.warning(msg + ": %s", *args, e)
 
-        self._track(run())
+        self._track(run(), of)
 
     def _observe(self, o: Observation) -> None:
         observe(self.observer, self.logger, self.now, o)
@@ -861,7 +923,7 @@ class Embedded:
         self._track(wake())
 
     def _leasing(self) -> bool:
-        return bool(self._running or self._drives > 0) and not self._closed
+        return bool(self._running or self._drives) and not self._closed
 
     def _renew(self) -> None:
         """Renews this process's leases while it runs steps or drives
@@ -875,7 +937,7 @@ class Embedded:
                         if not self._leasing():
                             return
                         try:
-                            await self.store.renew_leases(self.owner, self.now() + self.lease_ms)
+                            await self.store.renew_leases(self.owner, self.now() + self.lease_ms, list(self._drives))
                         except Exception as e:
                             # Next time; past their expiry the leases are taken up.
                             self.logger.warning("kairo: renewing leases: %s", e)
@@ -1020,7 +1082,23 @@ class Embedded:
     async def _fire(self, t: TimerRow) -> None:
         await self._advance(t.run, lambda: self._process(t.run, t.generation, [{"kind": "timer", "at": self.now(), "act": t.act, "timer": t.timer}]))
 
-    async def _advance(self, run_id: str, apply: Callable[[], Awaitable[Any]]) -> Any:
+    async def _drive_lost(self, lease: LeaseRow) -> None:
+        """A workflow's driver stopped (ADR 0059), or its drive ended with
+        more to do (ADR 0107)."""
+
+        def take() -> Awaitable[None]:
+            assert self.lost_drive is not None
+            self.take_unreached(lease.run)
+            return self.lost_drive(lease)
+
+        self._unreached[lease.run] = lease  # before what may reach it is driven
+        await self._advance(lease.run, take, drive=True)
+
+    async def _advance(self, run_id: str, apply: Callable[[], Awaitable[Any]], drive: bool = False) -> Any:
+        """Applies recovery work of run_id; a child run's, once its parent's
+        replay has reached it (ADR 0062). drive: it is for its drive lease. No
+        replay reaches a child started from outside: that lease is
+        lost_drive's to judge (ADR 0065)."""
         row = await self.store.get(run_id)
         if row is None or not row.parent:
             return await apply()
@@ -1036,21 +1114,21 @@ class Embedded:
             root, parent, parent_gen = parent, p.parent, p.parent_generation
         # Reached by a replay of the parent run it was made under, not of an
         # earlier run of the parent's id (ADR 0097).
-        if not self.reached_by(run_id, row.parent_generation):
+        if not self.reached_by(run_id, row.parent_generation) and not (drive and externally_attached(json.loads(row.input or "null"))):
             if self.wake_tree is not None:
                 self.wake_tree(row.parent, root)
             raise _ParentNotReached("the parent replay has not reached this child")
         return await apply()
 
     async def _process(self, run_id: str, gen: str, events: list[dict[str, Any]], begin: dict[str, Any] | None = None,
-                       shared_rates: list[SharedRateSettlement] | None = None) -> bool:
-        out = await self._process_report(run_id, gen, events, begin, shared_rates)
+                       shared_rates: list[SharedRateSettlement] | None = None, own: bool = False) -> bool:
+        out = await self._process_report(run_id, gen, events, begin, shared_rates, own=own)
         return bool(out["existing"])
 
     async def _process_report(
         self, run_id: str, gen: str, events: list[dict[str, Any]], begin: dict[str, Any] | None = None,
         shared_rates: list[SharedRateSettlement] | None = None,
-        when: Callable[[RunRow | None], bool] | None = None,
+        when: Callable[[RunRow | None], bool] | None = None, own: bool = False,
     ) -> dict[str, Any]:
         """_transact, not cut short once its transaction is decided: a caller
         cancelled then gets its CancelledError after the commit is carried
@@ -1058,7 +1136,7 @@ class Embedded:
         and its handler never started (issue #277). close waits for it. A
         store that never waits (SQLite) is done with it at once (eager_start)."""
         decided = asyncio.Event()
-        tx = asyncio.Task(self._transact(decided, run_id, gen, events, begin, shared_rates, when),
+        tx = asyncio.Task(self._transact(decided, run_id, gen, events, begin, shared_rates, when, own),
                           loop=asyncio.get_running_loop(), eager_start=True)
         if tx.done():
             return tx.result()
@@ -1082,7 +1160,7 @@ class Embedded:
 
     async def _transact(
         self, decided: asyncio.Event, run_id: str, gen: str, events: list[dict[str, Any]], begin: dict[str, Any] | None,
-        shared_rates: list[SharedRateSettlement] | None, when: Callable[[RunRow | None], bool] | None,
+        shared_rates: list[SharedRateSettlement] | None, when: Callable[[RunRow | None], bool] | None, own: bool,
     ) -> dict[str, Any]:
         """Applies events to run_id in one transaction, then carries out the
         commands. With begin, a new run of its plan (or the existing one: the
@@ -1092,13 +1170,19 @@ class Embedded:
         apply to that run only, checked in the same transaction; ANY_RUN for
         whichever run has the id; "" (work that carries none) for no run.
         Work for another run changes nothing of it: StaleRunError. decided is
-        set as what the transaction writes is settled."""
+        set as what the transaction writes is settled. own: the events are the
+        outcome of a step this process ran, tracked as under way (idle) until
+        this returns."""
         start = begin["plan"] if begin is not None else None
         # Steps admitted at once, in any try of the transaction below: given
         # back unless carried out.
         admitted: dict[str, Callable[[Result], None]] = {}
+        # The replay the settlement is left to, and what says if it was.
+        left_to: tuple[ReachMark, Changes[dict[str, Any]]] | None = None
 
         def change(row: RunRow | None) -> Changes[dict[str, Any]]:
+            nonlocal left_to
+            left_to = None  # of an earlier try
             decided.set()
             # A step's outcome ends its lease; a stale one only if no attempt of
             # its step is out now, as the lease then is a newer attempt's (issue
@@ -1277,12 +1361,18 @@ class Embedded:
             if row is None and begin is not None and begin["drive"] and not done:
                 ch.set_leases.append(LeaseRow(run_id, 0, begin["drive"], self.owner, at + self.lease_ms, run_gen))
             # Its workflow is to be driven on: by this process, or, if it
-            # stops first, by whichever takes the lease up (ADR 0059). Not if
-            # the parent's replay reached it: published, or (a run made now,
-            # its reach published once this commits) the start says so.
-            parent_is_driving = self.reached_by(run_id, nxt.parent_generation) or (begin is not None and begin["reach"] is not None)
-            if settled and nxt.parent and self.lease_parents and not parent_is_driving:
-                ch.set_leases.append(LeaseRow(nxt.parent, 0, new_token(), self.owner, at + self.lease_ms, nxt.parent_generation))
+            # stops first, by whichever takes the lease up (ADR 0059). Left out
+            # only if a replay here is sure to read it, under a drive lease
+            # that is still this process's (ADR 0107).
+            if settled and nxt.parent and self.lease_parents:
+                reader = self._reader_of(run_id, nxt.parent_generation, own)
+                if reader is not None and reader.drive is not None:
+                    ch.read_by = LeaseRow(reader.drive.run, 0, 0, self.owner, 0, reader.drive.generation)
+                    # Two drives may replay a child workflow at once: its own,
+                    # and its parent's.
+                    ch.read_nested = reader.drive.child or reader.drive.run != nxt.parent
+                    reader.unread, left_to = True, (reader, ch)
+                ch.set_leases.append(LeaseRow(nxt.parent, 0, new_token(), "", at + self.lease_ms, nxt.parent_generation))
             return ch
 
         try:
@@ -1291,6 +1381,9 @@ class Embedded:
             for finish in admitted.values():
                 finish(Result())
             raise
+        read = left_to is not None and left_to[1].read
+        if left_to is not None and not read:
+            left_to[0].unread = False
         run_gen = out["generation"]
         carried = {f"{c['act']}\0{c.get('attempt', 0)}" for c in out["commands"] if c.get("intent")}
         for k, finish in admitted.items():
@@ -1308,6 +1401,8 @@ class Embedded:
             # recovered (ADR 0062, 0099).
             self.reach(run_id, mark.gen, True)
             mark.on = True
+            if begin is not None and begin["workflow"] is None:
+                self.reads(mark)
         report = {"existing": bool(out["existing"]), "applied": bool(out["applied"]), "generation": run_gen}
         if self._closed:
             for c in out["commands"]:
@@ -1331,7 +1426,9 @@ class Embedded:
                     error=row.error or "",
                 )
             )
-            r = info(row)
+            # _read: a replay here reads it, and its workflow is not to be
+            # driven on for it (ADR 0107).
+            r = dict(info(row), _read=read)
             for f in list(self._waiters.get(run_id, ())):
                 if not f.done():
                     f.set_result(row)
@@ -1350,7 +1447,7 @@ class Embedded:
         if kind == "dispatch":
             if self._stopping and not c.get("intent"):
                 return  # not started here: its lease expires, and it is taken up
-            self._background(self._dispatch(run_id, gen, c), "kairo: run %s: applying a step's outcome", run_id)
+            self._background(self._dispatch(run_id, gen, c), "kairo: run %s: applying a step's outcome", run_id, of=run_id)
         elif kind == "timer":
             if self._manual_timers or self._draining or self._stopping:
                 return  # fired by tick only, or by another process
@@ -1363,7 +1460,7 @@ class Embedded:
             def due() -> None:
                 self._timers.pop(key, None)
                 if not self._closed:
-                    self._background(self._fire(t), "kairo: run %s: firing a timer", run_id)
+                    self._background(self._fire(t), "kairo: run %s: firing a timer", run_id, of=run_id)
 
             delay = max(0, c["at"] - self.now()) / 1000
             self._timers[key] = asyncio.get_running_loop().call_later(delay, due)
@@ -1476,7 +1573,7 @@ class Embedded:
         delay = 0.1
         while True:
             try:
-                await self._process(run_id, gen, [event], shared_rates=[res.shared_rate] if res.shared_rate is not None else [])
+                await self._process(run_id, gen, [event], shared_rates=[res.shared_rate] if res.shared_rate is not None else [], own=True)
                 break
             except StaleRunError:
                 break  # for an earlier run of the id: it changed nothing (ADR 0097)

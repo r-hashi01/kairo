@@ -518,8 +518,8 @@ class EmbeddedBackend:
     async def close(self) -> None:
         await self.runtime.close()
 
-    async def idle(self) -> None:
-        await self.runtime.idle()
+    async def idle(self, run_id: str = "") -> None:
+        await self.runtime.idle(run_id)
 
     def on_settled(self, hook: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
         return self.runtime.on_settled(hook)

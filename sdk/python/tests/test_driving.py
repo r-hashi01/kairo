@@ -961,9 +961,9 @@ class DrivingTest(unittest.TestCase):
             def __getattr__(self, attr: str) -> Any:
                 v = getattr(self._store, attr)
                 if self._name == "k1" and attr == "renew_leases":
-                    async def renew(owner: str, until: int) -> None:
+                    async def renew(owner: str, until: int, drives: list[str]) -> None:
                         seen["renewed"] = max(seen["renewed"], until)
-                        await v(owner, until)
+                        await v(owner, until, drives)
                     return renew
                 if self._name == "k2" and attr == "expired_leases":
                     async def expired(now: int, limit: int) -> Any:

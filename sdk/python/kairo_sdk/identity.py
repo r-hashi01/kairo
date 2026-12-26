@@ -343,6 +343,24 @@ def verify_request(run_id: str, row: Any, q: Request) -> None:
 
 
 @dataclass
+class Drive:
+    """The drive lease a replay runs under: of workflow run, of generation;
+    driven within a replay of its parent, a child workflow has none of its
+    own, and runs under that one's (ADR 0107)."""
+
+    run: str
+    generation: str
+    child: bool = False  # a child workflow's own
+    #: A run settled for a replay under it to read, and none read it.
+    unread: bool = False
+    #: A call or child workflow of a replay under it ended with no outcome,
+    #: and not to wait (suspended): it was stopped, or is another process's.
+    cut: bool = False
+    #: One failed for a transient error: the first such error.
+    failed: BaseException | None = None
+
+
+@dataclass
 class ReachMark:
     """A reach a start publishes after its transaction committed (ADR 0062,
     0099): of run run_id by a replay of the parent run of generation gen;
@@ -351,3 +369,13 @@ class ReachMark:
     run_id: str
     gen: str
     on: bool = False
+    #: The drive lease that replay runs under.
+    drive: Drive | None = None
+    #: The replay settles the run itself, and then reads it (ADR 0107).
+    settles: bool = False
+    #: The run settled, left to that replay to read (Changes.read_by), and it
+    #: has not read it yet.
+    unread: bool = False
+    #: That replay reads the run now, or no more: what settles from then on
+    #: it may miss.
+    over: bool = False

@@ -31,7 +31,7 @@ class DivergedError(Exception):
 # How many turns of the event loop with nothing done in the drive count as
 # "it can go no further", where the loop cannot say that nothing else is
 # ready to run (an event loop other than asyncio's own).
-_QUIET_TURNS = 32
+QUIET_TURNS = 32
 
 
 class Divergence:
@@ -131,7 +131,7 @@ class Divergence:
                     return
             # Anything still to run in the loop may be the workflow going on.
             ready = getattr(loop, "_ready", None)
-            busy = len(ready) > 0 if ready is not None else quiet < _QUIET_TURNS
+            busy = len(ready) > 0 if ready is not None else quiet < QUIET_TURNS
             if busy or activity != self._activity:
                 loop.call_soon(self._judge, self._activity, 0 if activity != self._activity else quiet + 1)
                 return

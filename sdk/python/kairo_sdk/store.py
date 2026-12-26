@@ -141,7 +141,30 @@ class Changes(Generic[T]):
     # timers and leases, and its children's parent_generation, that have none
     # take it in the same transaction (kept while the run is, they are its).
     adopt_generation: bool = False
+    # Written over the leases there, of the same generation. The drive lease
+    # (act 0) of another run than the one changed is different: the run
+    # settled, and its parent is to be driven on (ADR 0107). Not held (none,
+    # or its owner ""), it is left with no owner, attempt 0 and the entry's
+    # until, or its own if that is earlier. Held, by whomever, expired or
+    # not, only its attempt changes, to the entry's: its drive, as it ends,
+    # sees that a run settled meanwhile (Store.end_drive). So it is, too, for
+    # each drive lease held on a workflow above that parent, whose replay
+    # drives the parent within its own. A store that locks rows locks these
+    # from the parent up, and renew_leases must not wait for one while it has
+    # others locked.
     set_leases: list[LeaseRow] = field(default_factory=list)
+    # The drive lease (run, generation, owner) of a replay that is sure to
+    # read that the run settled. If that owner still holds it, read in this
+    # transaction once the run's row is locked, the parent's lease in
+    # set_leases is left out, and read set (ADR 0107): but every other lease
+    # held on that parent or above it is noted as in set_leases, for its
+    # replay may have missed the run. A store that knows nothing of it writes
+    # the lease each time. The replay of a process that took the lease over
+    # finds the run by with_run, and so waits for the transactions on it that
+    # did not see the lease move.
+    read_by: LeaseRow | None = None
+    read_nested: bool = False  # there may be such others; else none is looked for
+    read: bool = False  # set by the store: read_by was found held
     end_leases: list[int] = field(default_factory=list)  # only leases of generation end
     generation: str = ""  # the run's the changes are for
     notify: bool = False  # the run settled: tell the listeners at commit
@@ -173,7 +196,11 @@ class Store(Protocol):
     async def recoverable(self, run: str, now: int) -> tuple[list[LeaseRow], list[TimerRow]]:
         """This run's recovery work, read when its parent replay reaches it (ADR 0062)."""
         ...
-    async def renew_leases(self, owner: str, until: int) -> None: ...
+    async def renew_leases(self, owner: str, until: int, drives: list[str]) -> None:
+        """Has owner hold its leases until until: its steps', and the drive
+        leases (act 0) of the workflows drives, those it drives now. Any other
+        in its name expires, and is taken up (ADR 0107)."""
+        ...
     async def expire_leases(self, owner: str, now: int) -> None: ...
     async def remove_finished(self, cutoff: int, limit: int) -> int:
         """Removes finished trees of runs (ADR 0054): a run with no parent (or
@@ -192,14 +219,18 @@ class Store(Protocol):
         ...
     async def claim_drive(self, lease: LeaseRow, now: int) -> bool:
         """Sets the drive lease (act 0) unless another owner holds it
-        unexpired at now; whether it did (ADR 0059). Only for the run of
+        unexpired at now; whether it did (ADR 0059). One left for a run that
+        settled (no owner, attempt 0) is held by none (ADR 0107), unlike one
+        handed over to be driven later (hand_over). Only for the run of
         lease.generation, checked in the same statement; a lease of another
         generation is an earlier run's, and does not hold it (ADR 0097)."""
         ...
     async def end_drive(self, lease: LeaseRow, now: int, resume: bool) -> None:
         """Ends the drive lease (run, owner, attempt: its token, and
         generation, all as held): removed, or (resume) left expired and
-        ownerless at now, for a tick to take up."""
+        ownerless at now, for a tick to take up. If the owner holds it with
+        another attempt, a run settled during the drive (Changes.set_leases):
+        it is left so in either case, with attempt 0 (ADR 0107)."""
         ...
     async def list(self, *, workflow: str | None = None, status: str | None = None, since: int | None = None,
                    until: int | None = None, after: str | None = None, limit: int | None = None) -> list[RunRow]:
@@ -453,20 +484,80 @@ def _claim(p: str, ph: str) -> str:
     return (f"INSERT INTO {p}lease (run, act, attempt, owner, until, generation) "
             f"SELECT CAST({ph} AS TEXT), 0, CAST({ph} AS BIGINT), CAST({ph} AS TEXT), CAST({ph} AS BIGINT), CAST({ph} AS TEXT) WHERE EXISTS (SELECT 1 FROM {p}run WHERE id = {ph} AND generation = {ph}) "
             "ON CONFLICT (run, act) DO UPDATE SET attempt = excluded.attempt, owner = excluded.owner, until = excluded.until, generation = excluded.generation "
-            f"WHERE {p}lease.owner = excluded.owner OR {p}lease.until < {ph} OR COALESCE({p}lease.generation, '') <> excluded.generation")
+            f"WHERE {p}lease.owner = excluded.owner OR {p}lease.until < {ph} OR ({p}lease.owner = '' AND {p}lease.attempt = 0) OR COALESCE({p}lease.generation, '') <> excluded.generation")
 
 
 def _claim_args(lease: LeaseRow, now: int) -> tuple[Any, ...]:
     return (lease.run, lease.attempt, lease.owner, lease.until, lease.generation, lease.run, lease.generation, now)
 
 
-def _end_drive(p: str, ph: str, resume: bool) -> str:
-    where = f"WHERE run = {ph} AND act = 0 AND owner = {ph} AND attempt = {ph} AND COALESCE(generation, '') = {ph}"
-    return f"UPDATE {p}lease SET until = {ph}, owner = '' {where}" if resume else f"DELETE FROM {p}lease {where}"
+def _remove_drive(p: str, ph: str, lease: LeaseRow) -> tuple[str, tuple[Any, ...]]:
+    return (f"DELETE FROM {p}lease WHERE run = {ph} AND act = 0 AND owner = {ph} AND COALESCE(generation, '') = {ph} AND attempt = {ph}",
+            (lease.run, lease.owner, lease.generation, lease.attempt))
 
 
-def _end_drive_args(lease: LeaseRow, now: int, resume: bool) -> tuple[Any, ...]:
-    return ((now - 1,) if resume else ()) + (lease.run, lease.owner, lease.attempt, lease.generation)
+def _leave_drive(p: str, ph: str, lease: LeaseRow, now: int) -> tuple[str, tuple[Any, ...]]:
+    """To be driven on: asked, or a run settled during the drive (ADR 0107)."""
+    return (f"UPDATE {p}lease SET until = {ph}, owner = '', attempt = CASE WHEN attempt = {ph} THEN attempt ELSE 0 END "
+            f"WHERE run = {ph} AND act = 0 AND owner = {ph} AND COALESCE(generation, '') = {ph}",
+            (now - 1, lease.attempt, lease.run, lease.owner, lease.generation))
+
+
+def _above(p: str, ph: str) -> str:
+    """The CTE of a workflow, its parameter, and those above it."""
+    return (f"above(id, depth) AS (SELECT CAST({ph} AS TEXT), 0 "
+            f"UNION ALL SELECT r.parent, a.depth + 1 FROM {p}run r JOIN above a ON r.id = a.id WHERE r.parent IS NOT NULL)")
+
+
+def _held(p: str, ph: str, c: Changes[Any], ended: tuple[str, tuple[Any, ...]] | None = None) -> tuple[str, tuple[Any, ...]]:
+    """Whether c.read_by is held, and (c.read_nested) whether another drive
+    lease is, on the run's parent or above it. ended: a statement to run with
+    it. The transaction holds the lock of the run's row by then, and the
+    statement sees what was committed before it began (PostgreSQL: READ
+    COMMITTED). So if another process took the lease over, or has one of the
+    others, and its replay found the run before that lock, it sees so; a
+    replay that finds the run after waits for the lock, and reads how the run
+    settled (ADR 0107)."""
+    lease, ctes, args, others = c.read_by, [], (), "FALSE"
+    assert lease is not None and c.row is not None
+    if ended is not None:
+        ctes, args = [f"ended AS ({ended[0]})"], ended[1]
+    args2 = (lease.run, lease.owner, lease.generation)
+    if c.read_nested:
+        ctes, args, args2 = [*ctes, _above(p, ph)], (*args, c.row.parent), (*args2, lease.run)
+        others = f"EXISTS (SELECT 1 FROM {p}lease WHERE act = 0 AND owner <> '' AND run <> {ph} AND run IN (SELECT id FROM above))"
+    return (f"{'WITH RECURSIVE ' if ctes else ''}{', '.join(ctes)} "
+            f"SELECT EXISTS (SELECT 1 FROM {p}lease WHERE run = {ph} AND act = 0 AND owner = {ph} AND COALESCE(generation, '') = {ph}), {others}",
+            (*args, *args2))
+
+
+def _note_held(p: str, ph: str, lease: LeaseRow, but: str, locked: bool, after: str = "") -> tuple[str, tuple[Any, ...]]:
+    """Notes in the drive leases held on workflow lease.run and above it, but
+    but's, that a run settled. locked: locks them first, from lease.run up, as
+    each settlement in the tree does: none waits for another in a circle.
+    after: the CTE put before that."""
+    noted = f"UPDATE {p}lease SET attempt = {ph} WHERE act = 0 AND owner <> '' AND run IN"
+    if not locked:
+        return f"WITH RECURSIVE {_above(p, ph)} {noted} (SELECT id FROM above WHERE id <> {ph})", (lease.run, lease.attempt, but)
+    held = (f"SELECT l.run FROM {'(SELECT COUNT(*) FROM put) first, ' if after else ''}{p}lease l JOIN above a ON l.run = a.id "
+            f"WHERE l.act = 0 AND l.run <> {ph} AND l.owner <> '' ORDER BY a.depth FOR UPDATE OF l")
+    return f"WITH RECURSIVE {after}{_above(p, ph)}, held AS MATERIALIZED ({held}) {noted} (SELECT run FROM held)", (lease.run, but, lease.attempt)
+
+
+def _drive_on(p: str, ph: str, lease: LeaseRow, locked: bool) -> list[tuple[str, tuple[Any, ...]]]:
+    """Leaves that workflow lease.run is to be driven on, in its drive lease
+    and in those held above it (Changes.set_leases). locked: in one statement,
+    lease.run's first, though there be none yet (_note_held)."""
+    put = (f"INSERT INTO {p}lease (run, act, attempt, owner, until, generation) "
+           f"SELECT CAST({ph} AS TEXT), 0, 0, '', CAST({ph} AS BIGINT), CAST({ph} AS TEXT) WHERE true "
+           f"ON CONFLICT (run, act) DO UPDATE SET attempt = CASE WHEN {p}lease.owner = '' THEN 0 ELSE {ph} END, "
+           f"until = CASE WHEN {p}lease.owner = '' AND {p}lease.until > excluded.until THEN excluded.until ELSE {p}lease.until END "
+           f"WHERE COALESCE({p}lease.generation, '') = COALESCE(excluded.generation, '')")
+    args = (lease.run, lease.until, lease.generation or None, lease.attempt)
+    if not locked:
+        return [_note_held(p, ph, lease, lease.run, False), (put, args)]
+    q, noted_args = _note_held(p, ph, lease, lease.run, True, f"put AS ({put} RETURNING run), ")
+    return [(q, args + noted_args)]
 
 
 _TIMER_COLS = "run, timer, act, at, COALESCE(generation, '')"
@@ -677,6 +768,9 @@ class SQLiteStore:
             if c.clear:
                 db.execute(f"DELETE FROM {p}timer WHERE run = ?", (id,))
                 db.execute(f"DELETE FROM {p}lease WHERE run = ?", (id,))
+            others = False
+            if c.read_by is not None:
+                c.read, others = map(bool, db.execute(*_held(p, "?", c)).fetchone())
             for t in c.delete_timers:
                 db.execute(f"DELETE FROM {p}timer WHERE run = ? AND timer = ? AND COALESCE(generation, '') = ?", (id, t, c.generation))
             for t in c.set_timers:
@@ -684,6 +778,13 @@ class SQLiteStore:
             for a in c.end_leases:
                 db.execute(f"DELETE FROM {p}lease WHERE run = ? AND act = ? AND COALESCE(generation, '') = ?", (id, a, c.generation))
             for lease in c.set_leases:
+                if lease.act == 0 and lease.run != id:
+                    if not c.read:
+                        for q, args in _drive_on(p, "?", lease, False):
+                            db.execute(q, args)
+                    elif others and c.read_by is not None:
+                        db.execute(*_note_held(p, "?", lease, c.read_by.run, False))
+                    continue
                 db.execute(_set_lease(p, "?"), (lease.run, lease.act, lease.attempt, lease.owner, lease.until, lease.generation or None))
             if c.shared_rates:
                 now = self._store_now()
@@ -809,9 +910,10 @@ class SQLiteStore:
         ).fetchall()
         return [_lease(r) for r in leases], [_timer(r) for r in timers]
 
-    async def renew_leases(self, owner: str, until: int) -> None:
+    async def renew_leases(self, owner: str, until: int, drives: list[str]) -> None:
         assert self.db is not None
-        self.db.execute(f"UPDATE {self.p}lease SET until = ? WHERE owner = ?", (until, owner))
+        self.db.execute(f"UPDATE {self.p}lease SET until = ? WHERE owner = ? AND (act <> 0 OR run IN (SELECT value FROM json_each(?)))",
+                        (until, owner, json.dumps(drives)))
 
     async def expire_leases(self, owner: str, now: int) -> None:
         assert self.db is not None
@@ -846,7 +948,8 @@ class SQLiteStore:
 
     async def end_drive(self, lease: LeaseRow, now: int, resume: bool) -> None:
         assert self.db is not None
-        self.db.execute(_end_drive(self.p, "?", resume), _end_drive_args(lease, now, resume))
+        if resume or self.db.execute(*_remove_drive(self.p, "?", lease)).rowcount == 0:
+            self.db.execute(*_leave_drive(self.p, "?", lease, now))
 
     async def list(self, *, workflow: str | None = None, status: str | None = None, since: int | None = None,
                    until: int | None = None, after: str | None = None, limit: int | None = None) -> list[RunRow]:
@@ -1096,7 +1199,13 @@ class PostgresStore:
                             await conn.execute(q, (r.generation, id))
                 if c.clear:
                     await conn.execute(f"DELETE FROM {p}timer WHERE run = %s", (id,))
-                    await conn.execute(f"DELETE FROM {p}lease WHERE run = %s", (id,))
+                ended = (f"DELETE FROM {p}lease WHERE run = %s", (id,))
+                others = False
+                if c.read_by is not None:  # with the same statement: no round trip of its own
+                    cur = await conn.execute(*_held(p, "%s", c, ended if c.clear else None))
+                    c.read, others = await cur.fetchone()
+                elif c.clear:
+                    await conn.execute(*ended)
                 for t in c.delete_timers:
                     await conn.execute(f"DELETE FROM {p}timer WHERE run = %s AND timer = %s AND COALESCE(generation, '') = %s", (id, t, c.generation))
                 for t in c.set_timers:
@@ -1104,6 +1213,13 @@ class PostgresStore:
                 for a in c.end_leases:
                     await conn.execute(f"DELETE FROM {p}lease WHERE run = %s AND act = %s AND COALESCE(generation, '') = %s", (id, a, c.generation))
                 for lease in c.set_leases:
+                    if lease.act == 0 and lease.run != id:
+                        if not c.read:
+                            for q, args in _drive_on(p, "%s", lease, True):
+                                await conn.execute(q, args)
+                        elif others and c.read_by is not None:
+                            await conn.execute(*_note_held(p, "%s", lease, c.read_by.run, True))
+                        continue
                     await conn.execute(_set_lease(p, "%s"), (lease.run, lease.act, lease.attempt, lease.owner, lease.until, lease.generation or None))
                 if c.shared_rates:
                     now = await self._store_now(conn)
@@ -1214,8 +1330,17 @@ class PostgresStore:
         )
         return [_lease(r) for r in leases], [_timer(r) for r in timers]
 
-    async def renew_leases(self, owner: str, until: int) -> None:
-        await self._exec(f"UPDATE {self.p}lease SET until = %s WHERE owner = %s", (until, owner))
+    async def renew_leases(self, owner: str, until: int, drives: list[str]) -> None:
+        # It waits for no lease while it holds others (_drive_on): those
+        # locked now are left out, and renewed after, each by itself.
+        lease, ids = f"{self.p}lease", json.dumps(drives)
+        held = "owner = %s AND (act <> 0 OR run IN (SELECT jsonb_array_elements_text(CAST(%s AS jsonb))))"
+        locked = await self._exec(
+            f"WITH free AS MATERIALIZED (SELECT run, act FROM {lease} WHERE {held} FOR UPDATE SKIP LOCKED), "
+            f"renewed AS (UPDATE {lease} l SET until = %s FROM free WHERE l.run = free.run AND l.act = free.act) "
+            f"SELECT run, act FROM {lease} WHERE {held} EXCEPT SELECT run, act FROM free", (owner, ids, until, owner, ids))
+        for run, act in locked:
+            await self._exec(f"UPDATE {lease} SET until = %s WHERE run = %s AND act = %s AND owner = %s", (until, run, act, owner))
 
     async def expire_leases(self, owner: str, now: int) -> None:
         await self._exec(f"UPDATE {self.p}lease SET until = %s WHERE owner = %s", (now - 1, owner))
@@ -1244,7 +1369,11 @@ class PostgresStore:
         return len(rows) > 0
 
     async def end_drive(self, lease: LeaseRow, now: int, resume: bool) -> None:
-        await self._exec(_end_drive(self.p, "%s", resume), _end_drive_args(lease, now, resume))
+        if not resume:
+            q, args = _remove_drive(self.p, "%s", lease)
+            if await self._exec(q + " RETURNING run", args):
+                return
+        await self._exec(*_leave_drive(self.p, "%s", lease, now))
 
     async def list(self, *, workflow: str | None = None, status: str | None = None, since: int | None = None,
                    until: int | None = None, after: str | None = None, limit: int | None = None) -> list[RunRow]:
