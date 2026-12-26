@@ -165,9 +165,9 @@ class EmbeddedTest(unittest.TestCase):
                 if attr != "renew_leases":
                     return v
 
-                async def renew(owner: str, until: int) -> None:
+                async def renew(owner: str, until: int, drives: list[str]) -> None:
                     seen["renewed"] = max(seen["renewed"], until)
-                    await v(owner, until)
+                    await v(owner, until, drives)
 
                 return renew
 

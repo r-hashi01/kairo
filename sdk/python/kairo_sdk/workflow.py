@@ -43,11 +43,12 @@ from typing import Any
 from .backend import Backend, HttpBackend
 from .callrule import CALL_ID_RULE, CALL_ID_RULE_KEY, CallIdRuleError, check_call_id_rule
 from .client import KairoError, finished
-from .divergence import DivergedError, Divergence
-from .embedded import DONE, EffectWeakenedError, Embedded, ParentGenerationNeeded, info as run_info, new_token
+from .divergence import QUIET_TURNS, DivergedError, Divergence
+from .embedded import DONE, EffectWeakenedError, Embedded, ParentGenerationNeeded, externally_attached, info as run_info, new_token
 from .http import SignatureError, check_url, normalize_max_body, post, sign, verify
 from .identity import (
     REQUEST_WORKFLOW,
+    Drive,
     ReachMark,
     Request,
     RequestMismatchError,
@@ -485,10 +486,6 @@ def _workflow_input(name: str, version: str, input: Any, external_parent: bool =
 _CALL_ID = re.compile(r"[0-9a-f]{24}\.")
 
 
-def _externally_attached(input: Any) -> bool:
-    return isinstance(input, dict) and input.get("external_parent") is True
-
-
 def _workflow_of(input: Any) -> tuple[str, str, Any] | None:
     """Reads a workflow run's input, its start record: its workflow, version
     and input. Every start record holds its input, None when there is none:
@@ -883,8 +880,9 @@ class Kairo:
         self.suspend = mode == "suspend"
         if self.suspend and not (hasattr(self.backend, "idle") or isinstance(self.backend, HttpBackend)):
             raise ValueError("suspend mode needs the embedded backend or kairod")
+        # The drives here of each run (_drive_key).
+        self._driving_ids: collections.Counter[str] = collections.Counter()
         # Suspend mode: workflows being driven on here, and those to drive again after.
-        self._driving_ids: set[str] = set()
         self._redriving: set[str] = set()
         self._again: set[str] = set()
         self._redrives: set[asyncio.Future[Any]] = set()
@@ -910,6 +908,7 @@ class Kairo:
             # A process that lost its liveness mark may have had its work taken
             # up already: it stops, as a process that stops (ADR 0086).
             self._rt.on_lost = self._lost_mark
+            self._rt.lease_parents = self.suspend  # not of start: a workflow may run before it
         self._logger = logger or (self._rt.logger if self._rt is not None else LOGGER)
         # The clock (unix ms): the embedded runtime's (its now), or the system's.
         self._now: Callable[[], int] = self._rt.now if self._rt is not None else _now_ms
@@ -1083,14 +1082,13 @@ class Kairo:
             # its own.
             rt.wake_tree = lambda parent, root: self._redrive(parent if self.suspend else root)
             rt.plan_for = _wait_plan
-            rt.lease_parents = self.suspend
         if self.suspend and rt is not None:
             # A call that settles drives its workflow on (its id is the
             # workflow's id, "/", the call's key).
             def settled(r: dict[str, Any]) -> None:
                 rid = r["run_id"]
                 i = rid.rfind("/")
-                if i > 0:
+                if i > 0 and not r["_read"]:
                     self._redrive(rid[:i])
 
             self._stop_hook = self.backend.on_settled(settled)
@@ -1327,28 +1325,13 @@ class Kairo:
             try:
                 while True:
                     self._again.discard(id)
-                    try:
-                        info, gen, _ = await self._read(id)
-                    except KairoError:
-                        return
-                    w = _workflow_of(info.get("input"))
-                    # Closed while it read: close stops what it drives, not
-                    # what starts after (issue #193 review).
-                    if self._closing or info.get("plan") != PLAN_WORKFLOW or finished(info) or w is None:
-                        return
-                    if self._rt is not None and not gen:
-                        gen = await self._rt.ensure_generation(id)
-                    # Driven here already: by this run's drive, not an earlier
-                    # run's of the id (ADR 0097).
-                    if _drive_key(id, gen) in self._driving_ids:
-                        return
-                    try:
-                        await self._drive(id, w[0], w[2], info.get("parent"), 0, gen)
-                    except Exception:
-                        # Suspended again, failed (recorded), cancelled, driven
-                        # elsewhere, or of a version not here.
-                        pass
-                    if id not in self._again or self._closing:
+                    here = await self._drive_on(id)
+                    # Ended, or asked again meanwhile, with no await between:
+                    # no request is lost (issue #286). Driven here already, it
+                    # goes on as that drive ends (_let_drive_go).
+                    if here:
+                        self._again.add(id)
+                    if here or id not in self._again or self._closing:
                         return
             finally:
                 self._redriving.discard(id)
@@ -1356,6 +1339,49 @@ class Kairo:
         fut = asyncio.ensure_future(drive())
         self._redrives.add(fut)
         fut.add_done_callback(self._redrives.discard)
+
+    def _redrive_later(self, id: str) -> None:
+        """Drives on workflow id, a child started from outside, once the lease
+        a transient error left has expired: a tick would leave it to who
+        started it (ADR 0065)."""
+        assert self._rt is not None
+        self._rt.later(self._rt.lease + 50, lambda: self._redrive(id))
+
+    async def _drive_on(self, id: str) -> bool:
+        """Drives workflow id on, for _redrive; not if a drive of its run is
+        here already: whether one is."""
+        rt = self._rt
+        try:
+            info, gen, _ = await self._read(id)
+            w = _workflow_of(info.get("input"))
+            # Closed while it read: close stops what it drives, not what
+            # starts after (issue #193 review).
+            if self._closing or info.get("plan") != PLAN_WORKFLOW or finished(info) or w is None:
+                return False
+            if rt is not None and not gen:
+                gen = await rt.ensure_generation(id)
+            # Driven here already: by this run's drive, not an earlier run's
+            # of the id (ADR 0097).
+            if self._driving_ids[_drive_key(id, gen)]:
+                return True
+            await self._drive(id, w[0], w[2], info.get("parent"), 0, gen)
+        except Exception:
+            # Suspended again, failed (recorded), cancelled, of a version not
+            # here, or driven elsewhere (that process sees that a run
+            # settled). What settled is in the store: a tick takes it up
+            # (ADR 0107).
+            pass
+        return False
+
+    def _let_drive_go(self, id: str, gen: str) -> None:
+        """A drive here of the run of id of generation gen ended. Asked
+        meanwhile, the workflow is driven on."""
+        key = _drive_key(id, gen)
+        self._driving_ids[key] -= 1
+        if self._driving_ids[key] == 0:
+            del self._driving_ids[key]
+            if id in self._again and id not in self._redriving:
+                self._redrive(id)
 
     async def _plan(self, name: str, root: dict[str, Any], vars: dict[str, Any] | None = None) -> None:
         if name in self._planned:
@@ -2146,6 +2172,21 @@ class Kairo:
         the result nor the drive of a later run of the id is this one's (ADR
         0103)."""
         rt = self._rt
+        if rt is None:
+            return await self._drive_held(id, name, input, parent, token, gen)
+        if not gen:
+            gen = await self._current_gen(id)
+        # A request to drive it on meanwhile is kept for its end.
+        self._driving_ids[_drive_key(id, gen)] += 1
+        rt.driving(id, True)
+        try:
+            return await self._drive_held(id, name, input, parent, token, gen)
+        finally:
+            rt.driving(id, False)
+            self._let_drive_go(id, gen)
+
+    async def _drive_held(self, id: str, name: str, input: Any, parent: str | None, token: int, gen: str) -> Any:
+        rt = self._rt
         remote = self.backend if isinstance(self.backend, HttpBackend) else None
         claim: dict[str, Any] | None = None
         if remote is not None:
@@ -2171,8 +2212,7 @@ class Kairo:
                 await remote.release(claim, True)
                 _of_kairod_gen(id, await self.backend.get(id), gen)
                 raise StaleRunError(f"workflow {id}: the work is for an earlier run of the same id")
-        if rt is not None and not gen:
-            gen = await self._current_gen(id)
+        external = self.suspend and parent is not None  # unless its row tells otherwise
         if rt is not None and token == 0:
             info = await rt.get_gen(id, gen)  # the run driven, not one of the id after it
             if finished(info):
@@ -2180,20 +2220,31 @@ class Kairo:
             w = _workflow_of(info.get("input"))
             if w is not None and self._fn_for(w[0], w[1]) is None:
                 raise _NotHere(w[0], w[1])  # not claimed: another process's
+            external = external and externally_attached(info.get("input"))
             token = new_token()
-            if not await rt.claim_drive(id, token, gen):
+            try:
+                claimed = await rt.claim_drive(id, token, gen)
+            except BaseException:
+                # Claimed all the same, maybe: that lease expires, not renewed.
+                if external:
+                    self._redrive_later(id)
+                raise
+            if not claimed:
                 raise _DrivenElsewhere(f"workflow {id} is driven by another process")
+        drive: Drive | None = None
         if rt is not None:
-            rt.driving(True)
+            drive = Drive(id, gen, child=parent is not None)
         try:
             # The embedded generation of the run driven; on kairod, the run
             # claimed (driven) is checked with what it reads.
-            return await self._run_as(name, input, id, parent, gen=gen if rt is not None else "", driven=(claim["run"].get("generation") or "") if claim is not None else "")
+            return await self._run_as(name, input, id, parent, gen=gen if rt is not None else "", driven=(claim["run"].get("generation") or "") if claim is not None else "", drive=drive)
         except BaseException as e:
             if (self._draining or self._closing) and remote is not None and claim is not None:
                 await remote.release(claim, True)
                 claim = None
                 raise StoppedError(f"workflow {id}: not driven here any more") from e
+            if drive is not None and drive.failed is not None and isinstance(e, Suspended):
+                e = drive.failed  # the function gave the end of another branch
             if is_workflow_retry(e):
                 if remote is not None:
                     # Ready again at once after a transient error; after a
@@ -2221,6 +2272,8 @@ class Kairo:
                 if not _stops_drive(e):
                     self._logger.warning("kairo: workflow %s: retrying after a transient error at %s: %s", id, retry_at, e)
                 if self.suspend:
+                    if external and not _stops_drive(e):
+                        self._redrive_later(id)
                     stopped = _drive_stop_of(e)
                     if stopped is not None:
                         # Stopped at a call or child made for another request
@@ -2230,18 +2283,19 @@ class Kairo:
                         raise _suspended_for(stopped) from e
                     raise Suspended(f"workflow {id}: suspended after a transient error") from e
                 raise
-            if rt is not None:
-                try:
-                    await rt.end_drive(id, token, not isinstance(e, Suspended), generation=gen)
-                except Exception as ee:
-                    self._logger.warning("kairo: workflow %s: ending its drive lease: %s", id, ee)
+            if drive is not None:
+                # Another drive of it here has the lease from now on, or had
+                # it: the token tells what settled during the later one only.
+                beside = self._driving_ids[_drive_key(id, gen)] > 1
+                resume = not isinstance(e, Suspended) or drive.unread or drive.cut or beside
+                await rt.leave_drive(id, token, resume, gen)
+                if drive.unread:
+                    self._redrive(id)
             if remote is not None and claim is not None:
                 await remote.release(claim, isinstance(e, StoppedError))
                 claim = None
             raise
         finally:
-            if rt is not None:
-                rt.driving(False)
             if remote is not None and claim is not None:
                 await remote.release(claim)
 
@@ -2284,8 +2338,10 @@ class Kairo:
         w = _workflow_of(info.get("input"))
         if w is None:
             return
-        if _externally_attached(info.get("input")):
-            # An external re-submission is this workflow's replay reach.
+        if externally_attached(info.get("input")) and (lease.owner or lease.attempt):
+            # An external re-submission is this workflow's replay reach. A
+            # lease left for a run that settled is not that: the process it
+            # settled in would have driven the workflow on (ADR 0107).
             await rt.end_drive(lease.run, lease.attempt, False, lease.owner, lease.generation)
             return
         if self._fn_for(w[0], w[1]) is None:
@@ -2467,7 +2523,7 @@ class Kairo:
                 await self._wake_up()
 
     async def _run_as(self, name: str, input: Any, id: str, parent: str | None = None, up: Context | None = None,
-                      gen: str = "", parent_gen: str = "", text: str | None = None, driven: str = "") -> Any:
+                      gen: str = "", parent_gen: str = "", text: str | None = None, driven: str = "", drive: Drive | None = None) -> Any:
         """Drives workflow id here. parent: the workflow that made it, if any;
         up, its context when it runs inside it (a child workflow). Embedded,
         gen is the generation of the run of id to drive ("": the run of id
@@ -2478,18 +2534,22 @@ class Kairo:
         to drive (its claim). That run is found as it is, not submitted
         again: a submission naming the parent without its generation would
         reach it by the parent's id, were it unreached again by a restart
-        (ADR 0103)."""
+        (ADR 0103).
+
+        drive, embedded: the drive lease it is driven under, unless up's is
+        (ADR 0107)."""
         # What _run_as_reached marked reached: (id, the parent run's
         # generation); and the reach its start publishes, once committed.
         reached: list[tuple[str, str]] = []
         marks: list[ReachMark] = []
         try:
-            return await self._run_as_reached(name, input, id, parent, up, gen, parent_gen, reached, marks, text, driven)
+            return await self._run_as_reached(name, input, id, parent, up, gen, parent_gen, reached, marks, text, driven, up._drive if up is not None else drive)
         finally:
             if self._rt is not None:
                 for run_id, made_under in reached:
                     self._rt.reach(run_id, made_under, False)
                 for m in marks:
+                    self._rt.reads_now(m)
                     if m.on:
                         self._rt.reach(m.run_id, m.gen, False)
 
@@ -2508,7 +2568,7 @@ class Kairo:
             return False
         plan = r.get("plan") or ""
         if plan == PLAN_WORKFLOW:
-            return not _externally_attached(r.get("input"))
+            return not externally_attached(r.get("input"))
         if not plan.startswith(PLAN_CALL):
             return False
         return self._action_has_effect(plan[len(PLAN_CALL) :])
@@ -2553,7 +2613,8 @@ class Kairo:
 
     async def _run_as_reached(self, name: str, input: Any, id: str, parent: str | None = None, up: Context | None = None,
                               gen: str = "", parent_gen: str = "", reached: list[tuple[str, str]] | None = None,
-                              marks: list[ReachMark] | None = None, text: str | None = None, driven: str = "") -> Any:
+                              marks: list[ReachMark] | None = None, text: str | None = None, driven: str = "",
+                              drive: Drive | None = None) -> Any:
         current = self._current_version(name)
         if current is None:
             raise KeyError(f"no workflow {name}")
@@ -2571,7 +2632,7 @@ class Kairo:
                 text, input = json_once(input)
             identity = {"request": new_request(REQUEST_WORKFLOW, name, None, text), "check": True}
             if parent is not None:
-                mark = ReachMark(id, parent_gen)
+                mark = up._mark(id, parent_gen) if up is not None else ReachMark(id, parent_gen)
                 identity["reach"] = mark
                 if marks is not None:
                     marks.append(mark)
@@ -2633,6 +2694,12 @@ class Kairo:
             # given up, as one that left its record (ADR 0063, 0084).
             self._report_stuck(id, e)
             raise WorkflowRetryError(str(e)) from e
+        if rt is not None and mark is not None and self.suspend:
+            # A drive lease of its own, expired, asked for a replay to reach
+            # it: this one, which has read nothing yet (ADR 0107).
+            lease = rt.take_unreached(id)
+            if lease is not None:
+                await rt.end_drive(lease.run, lease.attempt, False, lease.owner, lease.generation)
         # (Whether its calls' records may be gone is kairod's to judge, by its
         # own retention and clock, as it gives the drive and makes each call:
         # ADR 0105. The embedded runtime keeps them while it runs, ADR 0054.)
@@ -2683,11 +2750,12 @@ class Kairo:
                     _set(stop)
 
             watcher = asyncio.ensure_future(watch())
-        self._driving_ids.add(_drive_key(id, gen))
+        self._driving_ids[_drive_key(id, gen)] += 1
         div = Divergence(id, lambda: self.backend.children(id), lambda r: self._has_effect(id, r))
         # On kairod, the generation of the run driven: its calls and children
         # are made and reached under it (ADR 0103).
-        ctx = Context(self, id, stop, cancelled, div=div, gen=gen, kairod_gen=(info.get("generation") or "") if rt is None else "")
+        ctx = Context(self, id, stop, cancelled, div=div, gen=gen, kairod_gen=(info.get("generation") or "") if rt is None else "",
+                      drive=drive)
         # A function that raises, at once or later, fails the workflow
         # (unless what it raises comes from a cancellation, ADR 0089); one
         # that does not stop when the workflow is cancelled or the process
@@ -2774,18 +2842,19 @@ class Kairo:
                     await self._cancel_tree(id, gen)
                     return await self._workflow_outcome(id, gen, cause)
                 error = str(cause) or type(cause).__name__
-                await self._finish_workflow(id, gen, {"ok": False, "error": error})
-                return await self._workflow_outcome(id, gen, cause)
+                await self._finish_workflow(id, gen, {"ok": False, "error": error}, mark)
+                return await self._workflow_outcome(id, gen, cause, mark)
             _set(stop)
-            await self._finish_workflow(id, gen, {"ok": True, "value": value})
-            return await self._workflow_outcome(id, gen)
+            await self._finish_workflow(id, gen, {"ok": True, "value": value}, mark)
+            return await self._workflow_outcome(id, gen, mark=mark)
         finally:
             self._stops.discard(stop)
             if not self._stops:
                 self._drives_idle.set()
             if self._stops_by_id.get(id) is stop:
                 del self._stops_by_id[id]
-            self._driving_ids.discard(_drive_key(id, gen))
+            ctx._end()
+            self._let_drive_go(id, gen)
             if unlink is not None:
                 unlink()
             if watcher is not None:
@@ -2806,9 +2875,13 @@ class Kairo:
                 pass
         await self._settle_descendants(id, gen)
 
-    async def _finish_workflow(self, id: str, gen: str, payload: Any) -> None:
+    async def _finish_workflow(self, id: str, gen: str, payload: Any, mark: ReachMark | None = None) -> None:
         """Atomically finishes after the last descendant scan (ADR 0065). gen:
-        the generation of the run of id driven (ADR 0097)."""
+        the generation of the run of id driven (ADR 0097). mark: of the
+        replay of its parent that drives it, and reads how it finished (None:
+        driven on its own)."""
+        if mark is not None and self._rt is not None:
+            self._rt.reads(mark, settles=True)
         while True:
             await self._settle_descendants(id, gen)
             try:
@@ -2822,6 +2895,7 @@ class Kairo:
         id: str,
         gen: str = "",
         cause: BaseException | None = None,
+        mark: ReachMark | None = None,
     ) -> Any:
         """Returns the durable outcome, even when cancellation beat the local
         workflow function (ADR 0061). Embedded, gen is the generation of the
@@ -2831,6 +2905,8 @@ class Kairo:
             info = await (self._rt.wait(id, gen=gen) if self._rt is not None and gen else self.backend.wait(id))
         except asyncio.CancelledError:
             raise StoppedError(f"workflow {id}: not driven here any more") from None
+        if mark is not None:
+            mark.unread = False
         return _done(id, info, cause)
 
     async def _children(self, parent: str) -> list[tuple[dict[str, Any], str, str]]:
@@ -2885,9 +2961,10 @@ class Kairo:
                 return
 
     async def _call_run(self, plan: str, root: dict[str, Any] | None, input: Any, run_id: str,
-                        parent: str | None = None, destination: str = "", parent_gen: str = "", text: str = "null") -> Any:
-        """Runs call run_id of workflow parent. parent_gen: the generation of
-        the parent run driven (embedded, ADR 0097; on kairod, kairod's, ADR
+                        parent: str | None = None, destination: str = "", parent_gen: str = "", text: str = "null",
+                        up: Context | None = None) -> Any:
+        """Runs call run_id of workflow parent (up: its context). parent_gen:
+        the generation of the parent run driven (embedded, ADR 0097; on kairod, kairod's, ADR
         0103): the call is made, or resumed, under that run only. input is the value of JSON text text,
         the call's input made once (ADR 0099): its id, its digest, its row
         and its handler all have that text.
@@ -2898,12 +2975,14 @@ class Kairo:
         goes on nor its result is used. Reached by this replay once it is
         checked, or made, as its transaction committed: not before, so that
         a call made for another request is not recovered (ADR 0062, 0099)."""
-        mark = ReachMark(run_id, parent_gen) if self._rt is not None else None
+        mark = None if self._rt is None else up._mark(run_id, parent_gen) if up is not None else ReachMark(run_id, parent_gen)
         try:
             return await self._call_run_reached(plan, root, input, run_id, parent, destination, parent_gen, text, mark)
         finally:
-            if self._rt is not None and mark is not None and mark.on:
-                self._rt.reach(run_id, parent_gen, False)
+            if self._rt is not None and mark is not None:
+                self._rt.reads_now(mark)
+                if mark.on:
+                    self._rt.reach(run_id, parent_gen, False)
 
     async def _call_run_reached(self, plan: str, root: dict[str, Any] | None, input: Any, run_id: str,
                                 parent: str | None, destination: str, parent_gen: str, text: str,
@@ -2936,14 +3015,22 @@ class Kairo:
             # what is of the run checked (ADR 0097).
             await rt.resume_reached(run_id, parent_gen if started.get("existing") else "", made)
         if self.suspend:
-            # Whatever this process can do for the call is done once it is
-            # idle; a call still going then waits for a timer or a signal.
+            # Whatever this process can do for the call is done once it does
+            # nothing for its run; a call still going then waits for a timer
+            # or a signal. Not once it does nothing at all: the drive would
+            # hold its lease as long as the process is busy (ADR 0107).
             if isinstance(self.backend, HttpBackend):
                 r = await self.backend.wait_quiescent(run_id)
                 await self._of_kairod_call(plan, run_id, parent, parent_gen, r, made)
             else:
-                await self.backend.idle()
+                await self.backend.idle(run_id)
+                # Nothing is under way, with no await since: the replay reads
+                # next (ADR 0107).
+                if rt is not None and mark is not None:
+                    rt.reads_now(mark)
                 r = await (rt.get_gen(run_id, made) if rt is not None and made else self.backend.get(run_id))
+                if mark is not None:
+                    mark.unread = False
             # Waiting, or stopped for review until it is resolved (ADR 0058).
             if not finished(r):
                 raise Suspended(f"call {run_id} waits")
@@ -3059,10 +3146,13 @@ def _done(id: str, info: dict[str, Any], cause: BaseException | None = None) -> 
 
 async def _call(fn: Callable[..., Any], ctx: Context, input: Any) -> Any:
     """Runs a workflow function: a raise at once fails it as a raise later does."""
-    out = fn(ctx, input)
-    if inspect.isawaitable(out):
-        out = await out
-    return out
+    try:
+        out = fn(ctx, input)
+        if inspect.isawaitable(out):
+            out = await out
+        return out
+    finally:
+        ctx._end()
 
 
 def _quiet(f: asyncio.Future[Any]) -> None:
@@ -3277,6 +3367,7 @@ class Context:
         div: Divergence | None = None,
         gen: str = "",
         kairod_gen: str = "",
+        drive: Drive | None = None,
     ) -> None:
         self.id = id
         # The generation of the run of id driven (embedded, ADR 0097).
@@ -3293,6 +3384,87 @@ class Context:
         # Whether the workflow (or one above it) was cancelled in kairo: only then are its calls cancelled.
         self.cancelled: Callable[[], bool] = cancelled or (lambda: False)
         self._replay = replay
+        # Embedded, the drive lease the replay runs under, what it reached,
+        # and whether it is over (ADR 0107).
+        self._drive = drive
+        self._marks: list[ReachMark] = []
+        self._over = False
+        # Its calls under way that may go on, and what tells the ones that are
+        # to suspend that one is not any more (_suspend_last).
+        self._going_on = 0
+        self._stopped_one: asyncio.Future[None] | None = None
+
+    def _mark(self, run_id: str, gen: str) -> ReachMark:
+        """The mark of a call or child workflow this replay reaches."""
+        mark = ReachMark(run_id, gen, drive=self._drive, over=self._over)
+        self._marks.append(mark)
+        return mark
+
+    def _end(self) -> None:
+        """The function ended, or is not driven here any more: its replay
+        reads nothing from now on, and what settled for it to read is still to
+        be read. A branch the function did not wait for makes no more calls."""
+        self._over = True
+        for m in self._marks:
+            if self._k._rt is not None:
+                self._k._rt.reads_now(m)
+            if m.unread and self._drive is not None:
+                self._drive.unread = True
+        self._one_stopped()
+
+    def _one_stopped(self) -> None:
+        if self._stopped_one is not None:
+            _set(self._stopped_one)
+            self._stopped_one = None
+
+    async def _suspend_last(self, call: Awaitable[Any]) -> Any:
+        """Awaits call, one of the workflow's. One that suspends (embedded)
+        raises only once none of the workflow's other calls goes on. A
+        function need not wait for all its branches: asyncio.gather raises as
+        its first one does, which would end the drive while another could go
+        on, with nothing to drive it on (issue #286). Any other end of the
+        call comes at once."""
+        self._going_on += 1
+        try:
+            return await call
+        except Suspended:
+            if self._k._rt is not None:
+                self._going_on -= 1
+                self._one_stopped()
+                try:
+                    await self._none_goes_on()
+                finally:
+                    self._going_on += 1
+            raise
+        except BaseException as e:
+            if self._drive is not None:
+                if is_workflow_retry(e):
+                    self._drive.failed = self._drive.failed or e
+                elif isinstance(e, (StoppedError, StaleRunError, _NotHere, EffectWeakenedError)):
+                    self._drive.cut = True
+            raise
+        finally:
+            self._going_on -= 1
+            self._one_stopped()
+
+    async def _none_goes_on(self) -> None:
+        """Returns once no call goes on, nor is made by a branch whose last
+        one returned (as far as turns of the event loop tell: not a branch
+        that awaits something of its own between two calls); or the function
+        ended, or left its record."""
+        ready = getattr(asyncio.get_running_loop(), "_ready", None)
+        turns = 0
+        while not (self._over or (self._div is not None and self._div.err is not None)):
+            if self._going_on:
+                turns = 0
+                if self._stopped_one is None:
+                    self._stopped_one = asyncio.get_running_loop().create_future()
+                await asyncio.wait({self._stopped_one})
+            elif turns == QUIET_TURNS or (ready is not None and not ready):
+                return
+            else:
+                turns += 1
+                await asyncio.sleep(0)
 
     def _parent_gen(self) -> str:
         """The generation of the run driven, as the runs it makes or reaches
@@ -3324,10 +3496,10 @@ class Context:
             if plan.startswith(PLAN_WAIT):
                 return await self._replay.read(run_id, "wait", plan[len(PLAN_WAIT) :].split("@", 1)[0], q, input)
             return await self._replay.read(run_id, "call", plan[len(PLAN_CALL) :], q, input)
-        if self._stop.done():
+        if self._stop.done() or self._over:
             raise StoppedError(f"call {run_id}: stopped before it started")
         with self._k._calling():
-            return await self._judged(plan, root, input, run_id, destination, text)
+            return await self._suspend_last(self._judged(plan, root, input, run_id, destination, text))
 
     async def _judged(self, plan: str, root: dict[str, Any] | None, input: Any, run_id: str, destination: str, text: str) -> Any:
         if self._div is None:
@@ -3346,7 +3518,7 @@ class Context:
 
     async def _call(self, plan: str, root: dict[str, Any] | None, input: Any, run_id: str, destination: str, text: str) -> Any:
         try:
-            return await self._k._call_run(plan, root, input, run_id, self.id, destination, self._parent_gen(), text)
+            return await self._k._call_run(plan, root, input, run_id, self.id, destination, self._parent_gen(), text, self)
         except RequestRefusedError as e:
             # A call this replay reached was made for another request:
             # neither it goes on nor its result is used, and the drive stops
@@ -3411,10 +3583,10 @@ class Context:
         run_id = self._next("kairo.workflow/" + name, value)
         if self._replay is not None:
             return await self._replay.read(run_id, "workflow", name, new_request(REQUEST_WORKFLOW, name, None, text), value)
-        if self._stop.done():
+        if self._stop.done() or self._over:
             raise StoppedError(f"workflow {run_id}: stopped before it started")
         with self._k._calling():
-            return await self._workflow(name, value, run_id, text)
+            return await self._suspend_last(self._workflow(name, value, run_id, text))
 
     async def _workflow(self, name: str, value: Any, run_id: str, text: str) -> Any:
         if self._div is None:
