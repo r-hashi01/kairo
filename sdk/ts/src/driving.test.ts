@@ -783,7 +783,7 @@ console.log(JSON.stringify(await k.run('w', null, { id: 'alive-1' })));
 					const v = (target as any)[prop];
 					if (typeof v !== 'function') return v;
 					if (name === 'k1' && prop === 'renewLeases')
-						return (owner: string, until: number) => ((renewed = Math.max(renewed, until)), v.call(target, owner, until));
+						return (owner: string, until: number, drives: string[]) => ((renewed = Math.max(renewed, until)), v.call(target, owner, until, drives));
 					if (name === 'k2' && prop === 'expiredLeases')
 						return (at: number, limit: number) => ((swept = Math.max(swept, at)), v.call(target, at, limit));
 					return v.bind(target);

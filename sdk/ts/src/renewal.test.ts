@@ -86,7 +86,7 @@ class Held {
 				const v = Reflect.get(target, prop, target) as unknown;
 				if (typeof v !== 'function') return v;
 				if (prop !== 'renewLeases') return v.bind(target);
-				return (owner: string, until: number) => {
+				return (owner: string, until: number, drives: string[]) => {
 					this.asked++;
 					if (this.broken) {
 						const e = this.broken;
@@ -101,7 +101,7 @@ class Held {
 						};
 						const a: Asked = {
 							until,
-							write: () => answer(() => target.renewLeases(owner, until).then(resolve, reject)),
+							write: () => answer(() => target.renewLeases(owner, until, drives).then(resolve, reject)),
 							fail: (e) => answer(() => reject(e)),
 						};
 						this.open.push(a);

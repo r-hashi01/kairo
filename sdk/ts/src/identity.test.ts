@@ -1389,6 +1389,7 @@ describe("#216's review (ADR 0099)", { skip: !hasGo }, () => {
 	test("a call's result is of the call checked", async () => {
 		let now = Date.now();
 		let armed = false;
+		let again = false;
 		let checkedBy = 0;
 		const pay = callId('w', 'kairo.call/pay', '1');
 		const gave = new Map<number, string>();
@@ -1418,6 +1419,15 @@ describe("#216's review (ADR 0099)", { skip: !hasGo }, () => {
 							db.close();
 							await rt(k).run('kairo.call/pay', { in: 1 }, { runId: pay, parent: 'w', parentGen: w.generation, request: newRequest('action', 'pay', null, '1') });
 							await rt(k).idle();
+							again = true;
+						} else if (found && id === pay && again && drive.getStore() !== checkedBy) {
+							// The drive that run's settling asked for (ADR 0107): the
+							// call is another run again, but nothing settles.
+							again = false;
+							const { DatabaseSync } = (await import('node:' + 'sqlite')) as any;
+							const db = new DatabaseSync(join(dir, 'call-checked.db'));
+							db.prepare("UPDATE kairo_run SET generation = 'another' WHERE id = ?").run(pay);
+							db.close();
 						}
 						return r;
 					};
@@ -1466,6 +1476,7 @@ describe("#216's review (ADR 0099)", { skip: !hasGo }, () => {
 			assert.ok(e.reason !== '' && e.message.includes(e.reason), e.message);
 			assert.ok(e.message.includes(pay) && e.message.includes('workflow w') && e.message.includes('not made again'), e.message);
 			// The workflow is not failed for it, and the call is not made again.
+			await waitUntil(() => stuck.filter((o) => o.runId === 'w').length === 2, 'the drive the other run asked for stopped too');
 			await rt(k).idle();
 			assert.equal((await base.get('w'))!.status, 'running', `the workflow was failed (run: ${res})`);
 			assert.equal(paid, 2, `the call was made ${paid} times: once by the first drive, once by the other run of its id`);

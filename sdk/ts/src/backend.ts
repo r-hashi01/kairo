@@ -44,8 +44,8 @@ export interface Backend {
 	close(): Promise<void>;
 	/** Embedded only: once the work started here is done. */
 	idle?(): Promise<void>;
-	/** Embedded only: calls hook with each run that settles here. */
-	onSettled?(hook: (r: RunInfo) => void): () => void;
+	/** Embedded only: calls hook with each run that settles here; read: a replay here is sure to read it (ADR 0107). */
+	onSettled?(hook: (r: RunInfo, read: boolean) => void): () => void;
 	/** Embedded only: takes up due timers and steps whose process stopped. */
 	tick?(): Promise<void>;
 	/** Embedded only: when something is next to do (ADR 0053). */
@@ -496,7 +496,7 @@ export class EmbeddedBackend implements Backend {
 		return this.runtime.idle();
 	}
 
-	onSettled(hook: (r: RunInfo) => void): () => void {
+	onSettled(hook: (r: RunInfo, read: boolean) => void): () => void {
 		return this.runtime.onSettled(hook);
 	}
 

@@ -154,7 +154,7 @@ test('a running step is not taken up while its process lives', { skip: !hasGo },
 		get(target, prop) {
 			const v = (target as any)[prop];
 			if (typeof v !== 'function') return v;
-			if (prop === 'renewLeases') return (owner: string, until: number) => ((renewed = Math.max(renewed, until)), v.call(target, owner, until));
+			if (prop === 'renewLeases') return (owner: string, until: number, drives: string[]) => ((renewed = Math.max(renewed, until)), v.call(target, owner, until, drives));
 			return v.bind(target);
 		},
 	});
